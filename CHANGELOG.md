@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh Crawlkit, SQLite, terminal dependencies, and CodeQL; keep the TruffleHog action and scanner aligned at 3.100.1. Thanks @dependabot!
+
 ## 0.12.0 - 2026-11-26
 
 **Highlights:** Add PostgreSQL-owned Slack acquisition and cloud reads, native remote login through the OS keyring, and faster SQLite archive initialization and validation.
