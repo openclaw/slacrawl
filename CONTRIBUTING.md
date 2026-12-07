@@ -49,6 +49,8 @@ go run ./cmd/slacrawl --help
 
 - Use `gh` for pull request operations.
 - Prefer opening draft PRs first.
+- **MUST:** Keep **Allow edits from maintainers** enabled for this PR so maintainers
+  can help update the branch when needed.
 - Link related issues with `Fixes: <issue>` when applicable.
 - Explain the user-visible behavior change and any important tradeoffs.
 - Add or update tests for behavior changes and regressions.
