@@ -1,1 +1,0 @@
-PASS: rendered template headings and layout are identical; only hidden author guidance changes.
