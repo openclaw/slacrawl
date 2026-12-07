@@ -1,0 +1,116 @@
+GOWORK=off go mod verify
+all modules verified
+GOWORK=off go mod tidy -diff
+GOWORK=off go vet ./...
+GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+No vulnerabilities found.
+GOWORK=off go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+GOWORK=off go test -race -count=1 ./...
+?   	github.com/openclaw/slacrawl/cmd/slacrawl	[no test files]
+ok  	github.com/openclaw/slacrawl/internal/acquisition	1.014s
+ok  	github.com/openclaw/slacrawl/internal/admission	1.015s
+ok  	github.com/openclaw/slacrawl/internal/cli	223.995s
+ok  	github.com/openclaw/slacrawl/internal/config	3.049s
+ok  	github.com/openclaw/slacrawl/internal/importer	1.178s
+ok  	github.com/openclaw/slacrawl/internal/mcpclient	12.328s
+ok  	github.com/openclaw/slacrawl/internal/media	2.249s
+ok  	github.com/openclaw/slacrawl/internal/provider	8.753s
+ok  	github.com/openclaw/slacrawl/internal/remotedelivery	74.722s
+ok  	github.com/openclaw/slacrawl/internal/report	2.472s
+ok  	github.com/openclaw/slacrawl/internal/search	1.020s
+ok  	github.com/openclaw/slacrawl/internal/share	51.691s
+ok  	github.com/openclaw/slacrawl/internal/slackapi	79.709s
+ok  	github.com/openclaw/slacrawl/internal/slackdesktop	55.390s
+ok  	github.com/openclaw/slacrawl/internal/slackmcp	60.370s
+ok  	github.com/openclaw/slacrawl/internal/store	75.980s
+?   	github.com/openclaw/slacrawl/internal/store/storedb	[no test files]
+ok  	github.com/openclaw/slacrawl/internal/syncer	1.013s
+      ▄▄                                 ▄▄
+      ██                                 ██
+▄█▀▀▀ ██  ▀▀█▄ ▄████ ████▄  ▀▀█▄ ██   ██ ██
+▀███▄ ██ ▄█▀██ ██    ██ ▀▀ ▄█▀██ ██ █ ██ ██
+▄▄▄█▀ ██ ▀█▄██ ▀████ ██    ▀█▄██  ██▀██  ██
+local-first slack mirror for SQLite  |  cli
+
+Usage of slacrawl:
+Usage:
+  slacrawl [global flags] <command> [args]
+
+Global flags:
+  --config <path>   Override config path.
+  --format <kind>   Output format: text, json, log.
+  --json            Compatibility alias for --format json.
+  --no-color        Disable ANSI color in text output.
+
+Commands:
+  remote     Log in with a GitHub token, inspect identity or archive status.
+  metadata   Print crawlkit control metadata.
+  check-update Check for a newer slacrawl release.
+  init       Create a starter config.
+  doctor     Check config, DB, tokens, and desktop coverage.
+  report     Show archive activity and share freshness.
+  digest     Per-channel activity summary for a window.
+  analytics  Grouped analytics subcommands.
+  publish    Export a git-backed archive snapshot.
+  subscribe  Configure a git-backed archive reader.
+  update     Pull and import the latest git snapshot.
+  sync       Run a one-shot crawl from bot/api, wiretap/desktop, or both.
+  import     Import a Slack export ZIP or directory.
+  export     Prepare, build, or verify an offline projection.
+  delivery   Initialize, stage, or deliver a private seed or changes.
+  acquire    Collect channel creations through the PostgreSQL API.
+  purge      Preview or delete messages older than a cutoff.
+  tail       Listen for live events through Socket Mode.
+  watch      Refresh desktop-local state on an interval.
+  status     Show workspace and sync coverage.
+  search     Run a local FTS query.
+  tui        Browse archived messages in the terminal.
+  messages   List stored messages.
+  files      List file metadata and fetch cached media.
+  mentions   List extracted mentions.
+  users      List synced users.
+  channels   List synced channels.
+  completion Output shell completion for bash or zsh.
+  sql        Run a read-only SQL query.
+
+Examples:
+  slacrawl init
+  slacrawl metadata --json
+  slacrawl doctor
+  slacrawl report
+  slacrawl digest --since 7d
+  slacrawl analytics trends --weeks 4
+  slacrawl subscribe --db ~/.slacrawl/slacrawl.db https://example.com/private/slacrawl-archive.git
+  slacrawl sync --source bot --latest-only
+  slacrawl import ./my-export.zip --workspace T01234567
+  slacrawl purge --older-than 90d
+  slacrawl search incident
+  slacrawl tui
+  slacrawl files fetch --missing
+  slacrawl completion bash > /usr/local/etc/bash_completion.d/slacrawl
+  slacrawl sql 'select count(*) from messages;'
+      ▄▄                                 ▄▄
+      ██                                 ██
+▄█▀▀▀ ██  ▀▀█▄ ▄████ ████▄  ▀▀█▄ ██   ██ ██
+▀███▄ ██ ▄█▀██ ██    ██ ▀▀ ▄█▀██ ██ █ ██ ██
+▄▄▄█▀ ██ ▀█▄██ ▀████ ██    ▀█▄██  ██▀██  ██
+local-first slack mirror for SQLite  |  init
+
+INIT
+====
+
+config path : /home/openclaw/.openclaw/worktrees/d7de9b252f12273a/sync-core-pr-body-dec07-slacrawl/.openclaw/tmp/tmp.1S507vR03S/slacrawl.toml
+db path     : /home/openclaw/.openclaw/worktrees/d7de9b252f12273a/sync-core-pr-body-dec07-slacrawl/.openclaw/tmp/tmp.1S507vR03S/slacrawl.db
+{
+  "workspace": "TTEST",
+  "users": 2,
+  "channels": 3,
+  "dms": 1,
+  "mpims": 1,
+  "messages": 8,
+  "skipped": 0,
+  "dry_run": false,
+  "elapsed": 12479260
+}
+error: export prepare/build requires clean Git build metadata; commit source changes and rebuild with go build -buildvcs=true ./cmd/slacrawl
+make: *** [Makefile:66: smoke] Error 1
