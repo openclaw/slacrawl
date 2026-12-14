@@ -1553,8 +1553,12 @@ must fit 500 changes and a 4 MiB request; metadata lookups fit 128 KiB. Oversize
 limited, missing, or inconsistent pages fail without completing coverage.
 Slack requests are bounded to 4 MiB and the overall invocation deadline.
 
-A run starts with an explicit UTC microsecond interval; subsequent channel runs
-start at its completed horizon. `api-bot` and `api-user` progress are separate.
+Run windows use UTC microsecond boundaries. The first run requires explicit
+`--since`. Later runs collect forward from the completed horizon by default.
+For an earlier window, specify both `--since` and `--until`. The receiver admits
+a backfill only if the window ends at the start of the earliest completed
+interval. Completion leaves the forward horizon unchanged. `api-bot` and
+`api-user` progress are separate.
 Only terminal complete pages publish. The server retains uncertain writes and
 incomplete runs; retries resume its exact identity/cursor without local journals.
 Existing rows retain their exact richer fields; an actual message edit requires
