@@ -36,21 +36,23 @@ func (a *App) runFiles(ctx context.Context, configPath string, args []string, fo
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	queryOpts := opts
+	var include func(string) bool
 	if opts.MissingOnly {
-		queryOpts.MissingOnly = false
-		queryOpts.Limit = 0
+		include = func(mediaPath string) bool {
+			if mediaPath == "" {
+				return true
+			}
+			path, err := media.LocalPath(cfg.CacheDir, mediaPath)
+			if err != nil {
+				return true
+			}
+			_, err = os.Stat(path)
+			return err != nil
+		}
 	}
-	rows, err := st.Files(ctx, queryOpts)
+	rows, err := st.FilesMatchingMediaPath(ctx, opts, include)
 	if err != nil {
 		return err
-	}
-	if opts.MissingOnly {
-		limit := opts.Limit
-		rows = filterMissingFileMedia(cfg.CacheDir, rows)
-		if limit > 0 && len(rows) > limit {
-			rows = rows[:limit]
-		}
 	}
 	return a.writeOutput("Files", rows, format, false)
 }
@@ -143,25 +145,6 @@ func (a *App) parseFileListOptions(args []string, cfg config.Config, defaultLimi
 		Limit:       *limit,
 		MissingOnly: *missing,
 	}, nil
-}
-
-func filterMissingFileMedia(cacheDir string, rows []store.FileRow) []store.FileRow {
-	out := rows[:0]
-	for _, row := range rows {
-		if row.MediaPath == "" {
-			out = append(out, row)
-			continue
-		}
-		path, err := media.LocalPath(cacheDir, row.MediaPath)
-		if err != nil {
-			out = append(out, row)
-			continue
-		}
-		if _, err := os.Stat(path); err != nil {
-			out = append(out, row)
-		}
-	}
-	return out
 }
 
 func (a *App) fetchFiles(ctx context.Context, cfg config.Config, st *store.Store, opts store.FileListOptions, maxBytes int64, force bool) (media.FetchStats, error) {
