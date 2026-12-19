@@ -9,6 +9,13 @@ import (
 )
 
 func (s *Store) Files(ctx context.Context, opts FileListOptions) ([]FileRow, error) {
+	return s.FilesMatchingMediaPath(ctx, opts, nil)
+}
+
+// FilesMatchingMediaPath applies the limit after checking each media path.
+// A nil predicate keeps the limit in SQL. The predicate runs with the cursor open
+// and must not query the same store.
+func (s *Store) FilesMatchingMediaPath(ctx context.Context, opts FileListOptions, include func(string) bool) ([]FileRow, error) {
 	args := []any{}
 	clauses := []string{"1=1"}
 	if opts.WorkspaceID != "" {
@@ -56,7 +63,7 @@ from message_files
 where deleted_at is null and ` + strings.Join(clauses, " and ") + `
 order by ts desc, file_id asc
 `
-	if opts.Limit > 0 {
+	if include == nil && opts.Limit > 0 {
 		query += ` limit ?`
 		args = append(args, opts.Limit)
 	}
@@ -99,10 +106,16 @@ order by ts desc, file_id asc
 		); err != nil {
 			return nil, err
 		}
+		if include != nil && !include(row.MediaPath) {
+			continue
+		}
 		row.IsPublic = isPublic != 0
 		row.FetchedAt = parseDBTime(fetchedAt)
 		row.UpdatedAt = parseDBTime(updatedAt)
 		out = append(out, row)
+		if include != nil && opts.Limit > 0 && len(out) == opts.Limit {
+			break
+		}
 	}
 	return out, rows.Err()
 }
