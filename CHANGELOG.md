@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the shared Crabbox skill for maintainer proof instead of a vendored workflow copy; document installation and preserve repository approval rules.
+
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.
 - Refresh Crawlkit, terminal and Go support dependencies, security tools, and CI actions; build with Go 1.27.5 while retaining the Go 1.27.0 minimum and dependency cooldown. Thanks @dependabot (#353).
 
