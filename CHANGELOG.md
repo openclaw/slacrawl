@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Scan release tags with CodeQL instead of every main push, retaining PR and
+  weekly scans and documenting exact-commit recovery for the release gate.
+
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.
 - Refresh Crawlkit, terminal and Go support dependencies, security tools, and CI actions; build with Go 1.27.5 while retaining the Go 1.27.0 minimum and dependency cooldown. Thanks @dependabot (#353).
 
