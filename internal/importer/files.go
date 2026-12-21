@@ -24,8 +24,9 @@ type messageFile struct {
 	digest     [32]byte
 }
 
-func (f messageFile) baseName() string   { return path.Base(f.name) }
-func messageDigest(blob []byte) [32]byte { return sha256.Sum256(blob) }
+func (f messageFile) date() string {
+	return strings.TrimSuffix(path.Base(f.name), ".json")
+}
 
 func (e *Export) reserveLocators(channels []ChannelInfo, strict bool) (map[string][]messageFile, error) {
 	owners := map[string]string{}
@@ -97,8 +98,8 @@ func (e *Export) reserveLocators(channels []ChannelInfo, strict bool) (map[strin
 				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 					continue
 				}
-				name := path.Join(name, entry.Name())
-				file, err := e.fs.Open(name)
+				filename := path.Join(name, entry.Name())
+				file, err := e.fs.Open(filename)
 				if err != nil {
 					return nil, errors.New("cannot inspect export message file")
 				}
@@ -109,9 +110,9 @@ func (e *Export) reserveLocators(channels []ChannelInfo, strict bool) (map[strin
 				}
 				var identity fileIdentity
 				var known bool
-				if err == nil && info.Mode().IsRegular() {
+				if info.Mode().IsRegular() {
 					identity, known, err = reserve(info, owner)
-				} else if err == nil {
+				} else {
 					err = errors.New("export message file is not regular")
 				}
 				closeErr := file.Close()
@@ -121,7 +122,7 @@ func (e *Export) reserveLocators(channels []ChannelInfo, strict bool) (map[strin
 				if closeErr != nil {
 					return nil, errors.New("cannot close export message file")
 				}
-				inventory[path.Dir(name)] = append(inventory[path.Dir(name)], messageFile{name: name, identity: identity, identified: known})
+				inventory[name] = append(inventory[name], messageFile{name: filename, identity: identity, identified: known})
 			}
 		}
 		sort.Slice(inventory[name], func(i, j int) bool { return inventory[name][i].name < inventory[name][j].name })
@@ -217,7 +218,7 @@ func (p *Prepared) Messages(index int) iter.Seq2[MessageEnvelope, error] {
 				yield(MessageEnvelope{}, err)
 				return
 			}
-			if messageDigest(blob) != file.digest {
+			if sha256.Sum256(blob) != file.digest {
 				yield(MessageEnvelope{}, errors.New("planned export message file changed; prepare the import again"))
 				return
 			}
@@ -227,7 +228,7 @@ func (p *Prepared) Messages(index int) iter.Seq2[MessageEnvelope, error] {
 				return
 			}
 			for _, raw := range rows {
-				if !yield(MessageEnvelope{Date: strings.TrimSuffix(file.baseName(), ".json"), Raw: raw}, nil) {
+				if !yield(MessageEnvelope{Date: file.date(), Raw: raw}, nil) {
 					return
 				}
 			}

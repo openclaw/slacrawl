@@ -95,7 +95,7 @@ func TestSlackdumpConvertedExportsFromCLI(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				app := &App{Stdout: &stdout, Stderr: &stderr}
 				runErr := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", export, "--workspace", "TTEST"})
-				after := importAdmissionSnapshot(t, cfg.DBPath)
+				after := shareArchiveSnapshot(t, cfg.DBPath)
 				configAfter, readErr := os.ReadFile(configPath)
 				require.NoError(t, runErr)
 				require.NoError(t, readErr)

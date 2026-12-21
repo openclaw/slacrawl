@@ -25,7 +25,7 @@ func TestNormalizeMessage(t *testing.T) {
 }
 
 func TestExtractMentions(t *testing.T) {
-	mentions := ExtractMentions("hello <@U123|alice> and <#C123|eng>")
+	mentions := ExtractMentions("hello <#C123|eng> and <@U123|alice>")
 	require.Len(t, mentions, 2)
 	require.Equal(t, "user", mentions[0].Type)
 	require.Equal(t, "U123", mentions[0].TargetID)
@@ -121,6 +121,14 @@ func TestNormalizeMessageWithRawPayloadKeepsSubstringLabels(t *testing.T) {
 	}}
 
 	require.Equal(t, "dragon Impact customer visible go", NormalizeMessageWithRawPayload(msg, raw))
+}
+
+func TestRawPayloadPreservesFirstOccurrenceAndKeyOrder(t *testing.T) {
+	raw := []any{
+		map[string]any{"title": "second", "text": "first", "confirm": map[string]any{"text": "hidden"}},
+		map[string]any{"text": " first ", "title": "third"},
+	}
+	require.Equal(t, "first second third", NormalizeMessageWithRawPayload(slack.Message{}, raw))
 }
 
 func TestNormalizeMessageIncludesRichBlocksAndActionElements(t *testing.T) {
@@ -272,11 +280,6 @@ func TestExtractMentionsSanitizesNoisyText(t *testing.T) {
 }
 
 func TestExtractMentionsIgnoresEscapedLiterals(t *testing.T) {
-	// Slack escapes literal <, >, & in message bodies and never escapes real
-	// mention tokens, so &lt;@U123&gt; is a user talking *about* mention
-	// syntax, not a mention. Unescaping before matching used to record these
-	// as real mentions. Mirrors normalizeMessageText, which parses tokens
-	// before entity decoding for the same reason.
 	mentions := ExtractMentions("how do I write &lt;@U123|alice&gt; or &lt;#C123|eng&gt; in a message?")
 	require.Empty(t, mentions)
 }

@@ -4,42 +4,31 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"errors"
-	"github.com/openclaw/slacrawl/internal/admission"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/openclaw/slacrawl/internal/admission"
 	"github.com/stretchr/testify/require"
 )
 
 func TestExportZIPMode(t *testing.T) {
 	zipPath := writeFixtureZIP(t, fullFixtureFiles())
-	ex, err := Open(zipPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, zipPath)
 
 	users, err := ex.Users()
 	require.NoError(t, err)
 	require.Len(t, users, 2)
 	require.Equal(t, "U1", users[0].ID)
 
-	channels, err := exportChannelsOfKind(ex, "public", "private")
+	plan, err := ex.Prepare("T1", admission.Default)
 	require.NoError(t, err)
-	require.Len(t, channels, 3)
-	require.Equal(t, "public", channels[0].Kind)
-	require.Equal(t, "private", channels[2].Kind)
-
-	dms, err := exportChannelsOfKind(ex, "im")
-	require.NoError(t, err)
-	require.Len(t, dms, 1)
-	require.Equal(t, "im", dms[0].Kind)
-
-	mpims, err := exportChannelsOfKind(ex, "mpim")
-	require.NoError(t, err)
-	require.Len(t, mpims, 1)
-	require.Equal(t, "mpim", mpims[0].Kind)
+	var kinds []string
+	for _, ch := range plan.Channels() {
+		kinds = append(kinds, ch.Kind)
+	}
+	require.Equal(t, []string{"public", "public", "private", "im", "mpim"}, kinds)
 
 	messages, iterErr := collectMessages(ex, "general")
 	require.NoError(t, iterErr)
@@ -62,21 +51,15 @@ func TestExportZIPMode(t *testing.T) {
 
 func TestExportDirectoryModeWithMissingOptionalFiles(t *testing.T) {
 	dir := writeFixtureDir(t, minimalFixtureFiles())
-	ex, err := Open(dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, dir)
 
-	channels, err := exportChannelsOfKind(ex, "public", "private")
+	plan, err := ex.Prepare("T1", admission.Default)
 	require.NoError(t, err)
-	require.Len(t, channels, 2)
-
-	dms, err := exportChannelsOfKind(ex, "im")
-	require.NoError(t, err)
-	require.Empty(t, dms)
-
-	mpims, err := exportChannelsOfKind(ex, "mpim")
-	require.NoError(t, err)
-	require.Empty(t, mpims)
+	var kinds []string
+	for _, ch := range plan.Channels() {
+		kinds = append(kinds, ch.Kind)
+	}
+	require.Equal(t, []string{"public", "public"}, kinds)
 
 	messages, iterErr := collectMessages(ex, "general")
 	require.NoError(t, iterErr)
@@ -88,13 +71,10 @@ func TestMalformedJSON(t *testing.T) {
 	files["channels.json"] = `{"broken": true`
 	zipPath := writeFixtureZIP(t, files)
 
-	ex, err := Open(zipPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, zipPath)
 
-	_, err = exportChannelsOfKind(ex, "public", "private")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "parse channels.json")
+	_, err := ex.Prepare("T1", admission.Default)
+	require.ErrorContains(t, err, "parse channels.json")
 }
 
 func TestMalformedMessagesJSON(t *testing.T) {
@@ -102,21 +82,18 @@ func TestMalformedMessagesJSON(t *testing.T) {
 	files["general/2026-01-02.json"] = `{"not":"an array"}`
 	dir := writeFixtureDir(t, files)
 
-	ex, err := Open(dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, dir)
 
 	messages, iterErr := collectMessages(ex, "general")
-	require.Error(t, iterErr)
-	require.Contains(t, iterErr.Error(), "parse messages file")
+	require.ErrorContains(t, iterErr, "parse messages file")
 	require.Empty(t, messages)
 }
 
 func TestMissingChannelDirectoryDoesNotError(t *testing.T) {
-	dir := writeFixtureDir(t, minimalFixtureFiles())
-	ex, err := Open(dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	dir := writeFixtureDir(t, map[string]string{
+		"channels.json": `[{"id":"C1","name":"does-not-exist"}]`,
+	})
+	ex := openTestExport(t, dir)
 
 	messages, iterErr := collectMessages(ex, "does-not-exist")
 	require.NoError(t, iterErr)
@@ -129,51 +106,24 @@ func TestMessagesRejectsTraversalChannelName(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "leak"), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "leak", "2026-01-01.json"), []byte(`[{"type":"message","text":"outside","ts":"1.0"}]`), 0o600))
 	require.NoError(t, os.MkdirAll(exportDir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(exportDir, "channels.json"), []byte(`[{"id":"C1","name":"general"}]`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(exportDir, "channels.json"), []byte(`[{"id":"C1","name":"../leak"}]`), 0o600))
 
-	ex, err := Open(exportDir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, exportDir)
 
 	messages, iterErr := collectMessages(ex, "../leak")
-	require.Error(t, iterErr)
-	require.Contains(t, iterErr.Error(), "invalid channel directory")
+	require.ErrorContains(t, iterErr, "invalid channels.json name: invalid channel directory")
 	require.Empty(t, messages)
 }
 
-func TestChannelsRejectTraversalNames(t *testing.T) {
-	dir := writeFixtureDir(t, map[string]string{
-		"channels.json": `[{"id":"C1","name":"../leak"}]`,
-	})
-	ex, err := Open(dir)
+func openTestExport(t *testing.T, path string) *Export {
+	t.Helper()
+	ex, err := Open(path)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
-
-	_, err = exportChannelsOfKind(ex, "public", "private")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "invalid channels.json name")
-}
-
-func exportChannelsOfKind(ex *Export, kinds ...string) ([]ChannelInfo, error) {
-	plan, err := ex.Prepare("T1", admission.Default)
-	if err != nil {
-		return nil, err
-	}
-	out := []ChannelInfo{}
-	for _, channel := range plan.Channels() {
-		for _, kind := range kinds {
-			if channel.Kind == kind {
-				out = append(out, channel)
-			}
-		}
-	}
-	return out, nil
+	t.Cleanup(func() { require.NoError(t, ex.Close()) })
+	return ex
 }
 
 func collectMessages(ex *Export, channel string) ([]MessageEnvelope, error) {
-	if err := validateChannelDirName(channel); err != nil {
-		return nil, err
-	}
 	plan, err := ex.Prepare("T1", admission.Default)
 	if err != nil {
 		return nil, err
@@ -266,14 +216,12 @@ func TestOpenRejectsUnknownFileType(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "plain.txt")
 	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
 	_, err := Open(path)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "unsupported export path")
+	require.ErrorContains(t, err, "unsupported export path")
 }
 
 func TestOpenMissingPath(t *testing.T) {
 	_, err := Open(filepath.Join(t.TempDir(), "missing.zip"))
-	require.Error(t, err)
-	require.True(t, errors.Is(err, os.ErrNotExist))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestDirectoryExportRejectsEscapingSymlinks(t *testing.T) {
@@ -287,14 +235,13 @@ func TestDirectoryExportRejectsEscapingSymlinks(t *testing.T) {
 			link := filepath.Join(root, target)
 			require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o750))
 			require.NoError(t, os.Symlink(filepath.Join(outside, target), link))
-			ex, err := Open(root)
-			require.NoError(t, err)
-			defer func() { require.NoError(t, ex.Close()) }()
+			ex := openTestExport(t, root)
+			var err error
 			switch target {
 			case "users.json":
 				_, err = ex.Users()
 			case "channels.json":
-				_, err = exportChannelsOfKind(ex, "public", "private")
+				_, err = ex.Prepare("T1", admission.Default)
 			default:
 				var messages []MessageEnvelope
 				messages, err = collectMessages(ex, "general")
@@ -313,9 +260,7 @@ func TestDirectoryExportAllowsContainedSymlinksAndLinkedRoot(t *testing.T) {
 	require.NoError(t, os.Symlink("data", filepath.Join(root, "general")))
 	linkedRoot := filepath.Join(t.TempDir(), "export")
 	require.NoError(t, os.Symlink(root, linkedRoot))
-	ex, err := Open(linkedRoot)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ex.Close()) }()
+	ex := openTestExport(t, linkedRoot)
 	messages, err := collectMessages(ex, "general")
 	require.NoError(t, err)
 	require.Len(t, messages, 1)

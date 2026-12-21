@@ -4,8 +4,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"html"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -42,14 +43,8 @@ var rawVisibleTextKeys = map[string]struct{}{
 	"title":               {},
 }
 
-var rawHiddenTextContainers = map[string]struct{}{
-	"confirm": {},
-}
-
 func NormalizeMessage(msg slack.Message) string {
-	text := normalizeMessageText(msg.Text)
-
-	parts := []string{strings.TrimSpace(text)}
+	parts := []string{normalizeMessageText(msg.Text)}
 	appendBlockParts(&parts, msg.Blocks)
 	appendAttachmentParts(&parts, msg.Attachments)
 	for _, file := range msg.Files {
@@ -78,33 +73,17 @@ func NormalizeMessage(msg slack.Message) string {
 	return joinNormalizedParts(parts)
 }
 
-func normalizeRawPayloadParts(value any) []string {
-	parts := make([]string, 0)
-	appendRawVisibleText(&parts, value, "")
-	return uniqueNormalizedParts(parts)
-}
-
 func NormalizeMessageWithRawPayload(msg slack.Message, rawPayload any) string {
-	normalized := NormalizeMessage(msg)
-	parts := []string{normalized}
-	for _, rawPart := range normalizeRawPayloadParts(rawPayload) {
-		if rawPart != "" {
-			parts = append(parts, rawPart)
-		}
-	}
+	parts := []string{NormalizeMessage(msg)}
+	appendRawVisibleText(&parts, rawPayload, "")
 	return joinNormalizedParts(parts)
 }
 
 func appendRawVisibleText(parts *[]string, value any, key string) {
 	switch v := value.(type) {
 	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for childKey := range v {
-			keys = append(keys, childKey)
-		}
-		sort.Strings(keys)
-		for _, childKey := range keys {
-			if _, hidden := rawHiddenTextContainers[childKey]; hidden {
+		for _, childKey := range slices.Sorted(maps.Keys(v)) {
+			if childKey == "confirm" {
 				continue
 			}
 			if key == "fields" && childKey == "value" {
@@ -339,9 +318,6 @@ func appendMixedElement(parts *[]string, element slack.MixedElement) {
 	case *slack.TextBlockObject:
 		appendTextObject(parts, e)
 	case *slack.ImageBlockElement:
-		if e == nil {
-			return
-		}
 		appendBlockElement(parts, e)
 	}
 }
@@ -632,24 +608,16 @@ func appendNormalizedText(parts *[]string, raw string) {
 }
 
 func joinNormalizedParts(parts []string) string {
-	return strings.Join(uniqueNormalizedParts(parts), " ")
-}
-
-func uniqueNormalizedParts(parts []string) []string {
-	filtered := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
+	seen := make(map[string]bool, len(parts))
+	filtered := parts[:0]
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+		if part != "" && !seen[part] {
+			seen[part] = true
+			filtered = append(filtered, part)
 		}
-		if _, ok := seen[part]; ok {
-			continue
-		}
-		seen[part] = struct{}{}
-		filtered = append(filtered, part)
 	}
-	return filtered
+	return strings.Join(filtered, " ")
 }
 
 func normalizeMessageText(raw string) string {
@@ -679,16 +647,8 @@ func normalizeMessageText(raw string) string {
 
 func renderSlackToken(target string, label string) string {
 	switch {
-	case strings.HasPrefix(target, "@"):
-		if label != "" {
-			return "@" + html.UnescapeString(label)
-		}
-		return "@" + html.UnescapeString(strings.TrimPrefix(target, "@"))
-	case strings.HasPrefix(target, "#"):
-		if label != "" {
-			return "#" + html.UnescapeString(label)
-		}
-		return "#" + html.UnescapeString(strings.TrimPrefix(target, "#"))
+	case strings.HasPrefix(target, "@"), strings.HasPrefix(target, "#"):
+		return target[:1] + html.UnescapeString(cmp.Or(label, target[1:]))
 	case label != "":
 		return html.UnescapeString(label) + " " + html.UnescapeString(target)
 	default:
@@ -697,27 +657,19 @@ func renderSlackToken(target string, label string) string {
 }
 
 func ExtractMentions(text string) []store.Mention {
-	// Match against the still-escaped text, exactly like normalizeMessageText:
-	// Slack escapes literal <, >, & in message bodies, so a user *talking
-	// about* mention syntax arrives as &lt;@U…&gt;. Unescaping first made that
-	// indistinguishable from a real mention token; only the display label may
-	// be unescaped.
+	// Match before unescaping so literal &lt;@U…&gt; stays plain text.
 	text = sanitizeText(text)
 	mentions := []store.Mention{}
-	for _, match := range userMentionRe.FindAllStringSubmatch(text, -1) {
-		mentions = append(mentions, store.Mention{
-			Type:        "user",
-			TargetID:    match[1],
-			DisplayText: cmp.Or(sanitizeDisplayText(match[2]), match[1]),
-		})
+	collect := func(kind string, pattern *regexp.Regexp) {
+		for _, match := range pattern.FindAllStringSubmatch(text, -1) {
+			label := sanitizeText(html.UnescapeString(match[2]))
+			mentions = append(mentions, store.Mention{
+				Type: kind, TargetID: match[1], DisplayText: cmp.Or(label, match[1]),
+			})
+		}
 	}
-	for _, match := range channelMentionRe.FindAllStringSubmatch(text, -1) {
-		mentions = append(mentions, store.Mention{
-			Type:        "channel",
-			TargetID:    match[1],
-			DisplayText: cmp.Or(sanitizeDisplayText(match[2]), match[1]),
-		})
-	}
+	collect("user", userMentionRe)
+	collect("channel", channelMentionRe)
 	return mentions
 }
 
@@ -746,10 +698,6 @@ func sanitizeText(raw string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
-}
-
-func sanitizeDisplayText(raw string) string {
-	return sanitizeText(html.UnescapeString(raw))
 }
 
 func isIgnoredRune(r rune) bool {

@@ -36,8 +36,6 @@ func toStoreChannel(workspaceID string, channel slack.Channel, now time.Time) st
 	}
 }
 
-// ToStoreUser is the single slack.User -> store.User mapping; the export
-// importer reuses it so a new stored field cannot silently miss one path.
 func ToStoreUser(workspaceID string, user slack.User, now time.Time) store.User {
 	return store.User{
 		ID:          user.ID,
@@ -54,13 +52,24 @@ func ToStoreUser(workspaceID string, user slack.User, now time.Time) store.User 
 }
 
 func toStoreMessage(workspaceID string, msg slack.Message, sourceName string, sourceRank int, rawPayload any, now time.Time) store.Message {
-	editedTS := ""
+	record := MessageFields(workspaceID, msg, rawPayload, now)
+	record.SourceName = sourceName
+	record.SourceRank = sourceRank
+	record.RawJSON = store.MarshalRaw(msg)
 	if msg.Edited != nil {
-		editedTS = msg.Edited.Timestamp
+		record.EditedTS = msg.Edited.Timestamp
 	}
-	normalizedText := search.NormalizeMessage(msg)
+	return record
+}
+
+// MessageFields maps shared Slack fields. The API and export importer supply
+// their own raw representation, edit timestamp and source priority.
+func MessageFields(workspaceID string, msg slack.Message, rawPayload any, now time.Time) store.Message {
+	var normalizedText string
 	if rawPayload != nil {
 		normalizedText = search.NormalizeMessageWithRawPayload(msg, rawPayload)
+	} else {
+		normalizedText = search.NormalizeMessage(msg)
 	}
 	return store.Message{
 		ChannelID:      msg.Channel,
@@ -75,19 +84,15 @@ func toStoreMessage(workspaceID string, msg slack.Message, sourceName string, so
 		NormalizedText: normalizedText,
 		ReplyCount:     msg.ReplyCount,
 		LatestReply:    msg.LatestReply,
-		EditedTS:       editedTS,
 		DeletedTS:      msg.DeletedTimestamp,
-		SourceRank:     sourceRank,
-		SourceName:     sourceName,
-		RawJSON:        store.MarshalRaw(msg),
 		UpdatedAt:      now,
-		Files:          ToStoreFiles(workspaceID, msg, now),
+		Files:          toStoreFiles(workspaceID, msg, now),
 	}
 }
 
-// ToStoreFiles returns a non-nil slice even when Slack removed all files.
+// toStoreFiles returns a non-nil slice even when Slack removed all files.
 // A nil slice would tell the store to preserve the existing file records.
-func ToStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
+func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
 	files := make([]store.MessageFile, 0, len(msg.Files))
 	for _, file := range msg.Files {
 		if file.ID == "" {
