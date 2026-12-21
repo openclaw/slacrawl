@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,20 +22,12 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 	if source.token == "" {
 		return errors.New("history token is required")
 	}
-	if source.sourceName == "" {
-		source.sourceName = SourceBot
-	}
-	if source.sourceRank == 0 {
-		source.sourceRank = 2
-	}
 	attempt, err := st.BeginAPIHistory(ctx, store.APIHistoryScope{
 		SourceName: source.sourceName, WorkspaceID: workspaceID, ChannelID: channel.ID, Since: source.coverageScope,
-	}, opts, fmt.Sprintf("%d.%06d", now.Unix(), now.Nanosecond()/1000))
+	}, opts, slackTimestamp(now))
 	if err != nil {
 		return err
 	}
-	oldest, horizon := attempt.Oldest, attempt.Latest
-	enforceRetention, inclusive := attempt.EnforceRetention, attempt.Inclusive
 	checkAttempt := func() error { return st.CheckAPIHistory(ctx, attempt) }
 	historyIncomplete := false
 	syncedThreads := map[string]struct{}{}
@@ -76,16 +69,14 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			})
 			return !result.ThreadWorkRevoked, err
 		}
-		if source.threadSkip != nil {
-			if reason, ok := source.threadSkip.SkipReason(channel.ID, threadSkipScope(channel)); ok {
-				saved, err := saveSkip(reason)
-				if saved && err == nil {
-					syncedThreads[threadTS] = struct{}{}
-				}
-				return err
+		if reason, ok := source.threadSkip.SkipReason(channel.ID, threadSkipScope(channel)); ok {
+			saved, err := saveSkip(reason)
+			if saved && err == nil {
+				syncedThreads[threadTS] = struct{}{}
 			}
+			return err
 		}
-		outcome, err := c.syncThread(ctx, st, workspaceID, channel.ID, threadTS, enforceRetention, now, replies, work, source.threadSkip, &attempt)
+		outcome, err := c.syncThread(ctx, st, workspaceID, channel.ID, threadTS, attempt.EnforceRetention, now, replies, work, source.threadSkip, &attempt)
 		if outcome == threadSyncIncomplete {
 			historyIncomplete = true
 		}
@@ -94,19 +85,20 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 		}
 		syncedThreads[threadTS] = struct{}{}
 		if err != nil {
-			if work != nil && channelSkipReason(err) == "thread_not_found" {
+			reason := channelSkipReason(err)
+			if work != nil && reason == "thread_not_found" {
 				// An unavailable retained root does not imply a channel-wide access failure.
 				source.threadSkip.RecordOmission()
 				_, saveErr := saveSkip("thread_not_found")
 				return saveErr
 			}
-			if isThreadRepliesSkipped(err) {
-				saved, saveErr := saveSkip(channelSkipReason(err))
+			if reason == "missing_scope" || reason == "not_in_channel" || reason == "channel_not_found" {
+				saved, saveErr := saveSkip(reason)
 				if saveErr != nil {
 					return saveErr
 				}
-				if saved && source.threadSkip != nil {
-					source.threadSkip.Record(channel.ID, threadSkipScope(channel), channelSkipReason(err))
+				if saved {
+					source.threadSkip.Record(channel.ID, threadSkipScope(channel), reason)
 				}
 				return nil
 			}
@@ -144,16 +136,17 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			ChannelID: channel.ID,
 			Cursor:    cursor,
 			Limit:     200,
-			Oldest:    oldest,
-			Latest:    horizon,
-			Inclusive: inclusive,
+			Oldest:    attempt.Oldest,
+			Latest:    attempt.Latest,
+			Inclusive: attempt.Inclusive,
 		}, checkAttempt)
 		if err != nil {
-			if source.skipMissingScope && isMissingScopeError(err) {
+			reason := channelSkipReason(err)
+			if source.skipMissingScope && reason == "missing_scope" {
 				source.threadSkip.RecordOmission()
 				return saveChannelState("channel_skip", "missing_scope")
 			}
-			if source.allowJoin && !joined && channelSkipReason(err) == "not_in_channel" && !channel.IsPrivate {
+			if source.allowJoin && !joined && reason == "not_in_channel" && !channel.IsPrivate {
 				if err := checkAttempt(); err != nil {
 					return err
 				}
@@ -172,77 +165,62 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 					return setErr
 				}
 			}
-			if isChannelHistorySkipped(err) {
+			if reason == "not_in_channel" || reason == "channel_not_found" {
 				source.threadSkip.RecordOmission()
-				return saveChannelState("channel_skip", channelSkipReason(err))
+				return saveChannelState("channel_skip", reason)
 			}
 			return fmt.Errorf("channel %s history: %w", channel.ID, err)
 		}
 		historyLimited = historyLimited || resp.IsLimited
-		if err := validateMessagePage(resp.Messages, channel.ID); err != nil {
+		messages, err := pageWrites(resp.Messages, workspaceID, channel.ID, source.sourceName, source.sourceRank, now, attempt.EnforceRetention)
+		if err != nil {
 			return fmt.Errorf("channel %s history: %w", channel.ID, err)
 		}
-		batch := store.WriteBatch{HistoryGuard: &attempt, Messages: make([]store.MessageWrite, 0, len(resp.Messages)), ThreadDiscovery: discovery}
-		threadTSs := make([]string, 0)
-		queuedThreads := map[string]struct{}{}
-		for _, rawMsg := range resp.Messages {
-			msg := rawMsg.Message
-			if msg.Channel == "" {
-				msg.Channel = channel.ID
+		batch := store.WriteBatch{HistoryGuard: &attempt, Messages: messages, ThreadDiscovery: discovery}
+		var threadTSs []string
+		queued := make(map[string]bool)
+		for i := range messages {
+			parent := &messages[i].Message
+			if parent.ReplyCount <= 0 {
+				continue
 			}
-			batch.Messages = append(batch.Messages, store.MessageWrite{
-				Message:                toStoreMessage(workspaceID, msg, source.sourceName, source.sourceRank, rawMsg.RawPayload, now),
-				Mentions:               search.ExtractMentions(msg.Text),
-				EnforceRetention:       enforceRetention,
-				SkipWorkspaceCollision: true,
-			})
-			if source.retainedThreads && msg.ReplyCount > 0 {
-				batch.PendingThreads = append(batch.PendingThreads, store.ThreadWork{SourceName: SourceUser, WorkspaceID: workspaceID, ChannelID: channel.ID, TS: msg.Timestamp})
+			if source.retainedThreads {
+				batch.PendingThreads = append(batch.PendingThreads, store.ThreadWork{SourceName: SourceUser, WorkspaceID: workspaceID, ChannelID: channel.ID, TS: parent.TS})
 			}
-			if msg.ReplyCount > 0 && replies.token != "" {
-				if _, synced := syncedThreads[msg.Timestamp]; !synced {
-					if _, queued := queuedThreads[msg.Timestamp]; !queued {
-						queuedThreads[msg.Timestamp] = struct{}{}
-						threadTSs = append(threadTSs, msg.Timestamp)
-					}
-				}
+			if _, synced := syncedThreads[parent.TS]; replies.token != "" && !synced && !queued[parent.TS] {
+				queued[parent.TS] = true
+				threadTSs = append(threadTSs, parent.TS)
 			}
 		}
-		collidedTSs := map[string]struct{}{}
-		{
-			result, err := st.ApplyWriteBatch(ctx, batch)
-			if err != nil {
-				return err
-			}
-			historyIncomplete = historyIncomplete || len(result.CollisionsSkipped) > 0
-			for _, skip := range result.CollisionsSkipped {
-				source.threadSkip.RecordOmission()
-				c.skipMessageCollision(skip.Err, workspaceID, skip.ChannelID, skip.TS)
-				collidedTSs[skip.TS] = struct{}{}
-			}
-			for _, work := range result.PendingThreads {
-				pendingThreads[work.TS] = work
-			}
+		result, err := st.ApplyWriteBatch(ctx, batch)
+		if err != nil {
+			return err
+		}
+		historyIncomplete = historyIncomplete || len(result.CollisionsSkipped) > 0
+		collidedTSs := map[string]bool{}
+		for _, skip := range result.CollisionsSkipped {
+			source.threadSkip.RecordOmission()
+			c.skipMessageCollision(skip.Err, workspaceID, skip.ChannelID, skip.TS)
+			collidedTSs[skip.TS] = true
+		}
+		for _, work := range result.PendingThreads {
+			pendingThreads[work.TS] = work
 		}
 		for _, threadTS := range threadTSs {
 			// A collided parent belongs to another workspace; its thread does too.
-			if _, collided := collidedTSs[threadTS]; collided {
+			if collidedTSs[threadTS] {
 				continue
 			}
 			if err := syncThreadOnce(threadTS); err != nil {
 				return err
 			}
 		}
+		if err := checkPageCursor("conversations.history", seen, resp.NextCursor, resp.HasMore); err != nil {
+			return err
+		}
 		if resp.NextCursor == "" {
-			if resp.HasMore {
-				return errors.New("conversations.history returned has_more without a continuation cursor; scan remains incomplete; slacrawl does not support timestamp pagination")
-			}
 			break
 		}
-		if seen[resp.NextCursor] {
-			return errors.New("conversations.history repeated cursor")
-		}
-		seen[resp.NextCursor] = true
 		cursor = resp.NextCursor
 	}
 	// A later accessible page cannot certify an earlier limited response.
@@ -269,12 +247,7 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			}
 		}
 		if replies.token != "" {
-			threads := make([]string, 0, len(pendingThreads))
-			for ts := range pendingThreads {
-				threads = append(threads, ts)
-			}
-			sort.Strings(threads)
-			for _, ts := range threads {
+			for _, ts := range slices.Sorted(maps.Keys(pendingThreads)) {
 				if err := syncThreadOnce(ts); err != nil {
 					return err
 				}
@@ -352,24 +325,13 @@ func (c *Client) syncThread(ctx context.Context, st *store.Store, workspaceID st
 		if err != nil {
 			return outcome, err
 		}
-		if err := validateMessagePage(resp.Messages, channelID); err != nil {
+		messages, err := pageWrites(resp.Messages, workspaceID, channelID, source.sourceName, source.sourceRank, now, enforceRetention)
+		if err != nil {
 			return outcome, fmt.Errorf("channel %s replies: %w", channelID, err)
 		}
-		batch := store.WriteBatch{HistoryGuard: history, Messages: make([]store.MessageWrite, 0, len(resp.Messages)), ThreadGuard: work}
+		batch := store.WriteBatch{HistoryGuard: history, Messages: messages, ThreadGuard: work}
 		if work == nil {
 			batch.PendingThreadOnCollision = &store.ThreadWork{SourceName: SourceUser, WorkspaceID: workspaceID, ChannelID: channelID, TS: threadTS}
-		}
-		for _, rawMsg := range resp.Messages {
-			msg := rawMsg.Message
-			if msg.Channel == "" {
-				msg.Channel = channelID
-			}
-			batch.Messages = append(batch.Messages, store.MessageWrite{
-				Message:                toStoreMessage(workspaceID, msg, source.sourceName, source.sourceRank, rawMsg.RawPayload, now),
-				Mentions:               search.ExtractMentions(msg.Text),
-				EnforceRetention:       enforceRetention,
-				SkipWorkspaceCollision: true,
-			})
 		}
 		// Empty guarded pages also establish whether this generation still owns
 		// the response before cursor traversal or completion.
@@ -389,18 +351,45 @@ func (c *Client) syncThread(ctx context.Context, st *store.Store, workspaceID st
 				c.skipMessageCollision(skip.Err, workspaceID, skip.ChannelID, skip.TS)
 			}
 		}
+		if err := checkPageCursor("conversations.replies", seen, resp.NextCursor, resp.HasMore); err != nil {
+			return outcome, err
+		}
 		if resp.NextCursor == "" {
-			if resp.HasMore {
-				return outcome, errors.New("conversations.replies returned has_more without a continuation cursor; scan remains incomplete; slacrawl does not support timestamp pagination")
-			}
 			return outcome, nil
 		}
-		if seen[resp.NextCursor] {
-			return outcome, errors.New("conversations.replies repeated cursor")
-		}
-		seen[resp.NextCursor] = true
 		cursor = resp.NextCursor
 	}
+}
+
+func checkPageCursor(method string, seen map[string]bool, next string, more bool) error {
+	if next == "" {
+		if more {
+			return fmt.Errorf("%s returned has_more without a continuation cursor; scan remains incomplete; slacrawl does not support timestamp pagination", method)
+		}
+		return nil
+	}
+	if seen[next] {
+		return fmt.Errorf("%s repeated cursor", method)
+	}
+	seen[next] = true
+	return nil
+}
+
+func pageWrites(page []rawConversationMessage, workspaceID, channelID, source string, rank int, now time.Time, enforceRetention bool) ([]store.MessageWrite, error) {
+	if err := validateMessagePage(page, channelID); err != nil {
+		return nil, err
+	}
+	messages := make([]store.MessageWrite, len(page))
+	for i, raw := range page {
+		raw.Message.Channel = channelID
+		messages[i] = store.MessageWrite{
+			Message:                toStoreMessage(workspaceID, raw.Message, source, rank, raw.RawPayload, now),
+			Mentions:               search.ExtractMentions(raw.Message.Text),
+			EnforceRetention:       enforceRetention,
+			SkipWorkspaceCollision: true,
+		}
+	}
+	return messages, nil
 }
 
 type threadSyncSource struct {
@@ -468,17 +457,10 @@ func normalizeChannelName(value string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(value), "#"))
 }
 
-// skipChannelCollision upserts the channel and reports whether it must be
-// skipped because another workspace already owns it. Slack Connect shared
-// channels legitimately appear under multiple workspaces, so a collision must
-// not abort the whole sync — the workspace that recorded the channel first
-// keeps it, and the channel is skipped here with a warning. Any other upsert
-// error is returned for the caller's fatal path.
+// Slack Connect channels and Grid users can belong to several workspaces.
+// Keep the first owner and skip collisions without aborting the sync.
 func (c *Client) skipChannelCollision(ctx context.Context, st *store.Store, workspaceID string, channel slack.Channel, now time.Time) (bool, error) {
 	err := st.UpsertChannel(ctx, toStoreChannel(workspaceID, channel, now))
-	if err == nil {
-		return false, nil
-	}
 	if store.IsWorkspaceCollision(err, "channel") {
 		c.warnLogger().Warn("skipping channel owned by another workspace",
 			"workspace_id", workspaceID,
@@ -491,16 +473,8 @@ func (c *Client) skipChannelCollision(ctx context.Context, st *store.Store, work
 	return false, err
 }
 
-// skipUserCollision upserts the user and reports whether it must be skipped
-// because another workspace already owns it. Enterprise Grid shares user IDs
-// org-wide and Slack Connect surfaces external members, so the same user can be
-// listed by several workspaces. The workspace that recorded the user first
-// keeps it, and later workspaces skip with a warning instead of aborting.
 func (c *Client) skipUserCollision(ctx context.Context, st *store.Store, workspaceID string, user slack.User, now time.Time) (bool, error) {
 	err := st.UpsertUser(ctx, ToStoreUser(workspaceID, user, now))
-	if err == nil {
-		return false, nil
-	}
 	if store.IsWorkspaceCollision(err, "user") {
 		c.warnLogger().Warn("skipping user owned by another workspace",
 			"workspace_id", workspaceID,
@@ -513,12 +487,6 @@ func (c *Client) skipUserCollision(ctx context.Context, st *store.Store, workspa
 	return false, err
 }
 
-// skipMessageCollision reports whether a message upsert error is a
-// cross-workspace collision the caller should skip rather than propagate.
-// A Slack Connect channel is owned by whichever workspace recorded it first, so
-// its messages keep arriving for every other member workspace — during history
-// sync that must not abort the run, and during tail it must not kill the
-// socket-mode loop.
 func (c *Client) skipMessageCollision(err error, workspaceID, channelID, ts string) bool {
 	if !store.IsWorkspaceCollision(err, "message") {
 		return false
@@ -658,16 +626,6 @@ func (c *Client) channelSyncPlan(ctx context.Context, st *store.Store, workspace
 	return selected, options, nil
 }
 
-func isChannelHistorySkipped(err error) bool {
-	reason := channelSkipReason(err)
-	return reason == "not_in_channel" || reason == "channel_not_found"
-}
-
-func isThreadRepliesSkipped(err error) bool {
-	reason := channelSkipReason(err)
-	return reason == "missing_scope" || reason == "not_in_channel" || reason == "channel_not_found"
-}
-
 type threadSkipTracker struct {
 	mu       sync.Mutex
 	scopes   map[string]string
@@ -769,23 +727,13 @@ func (c *Client) probeDMAccess(ctx context.Context, workspaceID string) (string,
 	if !c.dmPolicy.Enabled(c.tokens.User != "") || c.tokens.User == "" {
 		return "", "", nil
 	}
-	missing := make(map[string]struct{})
-	addMissing := func(scope string) {
-		if scope == "" {
-			return
-		}
-		missing[scope] = struct{}{}
-	}
-
 	dms, err := c.fetchDMs(ctx, workspaceID, nil)
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
 	if err != nil {
 		if isMissingScopeError(err) {
-			addMissing("im:read")
-			addMissing("mpim:read")
-			return joinScopes(missing), "", nil
+			return "im:read,mpim:read", "", nil
 		}
 		return "", "catalog_failed", nil
 	}
@@ -809,6 +757,7 @@ func (c *Client) probeDMAccess(ctx context.Context, workspaceID string) (string,
 
 	// Probe one available conversation per kind. A later successful sample must
 	// not erase a failure or missing scope from the other kind.
+	var missing []string
 	failure := ""
 	for _, sample := range []struct{ channelID, scope string }{
 		{sampleIM, "im:history"}, {sampleMPIM, "mpim:history"},
@@ -821,27 +770,15 @@ func (c *Client) probeDMAccess(ctx context.Context, workspaceID string) (string,
 			Limit:     1,
 		}, nil)
 		if ctx.Err() != nil {
-			return joinScopes(missing), failure, ctx.Err()
+			return strings.Join(missing, ","), failure, ctx.Err()
 		}
 		if isMissingScopeError(historyErr) {
-			addMissing(sample.scope)
+			missing = append(missing, sample.scope)
 		} else if historyErr != nil {
 			failure = "history_failed"
 		}
 	}
-	return joinScopes(missing), failure, ctx.Err()
-}
-
-func joinScopes(scopes map[string]struct{}) string {
-	if len(scopes) == 0 {
-		return ""
-	}
-	out := make([]string, 0, len(scopes))
-	for scope := range scopes {
-		out = append(out, scope)
-	}
-	sort.Strings(out)
-	return strings.Join(out, ",")
+	return strings.Join(missing, ","), failure, ctx.Err()
 }
 
 func (c *Client) userAuthAvailable(ctx context.Context, workspaceID string) (bool, error) {

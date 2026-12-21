@@ -25,10 +25,8 @@ func TestTailExcludesTypedDMsBeforePersistenceAndAcks(t *testing.T) {
 		for _, subtype := range []string{"", "message_changed", "message_deleted", "reply", "thread_broadcast"} {
 			t.Run(kind+"/"+subtype, func(t *testing.T) {
 				server := admissionServer(t, nil, nil)
-				defer server.Close()
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude)
 				st := mustStore(t)
-				defer st.Close()
 				socket := &fakeSocketMode{}
 				err := handleTailFixture(t, client, st, socket, "T123", tailMessageFixture(kind, subtype))
 				require.NoError(t, err)
@@ -51,10 +49,8 @@ func TestTailPreservesDefaultsAndNativeChannelEvents(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%d/%s", tc.policy, tc.kind), func(t *testing.T) {
 			server := admissionServer(t, nil, nil)
-			defer server.Close()
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(tc.policy)
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(tc.policy)
 			st := mustStore(t)
-			defer st.Close()
 			socket := &fakeSocketMode{}
 			require.NoError(t, handleTailFixture(t, client, st, socket, "T123", tailMessageFixture(tc.kind, "")))
 			require.Equal(t, 1, socket.acks)
@@ -108,11 +104,9 @@ func TestTailLookupAdmissionBeforeAck(t *testing.T) {
 				}
 				return true
 			})
-			defer server.Close()
 			var logs bytes.Buffer
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
 			st := mustStore(t)
-			defer st.Close()
 			// A prior/default public kind is deliberately not classification proof.
 			require.NoError(t, st.UpsertChannel(context.Background(), store.Channel{ID: "C123", WorkspaceID: "T123", Kind: "public_channel", Name: "prior", UpdatedAt: time.Unix(1710000000, 0)}))
 			socket := &fakeSocketMode{}
@@ -150,25 +144,14 @@ func TestTailUntypedEventsResolveAgain(t *testing.T) {
 		writeAdmissionJSON(t, w, map[string]any{"ok": true, "channel": channel})
 		return true
 	})
-	defer server.Close()
-	client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+	client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude)
 	st := mustStore(t)
-	defer st.Close()
 	socket := &fakeSocketMode{}
 	require.NoError(t, handleTailFixture(t, client, st, socket, "T123", tailMessageFixture("unrecognized", "")))
-	before := make(map[string][]map[string]any)
-	for _, table := range admissionTables {
-		rows, err := st.QueryReadOnly(context.Background(), "select * from "+table)
-		require.NoError(t, err)
-		before[table] = rows
-	}
+	before := workspaceIdentityRows(t, st)
 	second := tailMessageFixture("", "message_deleted")
 	require.NoError(t, handleTailFixture(t, client, st, socket, "T123", second))
-	for _, table := range admissionTables {
-		after, err := st.QueryReadOnly(context.Background(), "select * from "+table)
-		require.NoError(t, err)
-		require.Equal(t, before[table], after, "a prior positive lookup cannot authorize the later deletion: "+table)
-	}
+	require.Equal(t, before, workspaceIdentityRows(t, st), "a prior positive lookup cannot authorize the later deletion")
 	require.Equal(t, int32(2), lookups.Load())
 	require.Equal(t, 2, socket.acks)
 }
@@ -178,10 +161,8 @@ func TestTailRejectsContradictoryEnvelopeIdentity(t *testing.T) {
 		for _, field := range []string{"channel", "message", "previous_message", "root"} {
 			t.Run(fmt.Sprintf("%d/%s", policy, field), func(t *testing.T) {
 				server := admissionServer(t, nil, nil)
-				defer server.Close()
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(policy)
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(policy)
 				st := mustStore(t)
-				defer st.Close()
 				inner := tailMessageFixture("channel", "message_changed")
 				switch field {
 				case "channel":
@@ -205,10 +186,8 @@ func TestTailAcceptsSharedWorkspaceEnvelope(t *testing.T) {
 	for _, policy := range []admission.DMPolicy{admission.Default, admission.Include, admission.Exclude} {
 		t.Run(fmt.Sprint(policy), func(t *testing.T) {
 			server := admissionServer(t, nil, nil)
-			defer server.Close()
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(policy)
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(policy)
 			st := mustStore(t)
-			defer st.Close()
 			inner := tailMessageFixture("channel", "message_changed")
 			inner["ts"] = "1720000000.000000"
 			inner["team"] = "THOST"
@@ -244,8 +223,7 @@ func TestTailLookupCancellationDoesNotAck(t *testing.T) {
 				}
 				return true
 			})
-			defer func() { cancel(); server.Close() }()
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude)
 			if rateLimited {
 				client.sleep = func(ctx context.Context, delay time.Duration) error {
 					require.Equal(t, time.Minute, delay)
@@ -255,7 +233,6 @@ func TestTailLookupCancellationDoesNotAck(t *testing.T) {
 				}
 			}
 			st := mustStore(t)
-			defer st.Close()
 			socket := &fakeSocketMode{}
 			event := tailFixtureEvent(t, "T123", tailMessageFixture("", "message_changed"))
 			result := make(chan error, 1)
@@ -308,10 +285,8 @@ func TestTailMetadataAdmissionAndWorkspaceOwnership(t *testing.T) {
 					writeAdmissionJSON(t, w, map[string]any{"ok": true, "channel": channel})
 					return true
 				})
-				defer server.Close()
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(tc.policy)
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(tc.policy)
 				st := mustStore(t)
-				defer st.Close()
 				if tc.owner != "" {
 					require.NoError(t, st.UpsertChannel(context.Background(), store.Channel{ID: "C123", WorkspaceID: tc.owner, Name: "original", IsArchived: operation == "channel_unarchive", UpdatedAt: time.Unix(1710000000, 0)}))
 				}
@@ -403,19 +378,12 @@ func TestTailLookupRequiresNativeSuccessBeforeAdmission(t *testing.T) {
 					writeAdmissionJSON(t, w, payload)
 					return true
 				})
-				defer server.Close()
 				var logs bytes.Buffer
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				ctx := context.Background()
 				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Kind: "public_channel", Name: "retained", RawJSON: `{"retained":true}`, UpdatedAt: time.Unix(1710000000, 0)}))
-				before := map[string][]map[string]any{}
-				for _, table := range admissionTables {
-					var err error
-					before[table], err = st.QueryReadOnly(ctx, "select * from "+table)
-					require.NoError(t, err)
-				}
+				before := workspaceIdentityRows(t, st)
 				inner := tailMessageFixture("", "message_changed")
 				if metadata {
 					inner = map[string]any{"type": "channel_rename", "channel": map[string]any{"id": "C123", "name": "metadata-content-canary"}}
@@ -429,11 +397,7 @@ func TestTailLookupRequiresNativeSuccessBeforeAdmission(t *testing.T) {
 				}
 				require.Zero(t, socket.acks)
 				require.Equal(t, 1, server.calls("conversations.info"))
-				for _, table := range admissionTables {
-					after, err := st.QueryReadOnly(ctx, "select * from "+table)
-					require.NoError(t, err)
-					require.Equal(t, before[table], after, table)
-				}
+				require.Equal(t, before, workspaceIdentityRows(t, st))
 				assertAdmissionCanariesAbsent(t, st, logs.String()+err.Error(), "tail-content-canary", "metadata-content-canary", "lookup-name-canary", "lookup-content-canary", "DOTHER")
 			})
 		}

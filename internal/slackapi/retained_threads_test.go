@@ -24,7 +24,6 @@ func TestRetainedThreadScope(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			retainedOwnerSeed(t, st, "1710000001.000000")
 			_, err := st.PrepareThreadWork(ctx, SourceUser, "T123", "C123", nil)
 			require.NoError(t, err)
@@ -79,7 +78,6 @@ func TestRetainedThreadDrainAndNewGeneration(t *testing.T) {
 		t.Run(fmt.Sprintf("renew=%t", renew), func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			for i := 0; i < 61; i++ {
 				retainedOwnerSeed(t, st, fmt.Sprintf("17100000%02d.000000", i))
 			}
@@ -123,7 +121,6 @@ func TestRetainedThreadFailuresKeepWork(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			retainedOwnerSeed(t, st, "1710000001.000000")
 			prior := store.APIHistoryState{Complete: true, Latest: "1710000200.000000"}
 			require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", prior))
@@ -180,7 +177,6 @@ func TestRetainedThreadPageSuccessKeepsCurrentWork(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const rootTS = "1710000001.000000"
 			retainedOwnerSeed(t, st, rootTS)
 			initial, err := st.PrepareThreadWork(ctx, SourceUser, "T123", "C123", nil)
@@ -290,7 +286,6 @@ func TestHistoryPageChildrenPersistThreadWork(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const rootTS, childTS = "1710000001.000000", "1710000002.000000"
 			now := time.Unix(1710000400, 0).UTC()
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
@@ -431,7 +426,6 @@ func TestRetainedThreadRevivalRequeuesCanceledWork(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const rootTS, childTS = "1710000001.000000", "1710000002.000000"
 			now := time.Unix(1710000400, 0).UTC()
 			retainedOwnerSeed(t, st, rootTS)
@@ -767,7 +761,6 @@ func TestRetainedThreadUnattemptedRevocationCanAcquireLaterPage(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const firstTS, secondTS, childTS = "1710000001.000000", "1710000002.000000", "1710000003.000000"
 			retainedOwnerSeed(t, st, firstTS)
 			retainedOwnerSeed(t, st, secondTS)
@@ -878,7 +871,6 @@ func TestRetainedThreadUnattemptedRevocationCanAcquireLaterPage(t *testing.T) {
 
 func TestTailDeletionRetiresPendingThread(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	ctx := context.Background()
 	retainedOwnerSeed(t, st, "1710000001.000000")
 	for _, source := range []string{SourceUser, "mcp"} {
@@ -920,7 +912,6 @@ func TestOrdinarySyncReconcilesMergedTombstoneSkips(t *testing.T) {
 		t.Run(marker, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const ts = "1710000001.000000"
 			const skipQuery = "select * from sync_state where source_name='api-user' and entity_type='thread_skip'"
 			first, replies := true, 0
@@ -999,7 +990,6 @@ func TestOrdinarySyncReconcilesMergedTombstoneSkips(t *testing.T) {
 func TestRetainedThreadRespectsDMExclusion(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	now := time.Unix(1710000000, 0).UTC()
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "D123", WorkspaceID: "T123", Name: "dm", Kind: "im", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{ChannelID: "D123", WorkspaceID: "T123", TS: "1710000001.000000", ReplyCount: 1, SourceName: SourceUser, SourceRank: 1, RawJSON: "{}", UpdatedAt: now}, nil))
@@ -1027,7 +1017,6 @@ func TestRetainedThreadPreservesRetentionAndFullRestore(t *testing.T) {
 		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			retainedOwnerSeed(t, st, "1710000001.000000")
 			require.NoError(t, st.SetSyncState(ctx, "retention", "channel_floor", "T123|C123", "1710000010.000000"))
 			require.NoError(t, st.SetSyncState(ctx, "retention", "channel_seed", "T123|C123", "1"))
@@ -1059,7 +1048,6 @@ func TestRetainedThreadRevocationDuringHTTP(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			const rootTS = "1710000001.000000"
 			retainedOwnerSeed(t, st, rootTS)
 			key := "T123|C123|" + rootTS
@@ -1147,7 +1135,6 @@ func TestRetainedThreadRevocationDuringHTTP(t *testing.T) {
 func TestRetainedThreadCachedSkipCannotReplaceNewerWork(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	retainedOwnerSeed(t, st, "1710000001.000000")
 	retainedOwnerSeed(t, st, "1710000002.000000")
 	const secondKey = "T123|C123|1710000002.000000"
@@ -1176,7 +1163,6 @@ func TestRetainedThreadCachedSkipCannotReplaceNewerWork(t *testing.T) {
 func TestFullThreadSkipCleanupStaysWithinWorkspace(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	const rootTS = "1710000001.000000"
 	now := time.Unix(1710000000, 0).UTC()
 	for _, id := range []string{"T1", "T2"} {

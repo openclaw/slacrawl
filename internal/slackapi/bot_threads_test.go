@@ -65,7 +65,6 @@ func TestSyncBotChannelThreads(t *testing.T) {
 			}))
 			defer server.Close()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			client := NewWithOptions(config.Tokens{Bot: "xoxb-fixture"}, server.URL+"/", server.Client())
 			client.now = func() time.Time { return time.Unix(1710000100, 0) }
 			noJoin := false
@@ -134,7 +133,6 @@ func TestSyncRejectedUserDoesNotFallBackToBotReplies(t *testing.T) {
 			}))
 			defer server.Close()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			client := NewWithOptions(config.Tokens{Bot: "xoxb-fixture", User: "xoxp-fixture"}, server.URL+"/", server.Client()).WithDMPolicy(admission.Exclude)
 			require.NoError(t, client.Sync(context.Background(), st, SyncOptions{}))
 			want := int32(1)

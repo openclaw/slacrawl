@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +25,7 @@ func TestFetchDMsReturnsNilWhenUserClientMissing(t *testing.T) {
 func TestFetchDMsHappyPath(t *testing.T) {
 	var seenTeamID string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		values := mustDMFormValues(r)
+		values := mustFormValues(r)
 		seenTeamID = values.Get("team_id")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"channels":[
@@ -52,7 +51,7 @@ func TestFetchDMsHandlesPagination(t *testing.T) {
 	var calls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		values := mustDMFormValues(r)
+		values := mustFormValues(r)
 		cursor := values.Get("cursor")
 		w.Header().Set("Content-Type", "application/json")
 		switch cursor {
@@ -81,7 +80,7 @@ func TestFetchDMsRejectsRepeatedCursor(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/conversations.list", r.URL.Path)
 		calls++
-		cursors = append(cursors, mustDMFormValues(r).Get("cursor"))
+		cursors = append(cursors, mustFormValues(r).Get("cursor"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"D1","is_im":true,"user":"U1"}],"response_metadata":{"next_cursor":"cursor-private-canary"}}`))
 	}))
@@ -175,12 +174,8 @@ func TestDMChannelNameForIMAndMPIM(t *testing.T) {
 	name := dmChannelName(longMPIM, nil)
 	require.True(t, strings.HasSuffix(name, "..."))
 	require.LessOrEqual(t, len([]rune(name)), 40)
-}
 
-func mustDMFormValues(r *http.Request) url.Values {
-	_ = r.ParseForm()
-	if r.Form != nil {
-		return r.Form
-	}
-	panic("missing form values")
+	mpim.Members = []string{"U3", "U4"}
+	userByID["U4"] = slack.User{Name: strings.Repeat("海", 36)}
+	require.Equal(t, "carol,"+strings.Repeat("海", 31)+"...", dmChannelName(mpim, userByID))
 }
