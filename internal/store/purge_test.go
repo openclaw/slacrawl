@@ -12,9 +12,7 @@ import (
 )
 
 func TestPurgeMessagesPreviewsAndDeletesMessageOwnedRows(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	oldTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -29,7 +27,7 @@ func TestPurgeMessagesPreviewsAndDeletesMessageOwnedRows(t *testing.T) {
 	upsertPurgeTestMessage(t, st, "T2", "C2", oldTime, "other workspace", "F4", "files/cc/other.txt", 30)
 	requireMessageFTSParity(t, st)
 
-	_, err = st.DB().ExecContext(ctx, `
+	_, err := st.DB().ExecContext(ctx, `
 insert into embedding_jobs (channel_id, ts, state, created_at)
 values (?, ?, 'pending', ?), (?, ?, 'pending', ?)
 `, "C1", slackTSFromTime(oldTime), formatDBTime(oldTime), "C1", slackTSFromTime(newTime), formatDBTime(newTime))
@@ -74,15 +72,13 @@ values (?, ?, 'pending', ?), (?, ?, 'pending', ?)
 }
 
 func TestVacuumRebuildsMessageFTSRowIDs(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	upsertPurgeTestMessage(t, st, "T1", "C1", now, "first vacuum message", "F1", "", 0)
 	upsertPurgeTestMessage(t, st, "T1", "C1", now.Add(time.Second), "second vacuum message", "F2", "", 0)
 
-	_, err = st.DB().ExecContext(ctx, `
+	_, err := st.DB().ExecContext(ctx, `
 delete from message_fts;
 insert into message_fts (rowid, message_key, content) values
   (1001, 'C1|wrong-one', 'wrong one'),
@@ -178,9 +174,7 @@ func TestVacuumRejectsInMemoryDatabaseWithoutDamagingIndex(t *testing.T) {
 }
 
 func TestVacuumCancellationRecoversIndexForSameStore(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 	message := Message{
 		ChannelID: "C1", TS: "1.000001", WorkspaceID: "T1",
 		Text: "vacuum cancellation recovery", NormalizedText: "vacuum cancellation recovery",
@@ -188,7 +182,7 @@ func TestVacuumCancellationRecoversIndexForSameStore(t *testing.T) {
 	}
 	require.NoError(t, st.UpsertMessage(context.Background(), message, nil))
 	ctx, cancel := context.WithCancel(context.Background())
-	err = st.vacuum(ctx, cancel)
+	err := st.vacuum(ctx, cancel)
 	require.ErrorIs(t, err, context.Canceled)
 	requireMessageFTSParity(t, st)
 	matches, err := st.Search(context.Background(), "", "cancellation recovery", 10)
@@ -283,9 +277,7 @@ func TestOpenRepairsInterruptedVacuumSearchIndex(t *testing.T) {
 }
 
 func TestPurgeMessagesCompactsRetainedEventHistoryBySourceAndType(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	oldTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -350,16 +342,14 @@ order by channel_id, event_type, source_name, id
 }
 
 func TestPurgeMessagesWorkspaceScopeKeepsOtherWorkspaceRows(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	oldTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
 	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	upsertPurgeTestMessage(t, st, "T1", "C1", oldTime, "target workspace", "F1", "files/aa/t1.txt", 10)
 	upsertPurgeTestMessage(t, st, "T2", "C2", oldTime, "other workspace", "F2", "files/bb/t2.txt", 20)
-	_, err = st.DB().ExecContext(ctx, `
+	_, err := st.DB().ExecContext(ctx, `
 insert into embedding_jobs (channel_id, ts, state, created_at)
 values (?, ?, 'pending', ?), (?, ?, 'pending', ?)
 `, "C1", slackTSFromTime(oldTime), formatDBTime(oldTime), "C2", slackTSFromTime(oldTime), formatDBTime(oldTime))
@@ -413,9 +403,7 @@ values (?, ?, 'pending', ?), (?, ?, 'pending', ?)
 }
 
 func TestPurgeMessagesIncludesDesktopDraftTimestamps(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	oldTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -443,9 +431,7 @@ func TestPurgeMessagesIncludesDesktopDraftTimestamps(t *testing.T) {
 }
 
 func TestPurgeMessagesPreservesNewerUntimedDraftWithinCutoffSecond(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	second := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -455,7 +441,7 @@ func TestPurgeMessagesPreservesNewerUntimedDraftWithinCutoffSecond(t *testing.T)
 	} {
 		require.NoError(t, st.UpsertMessage(ctx, message, nil))
 	}
-	_, err = st.DB().ExecContext(ctx, `
+	_, err := st.DB().ExecContext(ctx, `
 update messages
 set updated_at = case ts
   when 'draft:old' then ?
@@ -474,9 +460,7 @@ where ts in ('draft:old', 'draft:new')
 }
 
 func TestPurgeMessagesConservativelyHandlesSecondPrecisionDraft(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	second := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -493,9 +477,7 @@ func TestPurgeMessagesConservativelyHandlesSecondPrecisionDraft(t *testing.T) {
 }
 
 func TestPurgeMessagesFallsBackForLegacyTruncatedDraftTimestamp(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	recent := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -515,9 +497,7 @@ func TestPurgeMessagesFallsBackForLegacyTruncatedDraftTimestamp(t *testing.T) {
 }
 
 func TestPurgeMessagesHandlesPreUnixNanoCutoff(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -533,9 +513,7 @@ func TestPurgeMessagesHandlesPreUnixNanoCutoff(t *testing.T) {
 }
 
 func TestPurgeMessagesPreservesNanosecondCutoffSemantics(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	second := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -559,9 +537,7 @@ func TestPurgeMessagesPreservesNanosecondCutoffSemantics(t *testing.T) {
 }
 
 func TestPurgeMessagesSetsScopedMonotonicRetentionFloors(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
@@ -575,7 +551,7 @@ func TestPurgeMessagesSetsScopedMonotonicRetentionFloors(t *testing.T) {
 	upsertPurgeTestMessage(t, st, "T1", "C1", now.Add(-180*24*time.Hour), "old", "F1", "", 0)
 
 	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 1, time.UTC)
-	_, err = st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1"})
+	_, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1"})
 	require.NoError(t, err)
 	require.Empty(t, purgeTestCursor(t, st, "T1", "C1").RetentionFloor)
 
@@ -607,13 +583,11 @@ func TestPurgeMessagesSetsScopedMonotonicRetentionFloors(t *testing.T) {
 }
 
 func TestPurgeMessagesDoesNotChangeLastSyncAt(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	lastSync := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
-	_, err = st.DB().ExecContext(ctx, `
+	_, err := st.DB().ExecContext(ctx, `
 insert into sync_state (source_name, entity_type, entity_id, value, updated_at)
 values ('api-bot', 'messages', 'C1', 'done', ?)
 `, formatDBTime(lastSync))
@@ -655,9 +629,7 @@ func TestShouldEnforceRetention(t *testing.T) {
 }
 
 func TestPurgeMessagesUsesThreadRootForRetention(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	rootTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -685,9 +657,7 @@ func TestPurgeMessagesUsesThreadRootForRetention(t *testing.T) {
 }
 
 func TestPurgeMessagesSetsFloorForMessageOnlyChannel(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	oldTime := time.Date(2025, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -697,7 +667,7 @@ func TestPurgeMessagesSetsFloorForMessageOnlyChannel(t *testing.T) {
 		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
 	}, nil))
 
-	_, err = st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1", Delete: true})
+	_, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1", Delete: true})
 	require.NoError(t, err)
 	floor, err := st.ChannelRetentionFloor(ctx, "T1", "C-without-metadata")
 	require.NoError(t, err)
@@ -709,13 +679,11 @@ func TestPurgeMessagesSetsFloorForMessageOnlyChannel(t *testing.T) {
 }
 
 func TestGlobalPurgeFloorAppliesToFutureWorkspaces(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	_, err = st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, Delete: true})
+	_, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, Delete: true})
 	require.NoError(t, err)
 	require.NoError(t, st.UpsertChannel(ctx, Channel{
 		ID: "C-new", WorkspaceID: "T-new", Name: "new", Kind: "public_channel", RawJSON: "{}", UpdatedAt: cutoff,
@@ -724,9 +692,7 @@ func TestGlobalPurgeFloorAppliesToFutureWorkspaces(t *testing.T) {
 }
 
 func TestWithUnreferencedPurgeMediaRechecksReferences(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -752,9 +718,7 @@ func TestWithUnreferencedPurgeMediaRechecksReferences(t *testing.T) {
 }
 
 func TestUnreferencedPurgeMediaUsesReadSnapshot(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -783,13 +747,11 @@ func TestUnreferencedPurgeMediaUsesReadSnapshot(t *testing.T) {
 }
 
 func TestRetentionAwareUpsertIsAtomicAndAllowsExistingRows(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := openBatchTestStore(t)
 
 	ctx := context.Background()
 	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	_, err = st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1", Delete: true})
+	_, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, WorkspaceID: "T1", Delete: true})
 	require.NoError(t, err)
 	oldTime := cutoff.Add(-24 * time.Hour)
 	old := Message{

@@ -35,14 +35,8 @@ func TestResolvePurgeCutoff(t *testing.T) {
 }
 
 func TestPurgeCommandPreviewsThenDeletes(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	oldTime := now.Add(-120 * 24 * time.Hour)
@@ -78,12 +72,8 @@ func TestPurgeCommandPreviewsThenDeletes(t *testing.T) {
 	}, nil))
 	require.NoError(t, st.Close())
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	args := []string{"--config", configPath, "--json", "purge", "--older-than", "90d", "--workspace", "T1"}
-	require.NoError(t, app.Run(context.Background(), args))
-	var preview purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &preview))
+	flags := []string{"--older-than", "90d", "--workspace", "T1"}
+	preview := runPurgeJSON(t, configPath, now, flags...)
 	require.True(t, preview.DryRun)
 	require.Equal(t, int64(1), preview.Messages)
 	require.Equal(t, int64(1), preview.CachedMediaFiles)
@@ -92,11 +82,7 @@ func TestPurgeCommandPreviewsThenDeletes(t *testing.T) {
 	require.FileExists(t, retainedTarget)
 	require.Equal(t, int64(2), purgeTestMessageCount(t, dbPath))
 
-	stdout.Reset()
-	args = append(args, "--force", "--vacuum")
-	require.NoError(t, app.Run(context.Background(), args))
-	var executed purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &executed))
+	executed := runPurgeJSON(t, configPath, now, append(flags, "--force", "--vacuum")...)
 	require.False(t, executed.DryRun)
 	require.True(t, executed.Vacuumed)
 	require.Equal(t, int64(1), executed.CachedMediaDeleted)
@@ -125,13 +111,7 @@ func TestPurgeCommandValidatesSafetyFlags(t *testing.T) {
 }
 
 func TestPurgeCommandPreviewsAndCompactsRetainedMessageEvents(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = ""
-	require.NoError(t, cfg.Save(configPath))
+	configPath, dbPath := purgeFixture(t, "")
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	messageTime := now.Add(-24 * time.Hour)
@@ -151,25 +131,14 @@ values ('C1', ?, 'message', 'desktop-indexeddb', ?, ?)
 	}
 	require.NoError(t, st.Close())
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	args := []string{
-		"--config", configPath, "--json", "purge", "--before", "2026-01-01",
-		"--keep-message-events", "2", "--keep-media",
-	}
-	require.NoError(t, app.Run(context.Background(), args))
-	var preview purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &preview))
+	flags := []string{"--before", "2026-01-01", "--keep-message-events", "2", "--keep-media"}
+	preview := runPurgeJSON(t, configPath, now, flags...)
 	require.True(t, preview.DryRun)
 	require.Equal(t, 2, preview.KeepMessageEvents)
 	require.Equal(t, int64(3), preview.CompactedMessageEvents)
 	require.Equal(t, int64(5), purgeTestTableCount(t, dbPath, "message_events"))
 
-	stdout.Reset()
-	args = append(args, "--force")
-	require.NoError(t, app.Run(context.Background(), args))
-	var executed purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &executed))
+	executed := runPurgeJSON(t, configPath, now, append(flags, "--force")...)
 	require.False(t, executed.DryRun)
 	require.Equal(t, int64(3), executed.CompactedMessageEvents)
 	require.Equal(t, int64(2), purgeTestTableCount(t, dbPath, "message_events"))
@@ -177,14 +146,8 @@ values ('C1', ?, 'message', 'desktop-indexeddb', ?, ?)
 }
 
 func TestPurgeCommandKeepMedia(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	mediaPath := "files/aa/kept.txt"
@@ -193,26 +156,12 @@ func TestPurgeCommandKeepMedia(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
 	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
 
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-		Files: []store.MessageFile{{
-			FileID: "F1", Name: "kept.txt", MediaPath: mediaPath, ContentSize: 4,
-			FetchStatus: "fetched", RawJSON: "{}", UpdatedAt: oldTime,
-		}},
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now, store.MessageFile{
+		FileID: "F1", Name: "kept.txt", MediaPath: mediaPath, ContentSize: 4,
+		FetchStatus: "fetched", RawJSON: "{}",
+	})
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	require.NoError(t, app.Run(context.Background(), []string{
-		"--config", configPath, "--json", "purge", "--older-than", "90d", "--force", "--keep-media",
-	}))
-	var response purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &response))
+	response := runPurgeJSON(t, configPath, now, "--older-than", "90d", "--force", "--keep-media")
 	require.True(t, response.KeepMedia)
 	require.Zero(t, response.CachedMediaDeleted)
 	require.FileExists(t, target)
@@ -220,30 +169,16 @@ func TestPurgeCommandKeepMedia(t *testing.T) {
 }
 
 func TestPurgeCommandRequiresCacheDirBeforeDeletingMedia(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = ""
-	require.NoError(t, cfg.Save(configPath))
+	configPath, dbPath := purgeFixture(t, "")
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-		Files: []store.MessageFile{{
-			FileID: "F1", Name: "old.txt", MediaPath: "files/aa/old.txt",
-			FetchStatus: "fetched", RawJSON: "{}", UpdatedAt: oldTime,
-		}},
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now, store.MessageFile{
+		FileID: "F1", Name: "old.txt", MediaPath: "files/aa/old.txt",
+		FetchStatus: "fetched", RawJSON: "{}",
+	})
 
 	app := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, now: func() time.Time { return now }}
-	err = app.Run(context.Background(), []string{
+	err := app.Run(context.Background(), []string{
 		"--config", configPath, "purge", "--older-than", "90d", "--force",
 	})
 	require.ErrorContains(t, err, "cache dir is required")
@@ -251,23 +186,10 @@ func TestPurgeCommandRequiresCacheDirBeforeDeletingMedia(t *testing.T) {
 }
 
 func TestPurgeCommandWithoutCacheDirDeletesDatabaseOnlyRows(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = ""
-	require.NoError(t, cfg.Save(configPath))
+	configPath, dbPath := purgeFixture(t, "")
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now)
 
 	app := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, now: func() time.Time { return now }}
 	require.NoError(t, app.Run(context.Background(), []string{
@@ -277,14 +199,8 @@ func TestPurgeCommandWithoutCacheDirDeletesDatabaseOnlyRows(t *testing.T) {
 }
 
 func TestPurgeCommandRetriesOrphanedMediaCleanup(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 	st, err := store.Open(dbPath)
 	require.NoError(t, err)
 	require.NoError(t, st.Close())
@@ -295,59 +211,28 @@ func TestPurgeCommandRetriesOrphanedMediaCleanup(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("orphan"), 0o600))
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	require.NoError(t, app.Run(context.Background(), []string{
-		"--config", configPath, "--json", "purge", "--older-than", "90d",
-	}))
-	var preview purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &preview))
+	preview := runPurgeJSON(t, configPath, now, "--older-than", "90d")
 	require.True(t, preview.DryRun)
 	require.Equal(t, int64(1), preview.CachedMediaFiles)
 	require.FileExists(t, target)
 
-	stdout.Reset()
-	require.NoError(t, app.Run(context.Background(), []string{
-		"--config", configPath, "--json", "purge", "--older-than", "90d", "--force",
-	}))
-	var response purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &response))
+	response := runPurgeJSON(t, configPath, now, "--older-than", "90d", "--force")
 	require.Zero(t, response.Messages)
 	require.Equal(t, int64(1), response.CachedMediaDeleted)
 	require.NoFileExists(t, target)
 }
 
 func TestPurgeCommandReportsMissingSelectedMedia(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-		Files: []store.MessageFile{{
-			FileID: "F1", Name: "missing.txt", MediaPath: "files/aa/missing.txt", ContentSize: 42,
-			FetchStatus: "fetched", RawJSON: "{}", UpdatedAt: oldTime,
-		}},
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now, store.MessageFile{
+		FileID: "F1", Name: "missing.txt", MediaPath: "files/aa/missing.txt", ContentSize: 42,
+		FetchStatus: "fetched", RawJSON: "{}",
+	})
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	require.NoError(t, app.Run(context.Background(), []string{
-		"--config", configPath, "--json", "purge", "--older-than", "90d", "--force",
-	}))
-	var response purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &response))
+	response := runPurgeJSON(t, configPath, now, "--older-than", "90d", "--force")
 	require.Equal(t, int64(1), response.CachedMediaFiles)
 	require.Equal(t, int64(42), response.CachedMediaBytes)
 	require.Zero(t, response.CachedMediaDeleted)
@@ -359,36 +244,19 @@ func TestPurgeCommandReportsPostCommitCleanupFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires additional privileges on Windows")
 	}
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
-	// A media root symlinked to a directory is a supported setup, so it no
-	// longer fails cleanup. Point it at a regular file instead: that is a
-	// genuinely broken cache, and the purge must still report the failure
-	// after the database transaction has already committed.
-	brokenRoot := filepath.Join(dir, "not-a-directory")
+	brokenRoot := filepath.Join(t.TempDir(), "not-a-directory")
 	require.NoError(t, os.WriteFile(brokenRoot, []byte("not a media root"), 0o600))
 	require.NoError(t, os.Symlink(brokenRoot, filepath.Join(cacheDir, "media")))
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now)
 
 	var stdout bytes.Buffer
 	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	err = app.Run(context.Background(), []string{
+	err := app.Run(context.Background(), []string{
 		"--config", configPath, "--json", "purge", "--older-than", "90d", "--force",
 	})
 	require.ErrorContains(t, err, "database purge committed")
@@ -403,40 +271,25 @@ func TestPurgeCommandSucceedsWithSymlinkedMediaRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires additional privileges on Windows")
 	}
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cacheDir := filepath.Join(dir, "cache")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = cacheDir
-	require.NoError(t, cfg.Save(configPath))
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	configPath, dbPath := purgeFixture(t, cacheDir)
 	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
-	// Attachment caches are routinely parked on another volume. files fetch
-	// has always written through such a symlink, but every read path rejected
-	// it, so purge failed permanently on a cache slacrawl itself filled.
 	require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(cacheDir, "media")))
 
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
-	oldTime := now.Add(-120 * 24 * time.Hour)
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
-		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
-		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
-	}, nil))
-	require.NoError(t, st.Close())
+	seedOldPurgeMessage(t, dbPath, now)
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
-	require.NoError(t, app.Run(context.Background(), []string{
-		"--config", configPath, "--json", "purge", "--older-than", "90d", "--force",
-	}), "a symlinked media root must not fail the purge")
-
-	var response purgeResponse
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &response))
+	response := runPurgeJSON(t, configPath, now, "--older-than", "90d", "--force")
 	require.Equal(t, int64(1), response.Messages)
 	require.Zero(t, purgeTestMessageCount(t, dbPath))
+}
+
+func TestMergePurgeMediaCountsEachPathAtItsLargestSize(t *testing.T) {
+	selected := []store.PurgeMedia{{Path: "b", Size: 4}, {Path: "a", Size: 2}}
+	cached := []media.CachedFile{{Path: "a", Size: 3}, {Path: "b", Size: 1}, {Path: "c"}}
+	require.Equal(t, []store.PurgeMedia{
+		{Path: "a", Size: 3}, {Path: "b", Size: 4}, {Path: "c"},
+	}, mergePurgeMedia(selected, cached))
 }
 
 func TestRemovePurgeMediaContinuesAfterFailure(t *testing.T) {
@@ -453,7 +306,7 @@ func TestRemovePurgeMediaContinuesAfterFailure(t *testing.T) {
 	goodPath := filepath.Join(root, "files", "bb", "good.txt")
 	require.NoError(t, os.WriteFile(goodPath, []byte("good"), 0o600))
 
-	deleted, missing, failures, completed, errs := removePurgeMedia(cacheDir, []store.PurgeMedia{
+	deleted, missing, failures, errs := removePurgeMedia(cacheDir, []store.PurgeMedia{
 		{Path: "files/aa/bad.txt"},
 		{Path: "files/bb/good.txt"},
 		{Path: "files/cc/missing.txt"},
@@ -461,10 +314,47 @@ func TestRemovePurgeMediaContinuesAfterFailure(t *testing.T) {
 	require.Equal(t, int64(1), deleted)
 	require.Equal(t, int64(1), missing)
 	require.Equal(t, []string{"files/aa/bad.txt"}, failures)
-	require.Equal(t, []string{"files/bb/good.txt", "files/cc/missing.txt"}, completed)
 	require.Len(t, errs, 1)
 	require.NoFileExists(t, goodPath)
 	require.FileExists(t, filepath.Join(outside, "bad.txt"))
+}
+
+func purgeFixture(t *testing.T, cacheDir string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	cfg := config.Default()
+	cfg.DBPath = filepath.Join(dir, "slacrawl.db")
+	cfg.CacheDir = cacheDir
+	require.NoError(t, cfg.Save(configPath))
+	return configPath, cfg.DBPath
+}
+
+func seedOldPurgeMessage(t *testing.T, dbPath string, now time.Time, files ...store.MessageFile) {
+	t.Helper()
+	st, err := store.Open(dbPath)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	oldTime := now.Add(-120 * 24 * time.Hour)
+	for i := range files {
+		files[i].UpdatedAt = oldTime
+	}
+	require.NoError(t, st.UpsertMessage(t.Context(), store.Message{
+		WorkspaceID: "T1", ChannelID: "C1", TS: purgeTestSlackTS(oldTime),
+		Text: "old", NormalizedText: "old", SourceRank: 2, SourceName: "api-bot", RawJSON: "{}", UpdatedAt: oldTime,
+		Files: files,
+	}, nil))
+}
+
+func runPurgeJSON(t *testing.T, configPath string, now time.Time, flags ...string) purgeResponse {
+	t.Helper()
+	var stdout bytes.Buffer
+	app := &App{Stdout: &stdout, Stderr: &stdout, now: func() time.Time { return now }}
+	args := []string{"--config", configPath, "--json", "purge"}
+	require.NoError(t, app.Run(t.Context(), append(args, flags...)))
+	var response purgeResponse
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &response))
+	return response
 }
 
 func purgeTestMessageCount(t *testing.T, dbPath string) int64 {
