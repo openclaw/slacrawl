@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -110,10 +111,7 @@ type SyncConfig struct {
 // AutoJoinResolved returns whether the bot should auto-join public channels
 // it encounters during sync. Defaults to true for backwards compatibility.
 func (s SyncConfig) AutoJoinResolved() bool {
-	if s.AutoJoin == nil {
-		return true
-	}
-	return *s.AutoJoin
+	return s.AutoJoin == nil || *s.AutoJoin
 }
 
 type SearchConfig struct {
@@ -154,13 +152,10 @@ func Default() Config {
 		CacheDir: filepath.ToSlash(paths.CacheDir),
 		LogDir:   filepath.ToSlash(paths.LogDir),
 		Slack: SlackConfig{
-			Bot:  TokenConfig{Enabled: true, TokenEnv: "SLACK_BOT_TOKEN"},
-			App:  TokenConfig{Enabled: true, TokenEnv: "SLACK_APP_TOKEN"},
-			User: TokenConfig{Enabled: true, TokenEnv: "SLACK_USER_TOKEN"},
-			Desktop: DesktopConfig{
-				Enabled: true,
-				Path:    "",
-			},
+			Bot:     TokenConfig{Enabled: true, TokenEnv: "SLACK_BOT_TOKEN"},
+			App:     TokenConfig{Enabled: true, TokenEnv: "SLACK_APP_TOKEN"},
+			User:    TokenConfig{Enabled: true, TokenEnv: "SLACK_USER_TOKEN"},
+			Desktop: DesktopConfig{Enabled: true},
 			MCP: MCPConfig{
 				Enabled:         true,
 				Transport:       "http",
@@ -234,62 +229,39 @@ func (c *Config) Normalize() error {
 		return errors.New("remote.auth.token_source must be env, keyring, or none")
 	}
 
-	if c.Version == 0 {
-		c.Version = 1
-	}
+	defaults := Default()
+	c.Version = cmp.Or(c.Version, defaults.Version)
 	if c.Sync.Concurrency <= 0 {
-		c.Sync.Concurrency = 4
+		c.Sync.Concurrency = defaults.Sync.Concurrency
 	}
 	if c.Sync.MaxFileBytes <= 0 {
-		c.Sync.MaxFileBytes = 100 << 20
+		c.Sync.MaxFileBytes = defaults.Sync.MaxFileBytes
 	}
-	if c.Search.DefaultMode == "" {
-		c.Search.DefaultMode = "auto"
-	}
-	if c.Share.RepoPath == "" {
-		c.Share.RepoPath = Default().Share.RepoPath
-	}
-	if c.Share.Branch == "" {
-		c.Share.Branch = "main"
-	}
-	if c.Share.StaleAfter == "" {
-		c.Share.StaleAfter = "15m"
-	}
-	if c.Sync.DesktopRefreshEvery == "" {
-		c.Sync.DesktopRefreshEvery = "5m"
-	}
-	defaults := Default().Slack.MCP
-	if c.Slack.MCP.Transport == "" {
-		c.Slack.MCP.Transport = defaults.Transport
-	}
+	c.Search.DefaultMode = cmp.Or(c.Search.DefaultMode, defaults.Search.DefaultMode)
+	c.Share.RepoPath = cmp.Or(c.Share.RepoPath, defaults.Share.RepoPath)
+	c.Share.Branch = cmp.Or(c.Share.Branch, defaults.Share.Branch)
+	c.Share.StaleAfter = cmp.Or(c.Share.StaleAfter, defaults.Share.StaleAfter)
+	c.Sync.DesktopRefreshEvery = cmp.Or(c.Sync.DesktopRefreshEvery, defaults.Sync.DesktopRefreshEvery)
+	mcp := defaults.Slack.MCP
+	c.Slack.MCP.Transport = cmp.Or(c.Slack.MCP.Transport, mcp.Transport)
 	c.Slack.MCP.Transport = strings.ToLower(strings.TrimSpace(c.Slack.MCP.Transport))
 	if c.Slack.MCP.Transport != "http" && c.Slack.MCP.Transport != "stdio" {
 		return fmt.Errorf("slack.mcp.transport must be http or stdio, got %q", c.Slack.MCP.Transport)
 	}
-	if c.Slack.MCP.BaseURL == "" {
-		c.Slack.MCP.BaseURL = defaults.BaseURL
-	}
+	c.Slack.MCP.BaseURL = cmp.Or(c.Slack.MCP.BaseURL, mcp.BaseURL)
 	if c.Slack.MCP.Transport == "stdio" && strings.TrimSpace(c.Slack.MCP.Command) == "" {
 		return errors.New("slack.mcp.command is required for stdio transport")
 	}
 	c.Slack.MCP.EnvAllowlist = normalizeStringList(c.Slack.MCP.EnvAllowlist)
-	if c.Slack.MCP.AuthPath == "" {
-		c.Slack.MCP.AuthPath = defaults.AuthPath
-	}
-	if c.Slack.MCP.TokenEnv == "" {
-		c.Slack.MCP.TokenEnv = defaults.TokenEnv
-	}
-	if c.Slack.MCP.AccountIDEnv == "" {
-		c.Slack.MCP.AccountIDEnv = defaults.AccountIDEnv
-	}
-	if c.Slack.MCP.ChannelTypes == "" {
-		c.Slack.MCP.ChannelTypes = defaults.ChannelTypes
-	}
+	c.Slack.MCP.AuthPath = cmp.Or(c.Slack.MCP.AuthPath, mcp.AuthPath)
+	c.Slack.MCP.TokenEnv = cmp.Or(c.Slack.MCP.TokenEnv, mcp.TokenEnv)
+	c.Slack.MCP.AccountIDEnv = cmp.Or(c.Slack.MCP.AccountIDEnv, mcp.AccountIDEnv)
+	c.Slack.MCP.ChannelTypes = cmp.Or(c.Slack.MCP.ChannelTypes, mcp.ChannelTypes)
 	if c.Slack.MCP.PageSize <= 0 {
-		c.Slack.MCP.PageSize = defaults.PageSize
+		c.Slack.MCP.PageSize = mcp.PageSize
 	}
 	if c.Slack.MCP.SearchLimit <= 0 {
-		c.Slack.MCP.SearchLimit = defaults.SearchLimit
+		c.Slack.MCP.SearchLimit = mcp.SearchLimit
 	}
 	if c.Slack.MCP.Transport == "http" && c.Slack.MCP.SearchLimit > 20 {
 		return errors.New("slack.mcp.search_limit cannot exceed 20")
@@ -297,9 +269,7 @@ func (c *Config) Normalize() error {
 	if c.Slack.MCP.MaxPages < 0 {
 		return errors.New("slack.mcp.max_pages cannot be negative")
 	}
-	if c.Slack.MCP.ProtocolVersion == "" {
-		c.Slack.MCP.ProtocolVersion = defaults.ProtocolVersion
-	}
+	c.Slack.MCP.ProtocolVersion = cmp.Or(c.Slack.MCP.ProtocolVersion, mcp.ProtocolVersion)
 	if c.Slack.Desktop.Enabled && strings.TrimSpace(c.Slack.Desktop.Path) == "" {
 		detected, err := DetectDesktopPath()
 		if err != nil {
@@ -355,10 +325,7 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("providers[%d].batch_size must be between 1 and 100000", i)
 		}
 	}
-	c.WorkspaceID = strings.TrimSpace(c.WorkspaceID)
-	if c.WorkspaceID == "" {
-		c.WorkspaceID = c.DefaultWorkspaceID()
-	}
+	c.WorkspaceID = c.DefaultWorkspaceID()
 	return nil
 }
 
@@ -398,21 +365,34 @@ func ExpandPath(path string) (string, error) {
 }
 
 func (c Config) ResolveTokens() Tokens {
-	return resolveTokens(c.Slack)
+	return Tokens{Bot: c.Slack.Bot.resolve(), App: c.Slack.App.resolve(), User: c.Slack.User.resolve()}
 }
 
 func (c Config) ResolveTokensForWorkspace(workspaceID string) Tokens {
-	if workspaceID == "" {
+	w, ok := c.Workspace(workspaceID)
+	if !ok || workspaceID == "" {
 		return c.ResolveTokens()
 	}
-	if workspace, ok := c.Workspace(workspaceID); ok {
-		return Tokens{
-			Bot:  c.resolveWorkspaceToken(c.Slack.Bot, workspace, "bot"),
-			App:  c.resolveWorkspaceToken(c.Slack.App, workspace, "app"),
-			User: c.resolveWorkspaceToken(c.Slack.User, workspace, "user"),
+	prefix := "SLACK_" + sanitizeEnvSegment(w.ID) + "_"
+	return Tokens{
+		Bot:  c.Slack.Bot.resolve(w.BotTokenEnv, w.Slack.Bot.TokenEnv, prefix+"BOT_TOKEN"),
+		App:  c.Slack.App.resolve(w.AppTokenEnv, w.Slack.App.TokenEnv, prefix+"APP_TOKEN"),
+		User: c.Slack.User.resolve(w.UserTokenEnv, w.Slack.User.TokenEnv, prefix+"USER_TOKEN"),
+	}
+}
+
+func (c TokenConfig) resolve(overrides ...string) string {
+	if !c.Enabled {
+		return ""
+	}
+	for _, name := range overrides {
+		if name != "" {
+			if value := os.Getenv(name); value != "" {
+				return value
+			}
 		}
 	}
-	return c.ResolveTokens()
+	return os.Getenv(c.TokenEnv)
 }
 
 func (c Config) Workspace(workspaceID string) (Workspace, bool) {
@@ -425,8 +405,8 @@ func (c Config) Workspace(workspaceID string) (Workspace, bool) {
 }
 
 func (c Config) DefaultWorkspaceID() string {
-	if strings.TrimSpace(c.WorkspaceID) != "" {
-		return strings.TrimSpace(c.WorkspaceID)
+	if id := strings.TrimSpace(c.WorkspaceID); id != "" {
+		return id
 	}
 	for _, workspace := range c.Workspaces {
 		if workspace.Default {
@@ -452,17 +432,11 @@ func (c Config) ShareEnabled() bool {
 }
 
 func (c Config) FileMediaEnabled() bool {
-	if c.Sync.FileMedia == nil {
-		return false
-	}
-	return *c.Sync.FileMedia
+	return c.Sync.FileMedia != nil && *c.Sync.FileMedia
 }
 
 func (c Config) ShareMediaEnabled() bool {
-	if c.Share.Media == nil {
-		return true
-	}
-	return *c.Share.Media
+	return c.Share.Media == nil || *c.Share.Media
 }
 
 func EnsureRuntimeDirs(c Config) error {
@@ -485,73 +459,6 @@ func EnsureRuntimeDirs(c Config) error {
 		}
 	}
 	return nil
-}
-
-func resolveTokens(cfg SlackConfig) Tokens {
-	tokens := Tokens{}
-	if cfg.Bot.Enabled {
-		tokens.Bot = os.Getenv(cfg.Bot.TokenEnv)
-	}
-	if cfg.App.Enabled {
-		tokens.App = os.Getenv(cfg.App.TokenEnv)
-	}
-	if cfg.User.Enabled {
-		tokens.User = os.Getenv(cfg.User.TokenEnv)
-	}
-	return tokens
-}
-
-func (c Config) resolveWorkspaceToken(global TokenConfig, workspace Workspace, kind string) string {
-	if !global.Enabled {
-		return ""
-	}
-	for _, envName := range []string{
-		workspaceTokenEnvOverride(workspace, kind),
-		workspace.SlackTokenEnv(kind),
-		workspaceTokenEnvName(workspace.ID, kind),
-		global.TokenEnv,
-	} {
-		if envName == "" {
-			continue
-		}
-		if value := os.Getenv(envName); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func (w Workspace) SlackTokenEnv(kind string) string {
-	switch kind {
-	case "bot":
-		return w.Slack.Bot.TokenEnv
-	case "app":
-		return w.Slack.App.TokenEnv
-	case "user":
-		return w.Slack.User.TokenEnv
-	default:
-		return ""
-	}
-}
-
-func workspaceTokenEnvOverride(workspace Workspace, kind string) string {
-	switch kind {
-	case "bot":
-		return workspace.BotTokenEnv
-	case "app":
-		return workspace.AppTokenEnv
-	case "user":
-		return workspace.UserTokenEnv
-	default:
-		return ""
-	}
-}
-
-func workspaceTokenEnvName(workspaceID string, kind string) string {
-	if workspaceID == "" {
-		return ""
-	}
-	return "SLACK_" + sanitizeEnvSegment(workspaceID) + "_" + strings.ToUpper(kind) + "_TOKEN"
 }
 
 func sanitizeEnvSegment(value string) string {

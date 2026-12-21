@@ -15,9 +15,6 @@ import (
 
 func (a *App) runPublish(ctx context.Context, configPath string, args []string, format OutputFormat) error {
 	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	repoPath := fs.String("repo", cfg.Share.RepoPath, "git repo path")
 	remote := fs.String("remote", cfg.Share.Remote, "git remote")
@@ -98,9 +95,6 @@ func (a *App) runPublish(ctx context.Context, configPath string, args []string, 
 
 func (a *App) runSubscribe(ctx context.Context, configPath string, args []string, format OutputFormat) error {
 	cfg, configErr := loadConfigOrDefault(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
 	fs := flag.NewFlagSet("subscribe", flag.ContinueOnError)
 	repoPath := fs.String("repo", cfg.Share.RepoPath, "local clone path")
 	dbPath := fs.String("db", cfg.DBPath, "database path")
@@ -141,8 +135,7 @@ func (a *App) runSubscribe(ctx context.Context, configPath string, args []string
 	cfg.Share.Branch = *branch
 	cfg.Share.AutoUpdate = !*noAutoUpdate
 	cfg.Share.StaleAfter = *staleAfter
-	shareMedia := !*noMedia
-	cfg.Share.Media = &shareMedia
+	cfg.Share.Media = new(!*noMedia)
 	cfg.Slack.Bot.Enabled = false
 	cfg.Slack.App.Enabled = false
 	cfg.Slack.User.Enabled = false
@@ -203,9 +196,6 @@ func rejectUnparseableStaleAfter(value string) error {
 
 func (a *App) runUpdate(ctx context.Context, configPath string, args []string, format OutputFormat) error {
 	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	repoPath := fs.String("repo", cfg.Share.RepoPath, "local clone path")
 	remote := fs.String("remote", cfg.Share.Remote, "git remote")

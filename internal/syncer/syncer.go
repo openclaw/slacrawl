@@ -79,17 +79,21 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, opts Options) 
 
 func RunWithTokens(ctx context.Context, cfg config.Config, st *store.Store, opts Options, tokens config.Tokens) (Summary, error) {
 	summary := Summary{}
-	apiClient := slackapi.NewWithOptions(tokens, opts.APIURL, opts.HTTPClient).WithDMPolicy(admission.FromConfig(cfg.Sync.IncludeDMs)).WithLogger(opts.Logger)
-	apiOptions := slackapi.SyncOptions{
-		WorkspaceID: opts.WorkspaceID, Channels: opts.Channels,
-		ExcludeChannels: opts.ExcludeChannels, Since: opts.Since,
-		Full: opts.Full, LatestOnly: opts.LatestOnly, Incremental: opts.Incremental,
-		Concurrency: opts.Concurrency, AutoJoin: opts.AutoJoin,
-	}
-
 	switch opts.Source {
-	case SourceAPI:
-		return summary, apiClient.Sync(ctx, st, apiOptions)
+	case SourceAPI, SourceAll:
+		apiClient := slackapi.NewWithOptions(tokens, opts.APIURL, opts.HTTPClient).WithDMPolicy(admission.FromConfig(cfg.Sync.IncludeDMs)).WithLogger(opts.Logger)
+		apiOptions := slackapi.SyncOptions{
+			WorkspaceID: opts.WorkspaceID, Channels: opts.Channels,
+			ExcludeChannels: opts.ExcludeChannels, Since: opts.Since,
+			Full: opts.Full, LatestOnly: opts.LatestOnly, Incremental: opts.Incremental,
+			Concurrency: opts.Concurrency, AutoJoin: opts.AutoJoin,
+		}
+
+		err := apiClient.Sync(ctx, st, apiOptions)
+		if err != nil || opts.Source == SourceAPI {
+			return summary, err
+		}
+		return syncDesktop(ctx, cfg, st, desktopOptionsForSourceAll(opts))
 	case SourceDesktop:
 		return syncDesktop(ctx, cfg, st, opts)
 	case SourceMCP:
@@ -109,11 +113,6 @@ func RunWithTokens(ctx context.Context, cfg config.Config, st *store.Store, opts
 		})
 		summary.MCP = &mcpSummary
 		return summary, err
-	case SourceAll:
-		if err := apiClient.Sync(ctx, st, apiOptions); err != nil {
-			return summary, err
-		}
-		return syncDesktop(ctx, cfg, st, desktopOptionsForSourceAll(opts))
 	default:
 		name, ok := ProviderName(opts.Source)
 		if !ok {

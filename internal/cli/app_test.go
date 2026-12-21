@@ -361,10 +361,10 @@ func TestSyncWithoutWorkspaceFansOutConfiguredWorkspaces(t *testing.T) {
 		{ID: "T222"},
 	}
 
-	targets := resolveWorkspaceTargets(cfg, resolveSyncWorkspaceID("", false))
+	targets := resolveWorkspaceTargets(cfg, "")
 	require.Equal(t, []string{"T111", "T222"}, targets)
 
-	targets = resolveWorkspaceTargets(cfg, resolveSyncWorkspaceID("T222", true))
+	targets = resolveWorkspaceTargets(cfg, " T222 ")
 	require.Equal(t, []string{"T222"}, targets)
 }
 
@@ -401,6 +401,25 @@ func TestRunSyncTargetsUsesWorkspaceTokensAndRejectsMismatchedAuth(t *testing.T)
 		{"workspace_id": "T1", "text": "message from xoxb-t1"},
 		{"workspace_id": "T2", "text": "message from xoxb-t2"},
 	}, rows)
+
+	t.Run("all includes the desktop profile after API workspaces", func(t *testing.T) {
+		all := cfg
+		all.Slack.Desktop.Enabled = true
+		all.Slack.Desktop.Path = writeDesktopFixture(t, filepath.Join(t.TempDir(), "Slack"))
+		dbPath := filepath.Join(t.TempDir(), "all.db")
+		archive, err := store.Open(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, archive.Close()) })
+		summary, err := app.runSyncTargets(ctx, all, archive, syncer.Options{
+			Source: syncer.SourceAll, Concurrency: 1, APIURL: server.URL + "/", HTTPClient: server.Client(),
+		})
+		require.NoError(t, err)
+		require.True(t, summary.Desktop.Available)
+		requireWorkspaceCounts(t, dbPath, map[string]int{"T1": 1, "T2": 1, "T111": 1, "T222": 1})
+		profile, err := app.buildArchiveProfile(ctx, all, archive)
+		require.NoError(t, err)
+		require.Equal(t, "hybrid", profile.Mode)
+	})
 
 	mismatchServer := newCLIFanoutSlackServer(t, map[string]string{"xoxb-t1": "T1", "xoxb-t2": "T999"})
 	defer mismatchServer.Close()
@@ -467,39 +486,18 @@ func TestWorkspaceFilteredReadCommands(t *testing.T) {
 	}, []store.Mention{{Type: "user", TargetID: "U2", DisplayText: "bob"}}))
 	require.NoError(t, st.Close())
 
-	var stdout bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stdout}
-
-	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "search", "--workspace", "T2", "incident"}))
-	var searchRows []map[string]any
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &searchRows))
-	require.Len(t, searchRows, 1)
-	require.Equal(t, "T2", searchRows[0]["workspace_id"])
-
-	stdout.Reset()
-	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "search", "--workspace", "T2", "What's the best way"}))
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &searchRows))
-	require.Len(t, searchRows, 1)
-	require.Equal(t, "T2", searchRows[0]["workspace_id"])
-
-	stdout.Reset()
-	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "channels", "--workspace", "T1"}))
-	var channels []map[string]any
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &channels))
-	require.Len(t, channels, 1)
-	require.Equal(t, "T1", channels[0]["workspace_id"])
-
-	stdout.Reset()
-	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "channels", "--workspace", "T1", "--kind", "public_channel"}))
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &channels))
-	require.Len(t, channels, 1)
-
-	stdout.Reset()
-	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "channels", "--workspace", "T1", "--kind", "public"}))
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &channels))
-	require.Len(t, channels, 1)
-
-	stdout.Reset()
+	app := &App{}
+	for _, query := range []string{"incident", "What's the best way"} {
+		rows := runJSONRows(t, app, "--config", configPath, "--json", "search", "--workspace", "T2", query)
+		require.Len(t, rows, 1)
+		require.Equal(t, "T2", rows[0]["workspace_id"])
+	}
+	for _, flags := range [][]string{nil, {"--kind", "public_channel"}, {"--kind", "public"}} {
+		args := []string{"--config", configPath, "--json", "channels", "--workspace", "T1"}
+		rows := runJSONRows(t, app, append(args, flags...)...)
+		require.Len(t, rows, 1)
+		require.Equal(t, "T1", rows[0]["workspace_id"])
+	}
 	err = app.Run(context.Background(), []string{"--config", configPath, "--json", "channels", "--workspace", "T1", "--kind", "unknown"})
 	require.ErrorContains(t, err, "invalid channel kind")
 }
@@ -768,88 +766,47 @@ func requireWorkspaceCounts(t *testing.T, dbPath string, want map[string]int) {
 		rows, err := st.QueryReadOnly(context.Background(), fmt.Sprintf(`select count(*) as count from workspaces where id = '%s'`, workspaceID))
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
-		require.Equal(t, int64(expected), int64Value(rows[0]["count"]))
+		require.Equal(t, int64(expected), rows[0]["count"])
 	}
 }
 
-func TestStatusHumanOutputIsStructured(t *testing.T) {
-	tmp := t.TempDir()
-	configPath := filepath.Join(tmp, "config.toml")
-	dbPath := filepath.Join(tmp, "slacrawl.db")
-
+func TestStatusAndDoctorOutput(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
 	var stdout bytes.Buffer
-	app := &App{
-		Stdout: &stdout,
-		Stderr: &stdout,
-	}
-
-	ctx := context.Background()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}))
-
-	stdout.Reset()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "status"}))
-
-	out := stdout.String()
-	require.Contains(t, out, "STATUS")
-	require.Contains(t, out, "workspaces")
-	require.Contains(t, out, "messages")
-	require.Contains(t, out, "Archive profile")
-	require.Contains(t, out, "Git share")
-	require.True(t, strings.Contains(out, "never") || strings.Contains(out, "last sync"))
-	require.NotContains(t, out, "map[]")
-	require.NotContains(t, out, "\x1b[")
-}
-
-func TestDoctorHumanOutputSkipsEmptyShareTimes(t *testing.T) {
-	tmp := t.TempDir()
-	configPath := filepath.Join(tmp, "config.toml")
-	dbPath := filepath.Join(tmp, "slacrawl.db")
-
-	var stdout bytes.Buffer
-	app := &App{
-		Stdout: &stdout,
-		Stderr: &stdout,
-	}
-
-	ctx := context.Background()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}))
+	app := &App{Stdout: &stdout, Stderr: &stdout}
+	require.NoError(t, app.Run(t.Context(), []string{"--config", configPath, "init", "--db", filepath.Join(dir, "slacrawl.db")}))
 	cfg, err := config.Load(configPath)
 	require.NoError(t, err)
+	cfg.Slack.Bot.Enabled = false
+	cfg.Slack.User.Enabled = false
+	cfg.Slack.App.Enabled = false
 	cfg.Slack.Desktop.Enabled = false
 	cfg.Slack.Desktop.Path = ""
 	require.NoError(t, cfg.Save(configPath))
 
-	stdout.Reset()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "doctor"}))
-
-	out := stdout.String()
-	require.Contains(t, out, "Git share")
-	require.Contains(t, out, "not configured")
-	require.NotContains(t, out, "map[]")
-}
-
-func TestStatusLogOutputIsLineOriented(t *testing.T) {
-	tmp := t.TempDir()
-	configPath := filepath.Join(tmp, "config.toml")
-	dbPath := filepath.Join(tmp, "slacrawl.db")
-
-	var stdout bytes.Buffer
-	app := &App{
-		Stdout: &stdout,
-		Stderr: &stdout,
+	run := func(args ...string) string {
+		t.Helper()
+		stdout.Reset()
+		require.NoError(t, app.Run(t.Context(), append([]string{"--config", configPath}, args...)))
+		return stdout.String()
 	}
-
-	ctx := context.Background()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}))
-
-	stdout.Reset()
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "--format", "log", "status"}))
-
-	out := stdout.String()
-	require.Contains(t, out, "status ")
-	require.Contains(t, out, "messages=\"0\"")
-	require.NotContains(t, out, "STATUS")
-	require.NotContains(t, out, "local-first slack mirror for SQLite")
+	status := run("status")
+	for _, want := range []string{"STATUS", "workspaces", "messages", "Archive profile", "Git share", "last sync", "never"} {
+		require.Contains(t, status, want)
+	}
+	require.NotContains(t, status, "map[]")
+	require.NotContains(t, status, "\x1b[")
+	doctor := run("doctor")
+	require.Contains(t, doctor, "Git share")
+	require.Contains(t, doctor, "not configured")
+	require.NotContains(t, doctor, "map[]")
+	require.NotContains(t, doctor, "last import")
+	log := run("--format", "log", "status")
+	require.Contains(t, log, "status ")
+	require.Contains(t, log, `messages="0"`)
+	require.NotContains(t, log, "STATUS")
+	require.NotContains(t, log, "local-first slack mirror for SQLite")
 }
 
 func TestInvalidFormatFails(t *testing.T) {
@@ -1524,8 +1481,6 @@ func cliSlackForm(r *http.Request) url.Values {
 }
 
 func TestNormalizeSinceTimestamp(t *testing.T) {
-	// The --since contract is "slack ts or RFC3339", but only the MCP backend
-	// normalized RFC3339; the API path passed it raw to Slack's oldest param.
 	normalized, err := normalizeSinceTimestamp("2026-08-01T00:00:00Z")
 	require.NoError(t, err)
 	require.Equal(t, "1785542400.000000", normalized)
