@@ -2,10 +2,8 @@ package slackapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +26,6 @@ func TestRepairMessageKeyAdmission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer st.Close()
 			now := time.Unix(1710000200, 0).UTC()
 			const parentTS = "1710000001.000000"
 			const priorLatest = "1709900000.000000"
@@ -45,14 +42,13 @@ func TestRepairMessageKeyAdmission(t *testing.T) {
 			beforeParent := repairKeyParent(t, st)
 			var corrected atomic.Bool
 			var mu sync.Mutex
-			var calls, oldest []string
+			var oldest []string
 			server := admissionServer(t, []map[string]any{{"id": "C123", "name": "fixture", "is_channel": true}}, func(w http.ResponseWriter, r *http.Request) bool {
 				if r.URL.Path != "/conversations.history" && r.URL.Path != "/conversations.replies" {
 					return false
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				calls = append(calls, r.URL.Path+":"+r.Form.Get("cursor")+":"+r.Form.Get("ts"))
 				require.Equal(t, "C123", r.Form.Get("channel"))
 				payload := map[string]any{"ok": true}
 				badTS := tc.timestamp
@@ -98,29 +94,16 @@ func TestRepairMessageKeyAdmission(t *testing.T) {
 				writeAdmissionJSON(t, w, payload)
 				return true
 			})
-			defer server.Close()
-			client := NewWithOptions(config.Tokens{Bot: "fixture-bot", User: "fixture-user"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+			client := server.client(config.Tokens{Bot: "fixture-bot", User: "fixture-user"}).WithDMPolicy(admission.Exclude)
 			client.now = func() time.Time { return now }
 			runErr := client.repairWorkspace(ctx, st, "T123")
 			coverage, err := readAPIHistory(ctx, st, SourceBot, "T123", "C123", "")
 			require.NoError(t, err)
-			coverageJSON, err := json.Marshal(coverage)
-			require.NoError(t, err)
+			require.EqualError(t, runErr, "channel C123 "+tc.endpoint+": message is missing a timestamp")
 			rows := repairKeyRows(t, st, "select ts,source_name,source_rank from messages order by ts")
-			badRows := repairKeyRows(t, st, "select ts from messages where text like 'message-key-bad%'")
-			parentPreserved := reflect.DeepEqual(beforeParent, repairKeyParent(t, st))
-			workspacePreserved := reflect.DeepEqual(beforeWorkspace, repairKeyRows(t, st, "select * from sync_state where source_name='api-bot' and entity_type='workspace'"))
-			events := repairKeyRows(t, st, "select * from message_events")
-			files := repairKeyRows(t, st, "select * from message_files")
-			mentions := repairKeyRows(t, st, "select * from message_mentions")
-			mu.Lock()
-			observedCalls, observedOldest := append([]string(nil), calls...), append([]string(nil), oldest...)
-			mu.Unlock()
-			t.Logf("repair-key observation: error=%t coverage=%s rows=%d events=%d files=%d mentions=%d parent_preserved=%t workspace_preserved=%t requests=%v oldest=%v", runErr != nil, coverageJSON, len(rows), len(events), len(files), len(mentions), parentPreserved, workspacePreserved, observedCalls, observedOldest)
-			expectedError := "channel C123 " + tc.endpoint + ": message is missing a timestamp"
-			if runErr == nil || runErr.Error() != expectedError || coverage.Pending == nil || len(badRows) != 0 || !parentPreserved || !workspacePreserved {
-				t.Fatalf("repair-key boundary: error=%t expected_error=%t pending=%t workspace_preserved=%t bad_rows=%d parent_preserved=%t", runErr != nil, runErr != nil && runErr.Error() == expectedError, coverage.Pending != nil, workspacePreserved, len(badRows), parentPreserved)
-			}
+			require.Empty(t, repairKeyRows(t, st, "select ts from messages where text like 'message-key-bad%'"))
+			require.Equal(t, beforeParent, repairKeyParent(t, st))
+			require.Equal(t, beforeWorkspace, repairKeyRows(t, st, "select * from sync_state where source_name='api-bot' and entity_type='workspace'"))
 			require.NotEmpty(t, coverage.Generation)
 			require.Equal(t, store.APIHistoryState{Complete: true, Latest: priorLatest, Pending: new(attemptedOldest), Generation: coverage.Generation, PendingLatest: "1710000200.000000"}, coverage)
 			assertAdmissionCanariesAbsent(t, st, fmt.Sprint(runErr), "message-key-bad", "message-key-sibling", "reply-parent-replacement", "UMESSAGEKEYBAD", "UMESSAGEKEYSIBLING", "FMESSAGEKEYBAD", "FMESSAGEKEYSIBLING")
@@ -137,7 +120,7 @@ func TestRepairMessageKeyAdmission(t *testing.T) {
 				require.Equal(t, 2, server.calls("conversations.replies"))
 				require.Equal(t, []string{"1710000002.000000|FEARLIERREPLY|earlier-reply.txt|UEARLIERREPLY"}, repairKeyDerived(t, st))
 			}
-			require.Len(t, events, len(rows))
+			require.Len(t, repairKeyRows(t, st, "select * from message_events"), len(rows))
 			require.Len(t, repairKeyRows(t, st, "select * from message_event_heads"), len(rows))
 			require.Len(t, repairKeyRows(t, st, "select * from message_fts"), len(rows))
 			corrected.Store(true)
@@ -146,7 +129,7 @@ func TestRepairMessageKeyAdmission(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, store.APIHistoryState{Complete: true, Latest: "1710000200.000000"}, coverage)
 			mu.Lock()
-			observedOldest = append([]string(nil), oldest...)
+			observedOldest := append([]string(nil), oldest...)
 			mu.Unlock()
 			wantHistoryCalls := 2
 			if tc.endpoint == "history" {

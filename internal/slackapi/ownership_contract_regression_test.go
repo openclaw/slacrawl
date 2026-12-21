@@ -49,7 +49,6 @@ func TestOverlappingSyncPreservesNewerHistory(t *testing.T) {
 func TestSyncPublicationCannotHideNewerFailedHistory(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	tokens := config.Tokens{User: "fixture-user"}
 	failure := errors.New("synthetic history failure")
 	newer := primaryOwnerClient(t, tokens, func(r *http.Request, _ url.Values) (any, error) {
@@ -75,7 +74,6 @@ func TestSyncPublicationCannotHideNewerFailedHistory(t *testing.T) {
 func TestHistoryCollisionRetriesUnfinishedInterval(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{WorkspaceID: "TOTHER", ChannelID: "C123", TS: "1710000000.000000", Text: "foreign", NormalizedText: "foreign", SourceName: SourceUser, SourceRank: 1, RawJSON: "{}", UpdatedAt: time.Unix(1710000000, 0)}, nil))
 	var oldest []string
 	client := primaryOwnerClient(t, config.Tokens{User: "fixture-user"}, func(r *http.Request, form url.Values) (any, error) {

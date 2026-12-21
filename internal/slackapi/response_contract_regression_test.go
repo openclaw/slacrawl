@@ -26,7 +26,6 @@ func TestSyncRejectsUncertifiedNativeResponses(t *testing.T) {
 			t.Run(strings.TrimPrefix(method, "/")+"/"+fault, func(t *testing.T) {
 				ctx := context.Background()
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				require.NoError(t, st.SetSyncState(ctx, SourceBot, "workspace", "T123", "previous success"))
 				client := primaryOwnerClient(t, config.Tokens{Bot: "fixture-bot", User: "fixture-user"}, func(r *http.Request, _ url.Values) (any, error) {
 					payload := responseContractPayload(r.URL.Path, method == "/conversations.replies")
@@ -87,7 +86,6 @@ func TestAuxiliaryNativeResponsesRequireSuccess(t *testing.T) {
 func TestSyncRejectsUnboundAuthenticatedWorkspace(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	client := primaryOwnerClient(t, config.Tokens{User: "fixture-user"}, func(r *http.Request, _ url.Values) (any, error) {
 		payload := responseContractPayload(r.URL.Path, false)
 		if r.URL.Path == "/auth.test" {

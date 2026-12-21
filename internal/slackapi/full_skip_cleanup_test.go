@@ -43,7 +43,6 @@ func TestFullThreadSkipCleanupRequiresUnrestrictedScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			channelID := "C123"
 			channel := map[string]any{"id": channelID, "name": "fixture", "is_channel": true}
 			if tc.dm {
@@ -148,7 +147,6 @@ func TestFullThreadSkipCleanupRecordsActualOmissions(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			now := time.Unix(1710000100, 0).UTC()
 			const root = "1710000001.000000"
 			const child = "1710000002.000000"
@@ -296,7 +294,6 @@ func TestScopedThreadCoverageWithoutOmissions(t *testing.T) {
 		t.Run(fmt.Sprintf("%+v", opts), func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			client := primaryOwnerClient(t, config.Tokens{User: "fixture-user"}, func(r *http.Request, _ url.Values) (any, error) {
 				return primaryOwnerResponse(r.URL.Path), nil
 			})
@@ -314,7 +311,6 @@ func TestFullThreadSkipCleanupAfterJoin(t *testing.T) {
 		t.Run(fmt.Sprintf("join-succeeds=%t", joins), func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			require.NoError(t, st.SetSyncState(ctx, SourceUser, "thread_skip", "T123|legacy", "unknown origin"))
 			const skipQuery = "select * from sync_state where entity_type='thread_skip'"
 			before, err := st.QueryReadOnly(ctx, skipQuery)
@@ -368,7 +364,6 @@ func TestNativeJoinSuccessControlsHistoryRetry(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			require.NoError(t, st.SetSyncState(ctx, SourceUser, "thread_skip", "T123|legacy", "unknown origin"))
 			require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: "1709900000.000000"}))
 			beforeSkip := repairKeyRows(t, st, "select * from sync_state where entity_type='thread_skip'")

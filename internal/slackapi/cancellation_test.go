@@ -27,7 +27,6 @@ func TestConcurrentSyncReturnsCancellationAfterFinalChannelCommit(t *testing.T) 
 	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
 	client.WithLogger(slog.New(cancelOnFinalProgress{Handler: testProgressLogger(&logs).Handler(), cancel: cancel}))
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	// Both channels have committed when the final progress callback cancels.
 	// No failed request can supply a worker error that masks lost cancellation.
@@ -62,7 +61,6 @@ func TestConcurrentSyncPreservesWorkerErrorBeforeSiblingCancellation(t *testing.
 	var logs bytes.Buffer
 	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client()).WithLogger(testProgressLogger(&logs))
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	result := make(chan error, 1)
 	go func() {
 		result <- client.syncChannels(ctx, st, "T123", cancellationTestChannels(), SyncOptions{Concurrency: 2}, time.Now().UTC(), false, nil)

@@ -27,19 +27,13 @@ import (
 
 func TestSyncHandlesRateLimitAndThreadCoverage(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 	var progressLogs bytes.Buffer
 	client.WithLogger(testProgressLogger(&progressLogs))
-	client.sleep = func(context.Context, time.Duration) error { return nil }
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC) }
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -67,12 +61,9 @@ func TestSyncHandlesRateLimitAndThreadCoverage(t *testing.T) {
 
 func TestSyncRejectsRequestedWorkspaceAuthMismatch(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 	err := client.Sync(context.Background(), st, SyncOptions{WorkspaceID: "T999"})
 	require.ErrorContains(t, err, "authenticated workspace T123 does not match requested workspace T999")
 	require.Equal(t, 2, server.calls("auth.test"))
@@ -85,12 +76,9 @@ func TestSyncRejectsRequestedWorkspaceAuthMismatch(t *testing.T) {
 
 func TestTailRejectsRequestedWorkspaceAuthMismatch(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test", App: "xapp-test"}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", App: "xapp-test"})
 	client.socketModeFn = func(*slack.Client) socketModeRunner {
 		return &fakeSocketMode{events: make(chan socketmode.Event)}
 	}
@@ -104,7 +92,7 @@ func TestSyncIndexesRawHistoryBlockPayload(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true}],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
@@ -127,7 +115,7 @@ func TestSyncIndexesRawHistoryBlockPayload(t *testing.T) {
 				}]
 			}],"response_metadata":{"next_cursor":""}}`))
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
@@ -135,9 +123,7 @@ func TestSyncIndexesRawHistoryBlockPayload(t *testing.T) {
 	defer server.Close()
 
 	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	require.NoError(t, client.Sync(context.Background(), st, SyncOptions{}))
 
@@ -153,15 +139,10 @@ func TestSyncIndexesRawHistoryBlockPayload(t *testing.T) {
 
 func TestSyncWithoutUserTokenMarksPartialCoverage(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -173,16 +154,10 @@ func TestSyncWithoutUserTokenMarksPartialCoverage(t *testing.T) {
 
 func TestSyncIncludesDMsAndMPIMsWhenEnabled(t *testing.T) {
 	server := newDMSyncSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -214,16 +189,10 @@ limit 1
 
 func TestSyncSkipsDMsWhenDisabled(t *testing.T) {
 	server := newDMSyncSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -238,16 +207,10 @@ func TestSyncSkipsDMsWhenDisabled(t *testing.T) {
 
 func TestSyncWithInvalidUserTokenStillMarksPartialCoverage(t *testing.T) {
 	server := newInvalidUserSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-invalid",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-invalid"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -264,16 +227,10 @@ func TestSyncWithInvalidUserTokenStillMarksPartialCoverage(t *testing.T) {
 
 func TestSyncSkipsUnreadableThreadsAndContinues(t *testing.T) {
 	server := newUnreadableThreadSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -299,14 +256,8 @@ func TestSyncSkipsUnreadableThreadsAndContinues(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, workBefore, 4)
 
-	server.Close()
 	readable := newReadableThreadSlackServer(t)
-	defer readable.Close()
-	client = NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, readable.URL()+"/", readable.Client()).WithDMPolicy(admission.Exclude)
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client = readable.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 
 	require.NoError(t, client.Sync(context.Background(), st, SyncOptions{Channels: []string{"C222"}}))
 	value, err = st.GetSyncState(context.Background(), "doctor", "threads", "coverage")
@@ -347,14 +298,8 @@ func TestSyncSkipsUnreadableThreadsAndContinues(t *testing.T) {
 
 func TestDoctorWithInvalidUserTokenDoesNotReportFullCoverage(t *testing.T) {
 	server := newInvalidUserSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		App:  "xapp-test",
-		User: "xoxp-invalid",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", App: "xapp-test", User: "xoxp-invalid"})
 
 	diag, err := client.Doctor(context.Background())
 	require.NoError(t, err)
@@ -368,14 +313,8 @@ func TestDoctorWithInvalidUserTokenDoesNotReportFullCoverage(t *testing.T) {
 
 func TestDoctorWithValidUserTokenReportsDMInclusion(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		App:  "xapp-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", App: "xapp-test", User: "xoxp-test"})
 
 	diag, err := client.Doctor(context.Background())
 	require.NoError(t, err)
@@ -386,13 +325,8 @@ func TestDoctorWithValidUserTokenReportsDMInclusion(t *testing.T) {
 
 func TestDoctorCanDisableDMInclusion(t *testing.T) {
 	server := newMockSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 
 	diag, err := client.Doctor(context.Background())
 	require.NoError(t, err)
@@ -402,15 +336,10 @@ func TestDoctorCanDisableDMInclusion(t *testing.T) {
 
 func TestSyncSkipsChannelsTheBotCannotRead(t *testing.T) {
 	server := newSkipChannelSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -428,16 +357,11 @@ func TestSyncSkipsChannelsTheBotCannotRead(t *testing.T) {
 func TestSyncUsesConfiguredConcurrencyForChannelHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	server := newConcurrentHistorySlackServer(t, ctx)
-	defer server.Close()
 	defer cancel()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(ctx, st, SyncOptions{Concurrency: 2})
 	require.NoError(t, err)
@@ -450,15 +374,10 @@ func TestSyncUsesConfiguredConcurrencyForChannelHistory(t *testing.T) {
 
 func TestSyncJoinsPublicChannelBeforeRetryingHistory(t *testing.T) {
 	server := newJoinRetrySlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	err := client.Sync(context.Background(), st, SyncOptions{})
 	require.NoError(t, err)
@@ -475,17 +394,12 @@ func TestSyncJoinsPublicChannelBeforeRetryingHistory(t *testing.T) {
 
 func TestSyncSkipsJoinWhenAutoJoinDisabled(t *testing.T) {
 	server := newJoinRetrySlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer st.Close()
 
-	err := client.Sync(context.Background(), st, SyncOptions{AutoJoin: testBoolPtr(false)})
+	err := client.Sync(context.Background(), st, SyncOptions{AutoJoin: new(false)})
 	require.NoError(t, err)
 
 	rows, err := st.Messages(context.Background(), "", "C111", "", 10)
@@ -493,52 +407,33 @@ func TestSyncSkipsJoinWhenAutoJoinDisabled(t *testing.T) {
 	require.Len(t, rows, 0, "should not have joined or synced the channel")
 }
 
-func testBoolPtr(value bool) *bool {
-	return &value
+func incrementalStore(t *testing.T, now time.Time, latestReply string) *store.Store {
+	t.Helper()
+	ctx := t.Context()
+	st := mustStore(t)
+	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{ID: "T123", Name: "team", RawJSON: "{}", UpdatedAt: now}))
+	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
+	root := store.Message{
+		ChannelID: "C123", TS: "1710000000.000100", WorkspaceID: "T123", UserID: "U123",
+		Text: "existing root", NormalizedText: "existing root", SourceRank: 2, SourceName: SourceBot,
+		RawJSON: "{}", UpdatedAt: now, LatestReply: latestReply,
+	}
+	if latestReply != "" {
+		root.ReplyCount = 1
+	}
+	require.NoError(t, st.UpsertMessage(ctx, root, nil))
+	require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: root.TS}))
+	return st
 }
 
 func TestSyncDefaultsToIncrementalHistoryWhenNotFull(t *testing.T) {
 	server := newRepairSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 4, 0, 0, 0, time.UTC) }
 
-	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
-
-	ctx := context.Background()
-	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{
-		ID:        "T123",
-		Name:      "team",
-		RawJSON:   "{}",
-		UpdatedAt: client.now(),
-	}))
-	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
-		ID:          "C123",
-		WorkspaceID: "T123",
-		Name:        "general",
-		Kind:        "public_channel",
-		RawJSON:     "{}",
-		UpdatedAt:   client.now(),
-	}))
-	require.NoError(t, st.UpsertMessage(ctx, store.Message{
-		ChannelID:      "C123",
-		TS:             "1710000000.000100",
-		WorkspaceID:    "T123",
-		UserID:         "U123",
-		Text:           "existing root",
-		NormalizedText: "existing root",
-		SourceRank:     2,
-		SourceName:     SourceBot,
-		RawJSON:        "{}",
-		UpdatedAt:      client.now(),
-	}, nil))
-
-	require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: "1710000000.000100"}))
+	ctx := t.Context()
+	st := incrementalStore(t, client.now(), "")
 	err := client.Sync(ctx, st, SyncOptions{WorkspaceID: "T123", Channels: []string{"C123"}})
 	require.NoError(t, err)
 	require.Equal(t, "1709996400.000100", server.lastHistoryOldest("C123"))
@@ -546,7 +441,6 @@ func TestSyncDefaultsToIncrementalHistoryWhenNotFull(t *testing.T) {
 
 func TestHandleEventsAPIEventUpdatesStore(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	ctx := context.Background()
 	now := time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC)
@@ -639,7 +533,7 @@ func TestHandleEventsAPIEventUpdatesStore(t *testing.T) {
 	rows, err := st.Messages(ctx, "", "C123", "", 10)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
-	require.True(t, strings.Contains(rows[1].NormalizedText, "@alex"))
+	require.Contains(t, rows[1].NormalizedText, "@alex")
 
 	searchRows, err := st.Search(ctx, "T123", "Remove", 10)
 	require.NoError(t, err)
@@ -704,133 +598,46 @@ func TestHandleEventsAPIEventUpdatesStore(t *testing.T) {
 	require.Len(t, channels, 1)
 }
 
-func TestHandleSocketModeEventAcksAndPersists(t *testing.T) {
-	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
-
-	ctx := context.Background()
-	now := time.Date(2026, 3, 8, 3, 30, 0, 0, time.UTC)
-	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{
-		ID:        "T123",
-		Name:      "team",
-		RawJSON:   "{}",
-		UpdatedAt: now,
-	}))
-
-	client := New(config.Tokens{Bot: "xoxb-test", App: "xapp-test"})
-	client.now = func() time.Time { return now }
-
-	rawMessage := []byte(`{
-	  "token":"ignored",
-	  "team_id":"T123",
-	  "api_app_id":"A123",
-	  "type":"event_callback",
-	  "event":{
-	    "type":"message",
-	    "channel":"C123",
-	    "user":"U123",
-	    "text":"tail message",
-	    "ts":"1710000005.000100",
-	    "event_ts":"1710000005.000100"
-	  }
-	}`)
-	event, err := slackevents.ParseEvent(rawMessage, slackevents.OptionNoVerifyToken())
-	require.NoError(t, err)
-
-	socket := &fakeSocketMode{events: make(chan socketmode.Event)}
-	err = client.handleSocketModeEvent(ctx, st, "T123", socket, socketmode.Event{
-		Type:    socketmode.EventTypeEventsAPI,
-		Data:    event,
-		Request: &socketmode.Request{EnvelopeID: "1", Type: "events_api"},
-	})
-	require.NoError(t, err)
-	require.Equal(t, 1, socket.acks)
-
-	rows, err := st.Messages(ctx, "", "C123", "", 10)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, "tail message", rows[0].Text)
-}
-
-func TestHandleSocketModeEventDoesNotAckOnStoreError(t *testing.T) {
-	st := mustStore(t)
-	require.NoError(t, st.Close())
-
-	ctx := context.Background()
-	client := New(config.Tokens{Bot: "xoxb-test", App: "xapp-test"})
-
-	rawMessage := []byte(`{
-	  "token":"ignored",
-	  "team_id":"T123",
-	  "api_app_id":"A123",
-	  "type":"event_callback",
-	  "event":{
-	    "type":"message",
-	    "channel":"C123",
-	    "user":"U123",
-	    "text":"tail message",
-	    "ts":"1710000005.000100",
-	    "event_ts":"1710000005.000100"
-	  }
-	}`)
-	event, err := slackevents.ParseEvent(rawMessage, slackevents.OptionNoVerifyToken())
-	require.NoError(t, err)
-
-	socket := &fakeSocketMode{events: make(chan socketmode.Event)}
-	err = client.handleSocketModeEvent(ctx, st, "T123", socket, socketmode.Event{
-		Type:    socketmode.EventTypeEventsAPI,
-		Data:    event,
-		Request: &socketmode.Request{EnvelopeID: "1", Type: "events_api"},
-	})
-	require.Error(t, err)
-	require.Equal(t, 0, socket.acks)
+func TestSocketModeOnlyAcknowledgesStoredMessages(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closed), func(t *testing.T) {
+			ctx := t.Context()
+			st := mustStore(t)
+			client := New(config.Tokens{Bot: "xoxb-test", App: "xapp-test"})
+			client.now = func() time.Time { return time.Date(2026, 3, 8, 3, 30, 0, 0, time.UTC) }
+			if closed {
+				require.NoError(t, st.Close())
+			} else {
+				require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{ID: "T123", Name: "team", RawJSON: "{}", UpdatedAt: client.now()}))
+			}
+			socket := &fakeSocketMode{}
+			err := handleTailFixture(t, client, st, socket, "T123", map[string]any{
+				"type": "message", "channel": "C123", "user": "U123", "text": "tail message",
+				"ts": "1710000005.000100", "event_ts": "1710000005.000100",
+			})
+			if closed {
+				require.Error(t, err)
+				require.Zero(t, socket.acks)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, socket.acks)
+			rows, err := st.Messages(ctx, "", "C123", "", 10)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, "tail message", rows[0].Text)
+		})
+	}
 }
 
 func TestRepairWorkspaceReconcilesIncrementalHistory(t *testing.T) {
 	server := newRepairSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 4, 0, 0, 0, time.UTC) }
 
-	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
-
-	ctx := context.Background()
-	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{
-		ID:        "T123",
-		Name:      "team",
-		RawJSON:   "{}",
-		UpdatedAt: client.now(),
-	}))
-	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
-		ID:          "C123",
-		WorkspaceID: "T123",
-		Name:        "general",
-		Kind:        "public_channel",
-		RawJSON:     "{}",
-		UpdatedAt:   client.now(),
-	}))
-	require.NoError(t, st.UpsertMessage(ctx, store.Message{
-		ChannelID:      "C123",
-		TS:             "1710000000.000100",
-		WorkspaceID:    "T123",
-		UserID:         "U123",
-		Text:           "existing root",
-		NormalizedText: "existing root",
-		ReplyCount:     1,
-		LatestReply:    "1710000001.000200",
-		SourceRank:     2,
-		SourceName:     SourceBot,
-		RawJSON:        "{}",
-		UpdatedAt:      client.now(),
-	}, nil))
-
-	require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: "1710000000.000100"}))
+	ctx := t.Context()
+	st := incrementalStore(t, client.now(), "1710000001.000200")
 	require.NoError(t, client.repairWorkspace(ctx, st, "T123"))
 
 	rows, err := st.Messages(ctx, "", "C123", "", 10)
@@ -844,16 +651,11 @@ func TestRepairWorkspaceReconcilesIncrementalHistory(t *testing.T) {
 
 func TestRepairWorkspaceKeepsPurgedThreadHistoryBelowFloor(t *testing.T) {
 	server := newRepairSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test", User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 4, 0, 0, 0, time.UTC) }
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	ctx := context.Background()
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
 		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: client.now(),
@@ -879,16 +681,10 @@ func TestRepairWorkspaceKeepsPurgedThreadHistoryBelowFloor(t *testing.T) {
 
 func TestRepairWorkspaceDowngradesThreadCoverageOnUnreadableThreads(t *testing.T) {
 	server := newUnreadableThreadSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot:  "xoxb-test",
-		User: "xoxp-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	ctx := context.Background()
 	require.NoError(t, st.SetSyncState(ctx, "doctor", "threads", "coverage", "full"))
@@ -903,13 +699,51 @@ func TestRepairWorkspaceDowngradesThreadCoverageOnUnreadableThreads(t *testing.T
 	require.Equal(t, "missing_scope", reason)
 }
 
+const mockAuth = `{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`
+
+const mockChannels = `{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}],"response_metadata":{"next_cursor":""}}`
+
+const mockHistory = `{"ok":true,"messages":[{"type":"message","user":"U123","text":"root message","ts":"1710000000.000100","reply_count":1,"latest_reply":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`
+
+const mockEmptyUsers = `{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`
+
 type mockSlackServer struct {
-	server        *httptest.Server
+	*httptest.Server
 	mu            sync.Mutex
 	counts        map[string]int
 	lastOld       map[string]string
 	activeHistory int
 	maxHistory    int
+}
+
+func serveSlack(t *testing.T, handle func(*mockSlackServer, http.ResponseWriter, *http.Request)) *mockSlackServer {
+	t.Helper()
+	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
+	mock.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse request: %v", err)
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		mock.mu.Lock()
+		mock.counts[r.URL.Path]++
+		channel := r.Form.Get("channel")
+		switch r.URL.Path {
+		case "/conversations.history":
+			mock.lastOld[channel] = r.Form.Get("oldest")
+		case "/conversations.replies":
+			mock.counts[r.URL.Path+"|"+channel+"|"+r.Form.Get("ts")]++
+		}
+		mock.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		handle(mock, w, r)
+	}))
+	t.Cleanup(mock.Close)
+	return mock
+}
+
+func (m *mockSlackServer) client(tokens config.Tokens) *Client {
+	return NewWithOptions(tokens, m.URL+"/", m.Client())
 }
 
 type fakeSocketMode struct {
@@ -918,38 +752,31 @@ type fakeSocketMode struct {
 }
 
 func (f *fakeSocketMode) Run(context.Context) error { return nil }
-func (f *fakeSocketMode) Ack(req socketmode.Request, payload ...interface{}) {
+func (f *fakeSocketMode) Ack(req socketmode.Request, payload ...any) {
 	f.acks++
 }
 func (f *fakeSocketMode) Events() <-chan socketmode.Event { return f.events }
 
 func newMockSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		count := mock.counts[r.URL.Path]
-		mock.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(mock *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			if count == 1 {
+			if mock.calls("auth.test") == 1 {
 				w.Header().Set("Retry-After", "0")
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = w.Write([]byte(`{"ok":false}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
-			if mustFormValues(r).Get("types") == "im,mpim" {
+			if r.Form.Get("types") == "im,mpim" {
 				_, _ = w.Write([]byte(`{"ok":true,"channels":[],"response_metadata":{"next_cursor":""}}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockChannels))
 		case "/conversations.history":
-			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U123","text":"root message","ts":"1710000000.000100","reply_count":1,"latest_reply":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockHistory))
 		case "/conversations.replies":
 			_, _ = w.Write([]byte(`{"ok":true,"has_more":false,"messages":[{"type":"message","subtype":"message_replied","user":"U234","text":"reply message","thread_ts":"1710000000.000100","ts":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
 		case "/users.list":
@@ -957,32 +784,27 @@ func newMockSlackServer(t *testing.T) *mockSlackServer {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newDMSyncSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
-			values := mustFormValues(r)
-			switch values.Get("types") {
+			switch r.Form.Get("types") {
 			case "im,mpim":
 				_, _ = w.Write([]byte(`{"ok":true,"channels":[
 					{"id":"D123","is_im":true,"is_private":true,"user":"U123"},
 					{"id":"G123","is_mpim":true,"is_private":true,"members":["U123","U456"]}
 				],"response_metadata":{"next_cursor":""}}`))
 			default:
-				_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}],"response_metadata":{"next_cursor":""}}`))
+				_, _ = w.Write([]byte(mockChannels))
 			}
 		case "/conversations.history":
-			values := mustFormValues(r)
-			switch values.Get("channel") {
+			switch r.Form.Get("channel") {
 			case "C123":
 				_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U123","text":"root message","ts":"1710000000.000100"}],"response_metadata":{"next_cursor":""}}`))
 			case "D123":
@@ -1000,29 +822,18 @@ func newDMSyncSlackServer(t *testing.T) *mockSlackServer {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newRepairSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		mock.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
-			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockChannels))
 		case "/conversations.history":
-			values := mustFormValues(r)
-			mock.mu.Lock()
-			mock.lastOld[values.Get("channel")] = values.Get("oldest")
-			mock.mu.Unlock()
 			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U234","text":"new repair message","ts":"1710001200.000200"}],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.replies":
 			_, _ = w.Write([]byte(`{"ok":true,"has_more":false,"messages":[{"type":"message","subtype":"message_replied","user":"U234","text":"thread repair","thread_ts":"1710000000.000100","ts":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
@@ -1031,26 +842,22 @@ func newRepairSlackServer(t *testing.T) *mockSlackServer {
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}
-	}))
-	return mock
+	})
 }
 
 func newSkipChannelSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C111","name":"private-ish","is_channel":true,"is_private":true,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}},
 				{"id":"C222","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}
 			],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
-			values := mustFormValues(r)
-			switch values.Get("channel") {
+			switch r.Form.Get("channel") {
 			case "C111":
 				_, _ = w.Write([]byte(`{"ok":false,"error":"not_in_channel"}`))
 			case "C222":
@@ -1059,22 +866,19 @@ func newSkipChannelSlackServer(t *testing.T) *mockSlackServer {
 				http.NotFound(w, r)
 			}
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newSharedUserSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C222","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}
@@ -1089,17 +893,13 @@ func newSharedUserSlackServer(t *testing.T) *mockSlackServer {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newInvalidUserSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		values := mustFormValues(r)
-		token := values.Get("token")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
+		token := r.Form.Get("token")
 		auth := r.Header.Get("Authorization")
 		switch r.URL.Path {
 		case "/auth.test":
@@ -1107,40 +907,32 @@ func newInvalidUserSlackServer(t *testing.T) *mockSlackServer {
 				_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_auth"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
-			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":true,"topic":{"value":"topic"},"purpose":{"value":"purpose"}}],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockChannels))
 		case "/conversations.history":
-			_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U123","text":"root message","ts":"1710000000.000100","reply_count":1,"latest_reply":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockHistory))
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newUnreadableThreadSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		mock.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C111","name":"one","is_channel":true,"is_private":true,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}},
 				{"id":"C222","name":"two","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}}
 			],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
-			values := mustFormValues(r)
-			switch values.Get("channel") {
+			switch r.Form.Get("channel") {
 			case "C111":
 				_, _ = w.Write([]byte(`{"ok":true,"messages":[
 					{"type":"message","channel":"C111","user":"U123","text":"root message","ts":"1710000000.000100","reply_count":1,"latest_reply":"1710000001.000200"},
@@ -1152,41 +944,32 @@ func newUnreadableThreadSlackServer(t *testing.T) *mockSlackServer {
 				http.NotFound(w, r)
 			}
 		case "/conversations.replies":
-			values := mustFormValues(r)
-			if values.Get("channel") == "C111" {
+			if r.Form.Get("channel") == "C111" {
 				_, _ = w.Write([]byte(`{"ok":false,"error":"missing_scope"}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"ok":true,"has_more":false,"messages":[{"type":"message","subtype":"message_replied","channel":"C222","user":"U234","text":"public reply","thread_ts":"1710000004.000100","ts":"1710000005.000200"}],"response_metadata":{"next_cursor":""}}`))
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newReadableThreadSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		mock.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C111","name":"one","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}},
 				{"id":"C222","name":"two","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}}
 			],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
-			values := mustFormValues(r)
-			switch values.Get("channel") {
+			switch r.Form.Get("channel") {
 			case "C111":
 				_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","channel":"C111","user":"U123","text":"root message","ts":"1710000000.000100","reply_count":1,"latest_reply":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
 			case "C222":
@@ -1195,11 +978,7 @@ func newReadableThreadSlackServer(t *testing.T) *mockSlackServer {
 				http.NotFound(w, r)
 			}
 		case "/conversations.replies":
-			values := mustFormValues(r)
-			channel, ts := values.Get("channel"), values.Get("ts")
-			mock.mu.Lock()
-			mock.counts[r.URL.Path+"|"+channel+"|"+ts]++
-			mock.mu.Unlock()
+			channel, ts := r.Form.Get("channel"), r.Form.Get("ts")
 			switch [2]string{channel, ts} {
 			case [2]string{"C111", "1710000000.000100"}:
 				_, _ = w.Write([]byte(`{"ok":true,"has_more":false,"messages":[{"type":"message","subtype":"message_replied","channel":"C111","user":"U234","text":"reply message","thread_ts":"1710000000.000100","ts":"1710000001.000200"}],"response_metadata":{"next_cursor":""}}`))
@@ -1212,23 +991,20 @@ func newReadableThreadSlackServer(t *testing.T) *mockSlackServer {
 				http.Error(w, "unexpected thread request", http.StatusBadRequest)
 			}
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newConcurrentHistorySlackServer(t *testing.T, ctx context.Context) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
 	bothHistoryStarted := make(chan struct{})
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(mock *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C111","name":"one","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}},
@@ -1256,35 +1032,28 @@ func newConcurrentHistorySlackServer(t *testing.T, ctx context.Context) *mockSla
 			case <-r.Context().Done():
 				return
 			}
-			values := mustFormValues(r)
-			channel := values.Get("channel")
+			channel := r.Form.Get("channel")
 			//nolint:gosec // Test server echoes controlled query values.
 			_, _ = fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","channel":"%s","user":"U123","text":"msg-%s","ts":"1710000000.000100"}],"response_metadata":{"next_cursor":""}}`, channel, channel)
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func newJoinRetrySlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(mock *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C111","name":"public","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}}],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
-			mock.mu.Lock()
-			mock.counts[r.URL.Path]++
-			count := mock.counts[r.URL.Path]
-			mock.mu.Unlock()
-			if count == 1 {
+
+			if mock.calls("conversations.history") == 1 {
 				_, _ = w.Write([]byte(`{"ok":false,"error":"not_in_channel"}`))
 				return
 			}
@@ -1292,30 +1061,17 @@ func newJoinRetrySlackServer(t *testing.T) *mockSlackServer {
 		case "/conversations.join":
 			_, _ = w.Write([]byte(`{"ok":true,"channel":{"id":"C111","name":"public"}}`))
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
-}
-
-func (m *mockSlackServer) Close() {
-	m.server.Close()
+	})
 }
 
 func (m *mockSlackServer) lastHistoryOldest(channelID string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.lastOld[channelID]
-}
-
-func (m *mockSlackServer) URL() string {
-	return m.server.URL
-}
-
-func (m *mockSlackServer) Client() *http.Client {
-	return m.server.Client()
 }
 
 func (m *mockSlackServer) calls(path string) int {
@@ -1334,15 +1090,15 @@ func mustStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	return st
 }
 
 func mustFormValues(r *http.Request) url.Values {
-	_ = r.ParseForm()
-	if r.Form != nil {
-		return r.Form
+	if err := r.ParseForm(); err != nil {
+		panic(err)
 	}
-	panic(fmt.Sprintf("missing form for %s", r.URL.Path))
+	return r.Form
 }
 
 func TestMessageFromEventPreservesDeleteAndThreadFields(t *testing.T) {
@@ -1394,7 +1150,6 @@ func TestMessageFromEventPreservesDeleteAndThreadFields(t *testing.T) {
 
 func TestHandleEventsAPIEventMarksOriginalMessageDeleted(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	client := New(config.Tokens{Bot: "xoxb-test"})
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC) }
 	ctx := context.Background()
@@ -1464,7 +1219,6 @@ func TestHandleEventsAPIEventMarksOriginalMessageDeleted(t *testing.T) {
 
 func TestHandleEventsAPIEventIndexesMentionsForDeletedTombstone(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	client := New(config.Tokens{Bot: "xoxb-test"})
 	client.now = func() time.Time { return time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC) }
 	ctx := context.Background()
@@ -1499,7 +1253,6 @@ func TestHandleEventsAPIEventIndexesMentionsForDeletedTombstone(t *testing.T) {
 
 func TestHandleEventsAPIEventIgnoresUnknown(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	client := New(config.Tokens{Bot: "xoxb-test"})
 	require.NoError(t, client.HandleEventsAPIEvent(context.Background(), st, "T123", slackevents.EventsAPIEvent{}))
@@ -1508,7 +1261,6 @@ func TestHandleEventsAPIEventIgnoresUnknown(t *testing.T) {
 func TestHandleEventsAPIEventHonorsRetentionFloor(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	now := time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC)
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
 		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now,
@@ -1587,7 +1339,6 @@ where channel_id = 'C123' and ts = '1710000000.000100'
 
 func TestChannelSyncPlanLatestOnlySkipsUnsyncedChannels(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
 	require.NoError(t, st.UpsertChannel(context.Background(), store.Channel{
@@ -1640,7 +1391,6 @@ func TestSyncChannelUsesInclusiveRetentionFloor(t *testing.T) {
 
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
 		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now,
@@ -1685,7 +1435,6 @@ func TestExplicitSinceDoesNotScanRetainedThreadRoots(t *testing.T) {
 
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{
 		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now,
@@ -1720,15 +1469,10 @@ func TestExplicitSinceDoesNotScanRetainedThreadRoots(t *testing.T) {
 
 func TestSyncSkipsChannelOwnedByAnotherWorkspace(t *testing.T) {
 	server := newSkipChannelSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	now := time.Now().UTC()
 	// Slack Connect shared channels surface in multiple workspaces. Seed the
@@ -1752,15 +1496,10 @@ func TestSyncSkipsChannelOwnedByAnotherWorkspace(t *testing.T) {
 
 func TestSyncSkipsUserOwnedByAnotherWorkspace(t *testing.T) {
 	server := newSharedUserSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -1785,7 +1524,6 @@ func TestSyncSkipsUserOwnedByAnotherWorkspace(t *testing.T) {
 
 func TestHandleEventsAPIEventSkipsMessageOwnedByAnotherWorkspace(t *testing.T) {
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 
 	ctx := context.Background()
 	now := time.Date(2026, 3, 8, 3, 0, 0, 0, time.UTC)
@@ -1828,20 +1566,14 @@ func TestHandleEventsAPIEventSkipsMessageOwnedByAnotherWorkspace(t *testing.T) {
 
 func TestSyncSkipsExcludedChannels(t *testing.T) {
 	server := newExcludeChannelSlackServer(t)
-	defer server.Close()
 
-	client := NewWithOptions(config.Tokens{
-		Bot: "xoxb-test",
-	}, server.URL()+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
+	client := server.client(config.Tokens{Bot: "xoxb-test"})
 
 	st := mustStore(t)
-	defer st.Close()
 
 	err := client.Sync(context.Background(), st, SyncOptions{ExcludeChannels: []string{" ops-alerts ", "#GENERAL"}})
 	require.NoError(t, err)
 
-	// ops-alerts and general are excluded; only #news should be synced
 	opsRows, err := st.Messages(context.Background(), "", "C111", "", 10)
 	require.NoError(t, err)
 	require.Len(t, opsRows, 0, "ops-alerts should be excluded")
@@ -1858,12 +1590,10 @@ func TestSyncSkipsExcludedChannels(t *testing.T) {
 
 func newExcludeChannelSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}, lastOld: map[string]string{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
-			_, _ = w.Write([]byte(`{"ok":true,"team":"Test Team","team_id":"T123","user":"bot","user_id":"Ubot","bot_id":"B123"}`))
+			_, _ = w.Write([]byte(mockAuth))
 		case "/conversations.list":
 			_, _ = w.Write([]byte(`{"ok":true,"channels":[
 				{"id":"C111","name":"ops-alerts","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}},
@@ -1871,20 +1601,18 @@ func newExcludeChannelSlackServer(t *testing.T) *mockSlackServer {
 				{"id":"C333","name":"news","is_channel":true,"is_private":false,"is_archived":false,"is_shared":false,"is_general":false,"topic":{"value":""},"purpose":{"value":""}}
 			],"response_metadata":{"next_cursor":""}}`))
 		case "/conversations.history":
-			values := mustFormValues(r)
-			switch values.Get("channel") {
+			switch r.Form.Get("channel") {
 			case "C333":
 				_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U123","text":"news message","ts":"1710000000.000100"}],"response_metadata":{"next_cursor":""}}`))
 			default:
 				_, _ = w.Write([]byte(`{"ok":true,"messages":[],"response_metadata":{"next_cursor":""}}`))
 			}
 		case "/users.list":
-			_, _ = w.Write([]byte(`{"ok":true,"members":[],"response_metadata":{"next_cursor":""}}`))
+			_, _ = w.Write([]byte(mockEmptyUsers))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func testProgressLogger(out *bytes.Buffer) *slog.Logger {
@@ -1918,124 +1646,54 @@ func TestNewUsesDefaultHTTPClient(t *testing.T) {
 	}
 }
 
-func TestFetchChannelsRejectsRepeatedCursor(t *testing.T) {
-	var calls int
-	var cursors []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/conversations.list", r.URL.Path)
-		calls++
-		cursors = append(cursors, mustFormValues(r).Get("cursor"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"channels":[{"id":"C123","name":"general","is_channel":true}],"response_metadata":{"next_cursor":"cursor-private-canary"}}`))
-	}))
-	defer server.Close()
-
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	channels, err := client.fetchChannels(ctx, "T123")
-	require.Nil(t, channels)
-	require.EqualError(t, err, "conversations.list repeated cursor")
-	require.Equal(t, 2, calls)
-	require.Equal(t, []string{"", "cursor-private-canary"}, cursors)
-}
-
-func TestSyncChannelHistoryRejectsRepeatedCursor(t *testing.T) {
-	var calls int
-	var cursors []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/conversations.history", r.URL.Path)
-		calls++
-		cursors = append(cursors, mustFormValues(r).Get("cursor"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"messages":[{"type":"message","user":"U123","text":"hi","ts":"1710000000.000100"}],"response_metadata":{"next_cursor":"cursor-private-canary"}}`))
-	}))
-	defer server.Close()
-
-	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
-	now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
-	require.NoError(t, st.UpsertChannel(context.Background(), store.Channel{
-		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now,
-	}))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
-	err := client.syncChannelMessagesWithSource(
-		ctx,
-		st,
-		"T123",
-		slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "C123"}}},
-		store.APIHistoryOptions{},
-		now,
-		threadSyncSource{},
-		channelSyncSource{token: "xoxb-test", sourceName: SourceBot, sourceRank: 2},
-	)
-	require.EqualError(t, err, "conversations.history repeated cursor")
-	require.Equal(t, 2, calls)
-	require.Equal(t, []string{"", "cursor-private-canary"}, cursors)
-	require.Len(t, repairKeyRows(t, st, "select * from messages"), 1, "valid pages remain stored")
-	assertAdmissionCanariesAbsent(t, st, err.Error(), "cursor-private-canary")
-}
-
-func TestSyncThreadRejectsRepeatedCursor(t *testing.T) {
-	var calls int
-	var cursors []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/conversations.replies", r.URL.Path)
-		calls++
-		cursors = append(cursors, mustFormValues(r).Get("cursor"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"has_more":true,"messages":[{"type":"message","user":"U123","text":"reply","ts":"1710000001.000200","thread_ts":"1710000000.000100"}],"response_metadata":{"next_cursor":"cursor-private-canary"}}`))
-	}))
-	defer server.Close()
-
-	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
-	now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
-	require.NoError(t, st.UpsertChannel(context.Background(), store.Channel{
-		ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now,
-	}))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
-	_, err := client.syncThread(ctx, st, "T123", "C123", "1710000000.000100", false, now, threadSyncSource{token: client.tokens.User, sourceName: SourceUser, sourceRank: 1}, nil, nil, nil)
-	require.EqualError(t, err, "conversations.replies repeated cursor")
-	require.Equal(t, 2, calls)
-	require.Equal(t, []string{"", "cursor-private-canary"}, cursors)
-	require.Len(t, repairKeyRows(t, st, "select * from messages"), 1, "valid pages remain stored")
-	assertAdmissionCanariesAbsent(t, st, err.Error(), "cursor-private-canary")
-}
-
-func TestGetUsersRejectsRepeatedCursor(t *testing.T) {
-	var calls int
-	var cursors []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/users.list", r.URL.Path)
-		calls++
-		cursors = append(cursors, mustFormValues(r).Get("cursor"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"members":[{"id":"U123","name":"alice"}],"response_metadata":{"next_cursor":"cursor-private-canary"}}`))
-	}))
-	defer server.Close()
-
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	users, err := client.getUsers(ctx, client.tokens.Bot)
-	require.Nil(t, users)
-	require.EqualError(t, err, "users.list repeated cursor")
-	require.Equal(t, 2, calls)
-	require.Equal(t, []string{"", "cursor-private-canary"}, cursors)
-	t.Logf("getUsers stuck next_cursor: %v", err)
+func TestRepeatedPageCursor(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint, data string
+	}{
+		{"conversations.list", `"channels":[{"id":"C123","name":"general","is_channel":true}]`},
+		{"conversations.history", `"messages":[{"type":"message","user":"U123","text":"hi","ts":"1710000000.000100"}]`},
+		{"conversations.replies", `"has_more":true,"messages":[{"type":"message","user":"U123","text":"reply","ts":"1710000001.000200","thread_ts":"1710000000.000100"}]`},
+		{"users.list", `"members":[{"id":"U123","name":"alice"}]`},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var cursors []string
+			client := primaryOwnerClient(t, config.Tokens{Bot: "test-bot", User: "test-user"}, func(r *http.Request, form url.Values) (any, error) {
+				require.Equal(t, "/"+tc.endpoint, r.URL.Path)
+				cursors = append(cursors, form.Get("cursor"))
+				require.LessOrEqual(t, len(cursors), 2)
+				return json.RawMessage(`{"ok":true,` + tc.data + `,"response_metadata":{"next_cursor":"cursor-private-canary"}}`), nil
+			})
+			var err error
+			switch tc.endpoint {
+			case "users.list":
+				var users []slack.User
+				users, err = client.getUsers(ctx, client.tokens.Bot)
+				require.Nil(t, users)
+			case "conversations.list":
+				var channels []slack.Channel
+				channels, err = client.fetchChannels(ctx, "T123")
+				require.Nil(t, channels)
+			default:
+				st := mustStore(t)
+				now := time.Date(2026, 3, 8, 1, 2, 3, 0, time.UTC)
+				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "general", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
+				if tc.endpoint == "conversations.history" {
+					channel := slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "C123"}}}
+					source := channelSyncSource{token: client.tokens.Bot, sourceName: SourceBot, sourceRank: 2}
+					err = client.syncChannelMessagesWithSource(ctx, st, "T123", channel, store.APIHistoryOptions{}, now, threadSyncSource{}, source)
+				} else {
+					source := threadSyncSource{token: client.tokens.User, sourceName: SourceUser, sourceRank: 1}
+					_, err = client.syncThread(ctx, st, "T123", "C123", "1710000000.000100", false, now, source, nil, nil, nil)
+				}
+				require.Len(t, repairKeyRows(t, st, "select * from messages"), 1, "valid pages remain stored")
+				assertAdmissionCanariesAbsent(t, st, fmt.Sprint(err), "cursor-private-canary")
+			}
+			require.EqualError(t, err, tc.endpoint+" repeated cursor")
+			require.Equal(t, []string{"", "cursor-private-canary"}, cursors)
+		})
+	}
 }
 
 func TestGetUsersWalksDistinctCursors(t *testing.T) {
@@ -2057,7 +1715,6 @@ func TestGetUsersWalksDistinctCursors(t *testing.T) {
 	defer server.Close()
 
 	client := NewWithOptions(config.Tokens{Bot: "xoxb-test"}, server.URL+"/", server.Client())
-	client.sleep = func(context.Context, time.Duration) error { return nil }
 
 	users, err := client.getUsers(context.Background(), client.tokens.Bot)
 	require.NoError(t, err)
@@ -2174,7 +1831,6 @@ func TestOptionalNativeAuthFailureKeepsBotHistory(t *testing.T) {
 			t.Run(fmt.Sprintf("native-error=%t/repair=%t", nativeError, repair), func(t *testing.T) {
 				ctx := context.Background()
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				now := time.Unix(1710000100, 0).UTC()
 				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Kind: "public_channel", UpdatedAt: now}))
 				require.NoError(t, st.SetSyncState(ctx, SourceBot, "workspace", "T123", "2020-01-01T00:00:00Z"))
@@ -2250,7 +1906,6 @@ func TestTailRequiresNativeAuthSuccessBeforeRunner(t *testing.T) {
 		return nil
 	}
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	err := client.Tail(context.Background(), st, "T123", 0)
 	require.EqualError(t, err, "auth.test response did not report success")
 	require.Equal(t, 1, calls)

@@ -1,6 +1,7 @@
 package slackapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sort"
@@ -69,7 +70,12 @@ func dmChannelName(ch slack.Channel, userByID map[string]slack.User) string {
 			parts = append(parts, dmUserDisplayName(memberID, userByID))
 		}
 		sort.Strings(parts)
-		return truncateWithEllipsis(strings.Join(parts, ","), 40)
+		const maxName = 40
+		name := strings.Join(parts, ",")
+		if runes := []rune(name); len(runes) > maxName {
+			return string(runes[:maxName-3]) + "..."
+		}
+		return name
 	default:
 		if strings.TrimSpace(ch.Name) != "" {
 			return ch.Name
@@ -83,32 +89,6 @@ func dmUserDisplayName(userID string, userByID map[string]slack.User) string {
 	if userID == "" {
 		return ""
 	}
-	user, ok := userByID[userID]
-	if !ok {
-		return userID
-	}
-	if value := strings.TrimSpace(user.Profile.DisplayName); value != "" {
-		return value
-	}
-	if value := strings.TrimSpace(user.RealName); value != "" {
-		return value
-	}
-	if value := strings.TrimSpace(user.Name); value != "" {
-		return value
-	}
-	return userID
-}
-
-func truncateWithEllipsis(value string, maxChars int) string {
-	if maxChars <= 0 {
-		return ""
-	}
-	runes := []rune(value)
-	if len(runes) <= maxChars {
-		return value
-	}
-	if maxChars <= 3 {
-		return strings.Repeat(".", maxChars)
-	}
-	return string(runes[:maxChars-3]) + "..."
+	user := userByID[userID]
+	return cmp.Or(strings.TrimSpace(user.Profile.DisplayName), strings.TrimSpace(user.RealName), strings.TrimSpace(user.Name), userID)
 }

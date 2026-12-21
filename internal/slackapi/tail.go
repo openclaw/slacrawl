@@ -1,8 +1,8 @@
 package slackapi
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -37,9 +37,10 @@ func (c *Client) Tail(ctx context.Context, st *store.Store, workspaceID string, 
 		errCh <- socketClient.Run(ctx)
 	}()
 
-	var ticker *time.Ticker
+	var repair <-chan time.Time
 	if repairEvery > 0 {
-		ticker = time.NewTicker(repairEvery)
+		ticker := time.NewTicker(repairEvery)
+		repair = ticker.C
 		defer ticker.Stop()
 	}
 
@@ -53,15 +54,12 @@ func (c *Client) Tail(ctx context.Context, st *store.Store, workspaceID string, 
 			}
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-tickerChan(ticker):
+		case <-repair:
 			if err := c.repairWorkspace(ctx, st, workspaceID); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				// Repair is a periodic reconciliation sweep; a transient
-				// network failure during one tick must not kill a long-running
-				// tail daemon. The next tick retries, and store errors surface
-				// through the event handler path regardless.
+				// A transient repair failure can wait for the next tick.
 				c.warnLogger().Warn("tail repair sweep failed; will retry next interval",
 					"workspace_id", workspaceID,
 					"err", err,
@@ -112,11 +110,7 @@ func rawMessagePayload(event slackevents.EventsAPIEvent) any {
 	if !ok || callback.InnerEvent == nil {
 		return nil
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(*callback.InnerEvent, &raw); err != nil {
-		return nil
-	}
-	return rawMessageFieldsPayload(raw)
+	return rawPayloadFromMessageJSON(*callback.InnerEvent)
 }
 
 func rawMessageFieldsPayload(raw map[string]any) any {
@@ -190,43 +184,26 @@ func messageFromEvent(event *slackevents.MessageEvent) slack.Message {
 	if event.Message != nil {
 		msg.Msg = *event.Message
 	}
-	if event.PreviousMessage != nil {
-		if msg.Text == "" {
-			msg.Text = event.PreviousMessage.Text
+	deleted := event.SubType == "message_deleted"
+	if prev := event.PreviousMessage; prev != nil {
+		msg.Text = cmp.Or(msg.Text, prev.Text)
+		msg.User = cmp.Or(msg.User, prev.User)
+		if deleted || msg.Timestamp == "" {
+			msg.Timestamp = prev.Timestamp
 		}
-		if msg.Timestamp == "" || event.SubType == "message_deleted" {
-			msg.Timestamp = event.PreviousMessage.Timestamp
-		}
-		if msg.ThreadTimestamp == "" || event.SubType == "message_deleted" {
-			msg.ThreadTimestamp = event.PreviousMessage.ThreadTimestamp
-		}
-		if msg.User == "" {
-			msg.User = event.PreviousMessage.User
+		if deleted || msg.ThreadTimestamp == "" {
+			msg.ThreadTimestamp = prev.ThreadTimestamp
 		}
 	}
-	if msg.Channel == "" {
-		msg.Channel = event.Channel
-	}
-	if msg.User == "" {
-		msg.User = event.User
-	}
-	if msg.Text == "" {
-		msg.Text = event.Text
-	}
-	if msg.Timestamp == "" {
-		msg.Timestamp = event.TimeStamp
-	}
-	if event.SubType == "message_deleted" && event.DeletedTimeStamp != "" {
-		msg.Timestamp = event.DeletedTimeStamp
-	}
-	if msg.ThreadTimestamp == "" {
-		msg.ThreadTimestamp = event.ThreadTimeStamp
-	}
-	if msg.SubType == "" {
-		msg.SubType = event.SubType
-	}
-	if event.SubType == "message_deleted" && msg.DeletedTimestamp == "" {
-		msg.DeletedTimestamp = event.DeletedTimeStamp
+	msg.Channel = cmp.Or(msg.Channel, event.Channel)
+	msg.User = cmp.Or(msg.User, event.User)
+	msg.Text = cmp.Or(msg.Text, event.Text)
+	msg.Timestamp = cmp.Or(msg.Timestamp, event.TimeStamp)
+	msg.ThreadTimestamp = cmp.Or(msg.ThreadTimestamp, event.ThreadTimeStamp)
+	msg.SubType = cmp.Or(msg.SubType, event.SubType)
+	if deleted {
+		msg.Timestamp = cmp.Or(event.DeletedTimeStamp, msg.Timestamp)
+		msg.DeletedTimestamp = cmp.Or(msg.DeletedTimestamp, event.DeletedTimeStamp)
 	}
 	return msg
 }
@@ -246,10 +223,3 @@ func (m managedSocketMode) Ack(req socketmode.Request, payload ...interface{}) {
 	_ = m.client.Ack(req, payload...)
 }
 func (m managedSocketMode) Events() <-chan socketmode.Event { return m.client.Events }
-
-func tickerChan(ticker *time.Ticker) <-chan time.Time {
-	if ticker == nil {
-		return nil
-	}
-	return ticker.C
-}

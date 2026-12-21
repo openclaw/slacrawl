@@ -50,7 +50,6 @@ func TestUserPrimaryAuthAndHistoryErrors(t *testing.T) {
 				client.WithDMPolicy(admission.Include)
 			}
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			if mode == "auth-canceled" {
 				require.NoError(t, st.Close())
 			}
@@ -93,7 +92,6 @@ func TestUserPrimaryCoverageOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", Kind: "public_channel", RawJSON: "{}", UpdatedAt: time.Unix(1700000000, 0)}))
 			botCoverage := store.APIHistoryState{Complete: true, Latest: "1710000100.000000"}
 			require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", botCoverage))
@@ -167,7 +165,6 @@ func TestUserPrimaryDoesNotReassignTailClient(t *testing.T) {
 			})
 			original := client.bot
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			require.NoError(t, client.Sync(context.Background(), st, SyncOptions{WorkspaceID: "T123"}))
 			if original == nil {
 				require.Nil(t, client.bot)
@@ -200,7 +197,6 @@ func TestUserPrimaryDoesNotReassignTailClient(t *testing.T) {
 func TestUserPrimaryPreservesOrdinaryAPIReconciliation(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	for _, role := range []string{"user", "bot"} {
 		tokens := config.Tokens{User: "fixture-user"}
 		if role == "bot" {

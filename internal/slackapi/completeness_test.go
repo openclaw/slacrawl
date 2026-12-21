@@ -349,7 +349,6 @@ func TestHistoryCompletenessAcrossSources(t *testing.T) {
 			t.Run(sourceName+"/"+mode, func(t *testing.T) {
 				ctx := context.Background()
 				st := mustStore(t)
-				defer st.Close()
 				now := time.Unix(1710000200, 0).UTC()
 				channel := slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "C123"}}}
 				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", UpdatedAt: now}))
@@ -441,7 +440,6 @@ func TestHistoryPageSuccessRetriesPendingInterval(t *testing.T) {
 			t.Run(tc.name+"/"+failure, func(t *testing.T) {
 				ctx := context.Background()
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				now := time.Unix(1710000200, 0).UTC()
 				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", Kind: "public_channel", UpdatedAt: now}))
 				require.NoError(t, seedAPIHistory(ctx, st, tc.source, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: "1709900000.000000"}))
@@ -538,7 +536,6 @@ func TestHistoryCompletenessKeepsConcreteFailures(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			st := mustStore(t)
-			defer st.Close()
 			now := time.Unix(1710000200, 0).UTC()
 			channel := slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "C123"}}}
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", UpdatedAt: now}))
@@ -621,7 +618,6 @@ func TestRepairCompletenessRetriesPendingInterval(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer st.Close()
 			now := time.Unix(1710000200, 0).UTC()
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "fixture", Kind: "public_channel", UpdatedAt: now}))
 			require.NoError(t, seedAPIHistory(ctx, st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: "1709900000.000000"}))
@@ -1031,7 +1027,6 @@ func TestChannelCatalogFailureRestartsBeforeWrites(t *testing.T) {
 			t.Run(owner+"/"+failure, func(t *testing.T) {
 				ctx := context.Background()
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				tokens := config.Tokens{Bot: "fixture-bot", User: "fixture-user"}
 				source, token := SourceBot, tokens.Bot
 				if owner == "user" {
@@ -1124,7 +1119,6 @@ func TestCatalogFailurePreservesCompletedPublicWork(t *testing.T) {
 				t.Run(owner+"/"+failedCatalog+"/"+failure, func(t *testing.T) {
 					ctx := context.Background()
 					st := mustStore(t)
-					defer func() { require.NoError(t, st.Close()) }()
 					tokens := config.Tokens{Bot: "fixture-bot", User: "fixture-user"}
 					source, primary := SourceBot, tokens.Bot
 					if owner == "user" {
@@ -1269,7 +1263,6 @@ func TestEmptyCatalogSyncKeepsUserRefetch(t *testing.T) {
 				}
 			}).WithDMPolicy(admission.Include)
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			ctx := context.Background()
 			require.NoError(t, st.SetSyncState(ctx, SourceUser, "thread_skip", "T123|legacy", "old-skip"))
 			require.NoError(t, client.Sync(ctx, st, SyncOptions{WorkspaceID: "T123", Full: true}))
