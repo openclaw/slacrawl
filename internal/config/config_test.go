@@ -24,21 +24,10 @@ func TestResolveTokens(t *testing.T) {
 	require.Equal(t, "xoxb-test", tokens.Bot)
 	require.Equal(t, "xapp-test", tokens.App)
 	require.Equal(t, "xoxp-test", tokens.User)
-}
 
-func TestResolveTokensHonorsEnabledFlags(t *testing.T) {
-	t.Setenv("SLACK_BOT_TOKEN", "xoxb-test")
-	t.Setenv("SLACK_APP_TOKEN", "xapp-test")
-	t.Setenv("SLACK_USER_TOKEN", "xoxp-test")
-
-	cfg := Default()
 	cfg.Slack.App.Enabled = false
 	cfg.Slack.User.Enabled = false
-
-	tokens := cfg.ResolveTokens()
-	require.Equal(t, "xoxb-test", tokens.Bot)
-	require.Equal(t, "", tokens.App)
-	require.Equal(t, "", tokens.User)
+	require.Equal(t, Tokens{Bot: "xoxb-test"}, cfg.ResolveTokens())
 }
 
 //nolint:gosec // Test values and environment variable names are not live secrets.
@@ -63,6 +52,27 @@ func TestResolveTokensForWorkspace(t *testing.T) {
 	require.Equal(t, "xapp-alpha", tokens.App)
 	require.Equal(t, "xoxp-alpha", tokens.User)
 	require.Equal(t, "xoxb-default", cfg.ResolveTokensForWorkspace("TUNKNOWN").Bot)
+}
+
+func TestWorkspaceTokenPrecedence(t *testing.T) {
+	cfg := Default()
+	cfg.Workspaces = []Workspace{{
+		ID:          "TALPHA",
+		BotTokenEnv: "EXPLICIT_BOT",
+		Slack:       SlackConfig{Bot: TokenConfig{TokenEnv: "NESTED_BOT"}},
+	}}
+	keys := []string{"EXPLICIT_BOT", "NESTED_BOT", "SLACK_TALPHA_BOT_TOKEN", "SLACK_BOT_TOKEN"}
+	for _, key := range keys {
+		t.Setenv(key, key)
+	}
+	cfg.Slack.Bot.Enabled = false
+	require.Empty(t, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
+	cfg.Slack.Bot.Enabled = true
+	for _, key := range keys {
+		require.Equal(t, key, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
+		t.Setenv(key, "")
+	}
+	require.Empty(t, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
 }
 
 func TestResolveTokensForWorkspaceUsesImplicitWorkspaceEnvNames(t *testing.T) {
@@ -199,7 +209,9 @@ func TestNormalizeAllowsReferenceMCPSearchLimit(t *testing.T) {
 func TestDefaultConfigPath(t *testing.T) {
 	path, err := DefaultConfigPath()
 	require.NoError(t, err)
-	require.Equal(t, filepath.Join(mustHome(t), ".slacrawl", "config.toml"), path)
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(home, ".slacrawl", "config.toml"), path)
 }
 
 func TestNormalizeAutoDetectsDesktopPath(t *testing.T) {
@@ -299,13 +311,6 @@ func TestEnsureRuntimeDirsCreatesShareParent(t *testing.T) {
 	require.DirExists(t, cfg.CacheDir)
 	require.DirExists(t, cfg.LogDir)
 	require.DirExists(t, filepath.Dir(cfg.Share.RepoPath))
-}
-
-func mustHome(t *testing.T) string {
-	t.Helper()
-	home, err := os.UserHomeDir()
-	require.NoError(t, err)
-	return home
 }
 
 func withRuntimeGOOS(t *testing.T, goos string) {

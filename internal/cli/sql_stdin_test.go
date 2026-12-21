@@ -53,7 +53,8 @@ func TestSQLStdinCancellationDuringRead(t *testing.T) {
 	}
 }
 
-func TestSQLStdinReturnsWhenContextIsCanceled(t *testing.T) {
+func sqlStdinFixture(t *testing.T) (string, string, *os.File) {
+	t.Helper()
 	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
@@ -78,6 +79,11 @@ func TestSQLStdinReturnsWhenContextIsCanceled(t *testing.T) {
 	os.Stdin = reader
 	t.Cleanup(func() { os.Stdin = previous })
 
+	return configPath, cfg.DBPath, writer
+}
+
+func TestSQLStdinReturnsWhenContextIsCanceled(t *testing.T) {
+	configPath, _, _ := sqlStdinFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	app := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
@@ -94,37 +100,14 @@ func TestSQLStdinReturnsWhenContextIsCanceled(t *testing.T) {
 }
 
 func TestSQLStdinReadsQueryWhenContextStaysOpen(t *testing.T) {
-	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = filepath.Join(dir, "cache")
-	cfg.Share.Remote = ""
-	cfg.Share.AutoUpdate = false
-	cfg.Slack.Bot.Enabled = false
-	cfg.Slack.App.Enabled = false
-	cfg.Slack.User.Enabled = false
-	cfg.Slack.Desktop.Enabled = false
-	require.NoError(t, cfg.Save(configPath))
+	configPath, dbPath, writer := sqlStdinFixture(t)
 	seedArchiveStore(t, dbPath, "stdin seed")
-
-	reader, writer, err := os.Pipe()
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = reader.Close()
-		_ = writer.Close()
-	})
-	previous := os.Stdin
-	os.Stdin = reader
-	t.Cleanup(func() { os.Stdin = previous })
-	_, err = writer.WriteString("select count(*) as n from messages\n")
+	_, err := writer.WriteString("select count(*) as n from messages\n")
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
 	var stdout bytes.Buffer
 	app := &App{Stdout: &stdout, Stderr: &stdout}
 	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "sql"}))
-	require.Contains(t, stdout.String(), `"n"`)
+	require.JSONEq(t, `[{"n":1}]`, stdout.String())
 }

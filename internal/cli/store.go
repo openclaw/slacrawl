@@ -13,27 +13,25 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
+// Commands that use config values for flag defaults must still show help
+// with a malformed config. They return the load error after parsing flags.
 func loadConfig(path string) (config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
-		return config.Config{}, err
+		return config.Default(), err
 	}
 	return cfg, nil
 }
 
 func loadConfigOrDefault(path string) (config.Config, error) {
-	cfg, err := config.Load(path)
-	if err == nil {
+	cfg, err := loadConfig(path)
+	if os.IsNotExist(err) {
+		if err := cfg.Normalize(); err != nil {
+			return config.Default(), err
+		}
 		return cfg, nil
 	}
-	if !os.IsNotExist(err) {
-		return config.Config{}, err
-	}
-	cfg = config.Default()
-	if err := cfg.Normalize(); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
+	return cfg, err
 }
 
 func (a *App) openStore(cfg config.Config) (*store.Store, error) {

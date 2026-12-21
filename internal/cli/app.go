@@ -52,7 +52,7 @@ func (a *App) nowUTC() time.Time {
 }
 
 func (a *App) Run(ctx context.Context, args []string) error {
-	if len(args) == 0 || rootHelpRequested(args, "config", "format") {
+	if len(args) == 0 || rootHelpRequested(args) {
 		a.setColorEnabled(FormatText, false)
 		a.printHelp()
 		return nil
@@ -72,43 +72,16 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return nil
 	}
 
-	// Offline export must not resolve personal config or enter the notifier and
-	// automatic archive paths used by the other commands.
-	if rest[0] == "export" {
-		format, err := resolveOutputFormat(global.Format, global.JSON)
-		if err != nil {
-			return err
-		}
-		a.setColorEnabled(format, global.NoColor)
-		return normalizeCommandHelp(a.runExport(ctx, rest[1:], format))
+	// Explicit-path commands bypass default config discovery, notifications
+	// and automatic archive updates. Only acquisition can load a named config.
+	if rest[0] == "delivery" && global.Config != nil {
+		return errors.New("delivery does not accept --config; supply explicit --db and --scope")
 	}
-
-	if rest[0] == "acquire" {
-		format, err := resolveOutputFormat(global.Format, global.JSON)
-		if err != nil {
-			return err
-		}
-		a.setColorEnabled(format, global.NoColor)
-		return normalizeCommandHelp(a.runAcquire(ctx, rest[1:], global.Config, format))
-	}
-
-	if rest[0] == "delivery" {
-		if global.Config != nil {
-			return errors.New("delivery does not accept --config; supply explicit --db and --scope")
-		}
-		format, err := resolveOutputFormat(global.Format, global.JSON)
-		if err != nil {
-			return err
-		}
-		a.setColorEnabled(format, global.NoColor)
-		return normalizeCommandHelp(a.runDelivery(ctx, rest[1:], format))
-	}
-
 	configPath := ""
 	if global.Config != nil {
 		configPath = *global.Config
 	}
-	if configPath == "" {
+	if configPath == "" && rest[0] != "export" && rest[0] != "acquire" && rest[0] != "delivery" {
 		path, err := config.DefaultConfigPath()
 		if err != nil {
 			return err
@@ -120,10 +93,18 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	a.setColorEnabled(outputFormat, global.NoColor)
+	switch rest[0] {
+	case "export":
+		return normalizeCommandHelp(a.runExport(ctx, rest[1:], outputFormat))
+	case "acquire":
+		return normalizeCommandHelp(a.runAcquire(ctx, rest[1:], global.Config, outputFormat))
+	case "delivery":
+		return normalizeCommandHelp(a.runDelivery(ctx, rest[1:], outputFormat))
+	}
+
 	a.configPath = configPath
 	a.outputFormat = outputFormat
-	a.setColorEnabled(outputFormat, global.NoColor)
-
 	if rest[0] == "remote" {
 		return a.runRemote(ctx, configPath, rest[1:], outputFormat)
 	}
@@ -206,13 +187,7 @@ func (a *App) setColorEnabled(format OutputFormat, noColor bool) {
 }
 
 func colorAllowedByEnv() bool {
-	if os.Getenv("NO_COLOR") != "" {
-		return false
-	}
-	if strings.EqualFold(os.Getenv("TERM"), "dumb") {
-		return false
-	}
-	return true
+	return os.Getenv("NO_COLOR") == "" && !strings.EqualFold(os.Getenv("TERM"), "dumb")
 }
 
 func writerIsTTY(w io.Writer) bool {
@@ -221,10 +196,7 @@ func writerIsTTY(w io.Writer) bool {
 		return false
 	}
 	info, err := file.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 func resolveOutputFormat(value string, jsonOut bool) (OutputFormat, error) {

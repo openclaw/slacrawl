@@ -50,9 +50,9 @@ Common commands:
 
 ```bash
 slacrawl search --limit 20 "query"
-slacrawl messages --since 7d --limit 50
-slacrawl channels --json
-slacrawl users --json
+slacrawl messages --limit 50
+slacrawl --json channels
+slacrawl --json users
 slacrawl mentions --limit 50
 slacrawl sql 'select count(*) from messages;'
 ```
@@ -61,16 +61,5 @@ Use `slacrawl --json sql ...` for exact read-only counts/joins/rankings. Keep SQ
 
 ## Verification
 
-For repo edits:
-
-```bash
-GOWORK=off go test ./...
-make test
-```
-
-Use a small CLI smoke such as:
-
-```bash
-slacrawl doctor
-slacrawl search test
-```
+Run `make test` for unit tests and `make check` for the full gate. Smoke-test
+read commands against a synthetic archive with an explicit `--config` path.

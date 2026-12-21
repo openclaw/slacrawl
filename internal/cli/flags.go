@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,11 +24,7 @@ type slacrawlRootArgs struct {
 	Args    []string `arg:"" optional:"" passthrough:"partial" name:"command" help:"Command and arguments."`
 }
 
-func rootHelpRequested(args []string, valueFlags ...string) bool {
-	valueFlagSet := make(map[string]struct{}, len(valueFlags))
-	for _, flag := range valueFlags {
-		valueFlagSet[flag] = struct{}{}
-	}
+func rootHelpRequested(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--help" || arg == "-h" || (arg == "help" && i == len(args)-1) {
@@ -36,27 +33,20 @@ func rootHelpRequested(args []string, valueFlags ...string) bool {
 		if !strings.HasPrefix(arg, "-") {
 			return false
 		}
-		if name, ok := strings.CutPrefix(arg, "--"); ok {
-			if strings.Contains(name, "=") {
-				continue
-			}
-			if _, ok := valueFlagSet[name]; ok {
-				i++
-			}
+		if arg == "--config" || arg == "--format" {
+			i++
 		}
 	}
 	return false
 }
 
-func parseKongArgs(target any, args []string, name string, stdout, stderr io.Writer, options ...kong.Option) error {
-	opts := []kong.Option{
+func parseKongArgs(target any, args []string, name string, stdout, stderr io.Writer) error {
+	parser, err := kong.New(target,
 		kong.Name(name),
 		kong.NoDefaultHelp(),
 		kong.Writers(stdout, stderr),
 		kong.Exit(func(int) {}),
-	}
-	opts = append(opts, options...)
-	parser, err := kong.New(target, opts...)
+	)
 	if err != nil {
 		return err
 	}
@@ -99,10 +89,6 @@ func mergeStringSlices(values ...[]string) []string {
 	return out
 }
 
-// normalizeSinceTimestamp converts the documented "slack ts or RFC3339" flag
-// contract into a slack ts for every backend. Only the MCP path used to
-// normalize RFC3339, so the API and desktop paths silently passed the raw
-// string through to Slack's `oldest` parameter.
 func normalizeSinceTimestamp(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -125,10 +111,6 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 		}
 	})
 	return wasSet
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }
 
 func isValidChannelKind(kind string) bool {
@@ -207,10 +189,7 @@ func reorderDirectoryFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func flagName(arg string) string {
-	name := strings.TrimLeft(arg, "-")
-	if key, _, ok := strings.Cut(name, "="); ok {
-		return key
-	}
+	name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 	return name
 }
 
@@ -258,25 +237,11 @@ func (a *App) parseCommandFlags(fs *flag.FlagSet, args []string) error {
 }
 
 func normalizeSingleDashLongFlags(args []string, names ...string) []string {
-	allowed := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		allowed[name] = struct{}{}
-	}
-	out := make([]string, len(args))
+	out := slices.Clone(args)
 	for i, arg := range args {
-		if strings.HasPrefix(arg, "--") || !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "-=") {
-			out[i] = arg
-			continue
-		}
-		name := strings.TrimPrefix(arg, "-")
-		if before, _, ok := strings.Cut(name, "="); ok {
-			name = before
-		}
-		if _, ok := allowed[name]; ok {
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && slices.Contains(names, flagName(arg)) {
 			out[i] = "-" + arg
-			continue
 		}
-		out[i] = arg
 	}
 	return out
 }
