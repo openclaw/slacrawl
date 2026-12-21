@@ -37,17 +37,9 @@ type IngestOptions struct {
 }
 
 type ingestFilter struct {
-	workspaceID      string
-	channels         map[string]struct{}
-	excludeChannels  map[string]struct{}
-	excludeSelectors []channelSelector
-	hasNameExclude   bool
-}
-
-type channelSelector struct {
-	raw        string
-	normalized string
-	explicitID bool
+	workspaceID     string
+	channels        map[string]bool
+	excludeChannels map[string]bool
 }
 
 type RootStateSummary struct {
@@ -93,10 +85,6 @@ func (summary *IndexedDBSummary) recordV8Version(version byte) {
 		summary.V8Versions = map[string]int{}
 	}
 	summary.V8Versions[strconv.Itoa(int(version))]++
-}
-
-type Snapshot struct {
-	Root string
 }
 
 type ExtractedData struct {

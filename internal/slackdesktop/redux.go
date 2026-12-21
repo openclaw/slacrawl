@@ -1,6 +1,7 @@
 package slackdesktop
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -111,40 +113,25 @@ type ReduxEdited struct {
 	TS string `json:"ts"`
 }
 
-type reduxBlobRef struct {
-	Path        string
-	WorkspaceID string
-	UserID      string
-}
-
-func nodeAvailable() bool {
-	_, err := exec.LookPath("node")
-	return err == nil
-}
-
-func ExtractIndexedDBStates(ctx context.Context, path string) ([]ReduxDecodedState, error) {
-	states, _, err := extractIndexedDBStates(ctx, path)
-	return states, err
-}
-
 func extractIndexedDBStates(ctx context.Context, path string) ([]ReduxDecodedState, IndexedDBSummary, error) {
-	refs, err := scanReduxBlobRefs(filepath.Join(path, indexedDBBlobDir))
+	paths, err := scanReduxBlobPaths(filepath.Join(path, indexedDBBlobDir))
 	if err != nil {
 		return nil, IndexedDBSummary{}, err
 	}
 
+	_, nodeErr := exec.LookPath("node")
 	summary := IndexedDBSummary{
-		NodeAvailable: nodeAvailable(),
-		BlobFileCount: len(refs),
+		NodeAvailable: nodeErr == nil,
+		BlobFileCount: len(paths),
 	}
 
 	byIdentity := map[string]ReduxDecodedState{}
 	observations := map[string]kindObservations{}
-	for _, ref := range refs {
+	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return nil, summary, err
 		}
-		result := analyzeReduxBlob(ref.Path)
+		result := analyzeReduxBlob(path)
 		if !result.candidate {
 			if result.err != nil {
 				// Unreadable files are reported but never count as candidates.
@@ -170,12 +157,6 @@ func extractIndexedDBStates(ctx context.Context, path string) ([]ReduxDecodedSta
 			}
 			summary.recordDecodeFailure(decodeErrorStage(err))
 			continue
-		}
-		if state.WorkspaceID == "" {
-			state.WorkspaceID = ref.WorkspaceID
-		}
-		if state.UserID == "" {
-			state.UserID = ref.UserID
 		}
 		if state.WorkspaceID == "" && state.UserID == "" {
 			summary.recordDecodeFailure("identity")
@@ -208,10 +189,8 @@ func extractIndexedDBStates(ctx context.Context, path string) ([]ReduxDecodedSta
 }
 
 func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []preparedReduxState, now time.Time, filter ingestFilter) error {
+	const batchSize = 500
 	for _, state := range states {
-		if state.workspaceID == "" {
-			continue
-		}
 		if filter.allowWorkspace(state.workspaceID) {
 			if err := upsertIndexedDBWorkspace(ctx, st, state.workspaceID, now); err != nil {
 				return err
@@ -243,7 +222,7 @@ func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []pr
 				return err
 			}
 		}
-		messageBatch := store.WriteBatch{Messages: make([]store.MessageWrite, 0, min(len(state.messages), 500))}
+		messageBatch := store.WriteBatch{Messages: make([]store.MessageWrite, 0, min(len(state.messages), batchSize))}
 		for _, record := range state.messages {
 			message, workspaceID := record.value, record.workspaceID
 			text := strings.TrimSpace(message.Text)
@@ -272,7 +251,7 @@ func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []pr
 				EnforceRetention:       true,
 				SkipWorkspaceCollision: true,
 			})
-			if len(messageBatch.Messages) == 500 {
+			if len(messageBatch.Messages) == batchSize {
 				if _, err := st.ApplyWriteBatch(ctx, messageBatch); err != nil {
 					return err
 				}
@@ -285,12 +264,12 @@ func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []pr
 			}
 		}
 		for _, member := range state.members {
-			workspaceID := fallback(member.TeamID, state.workspaceID)
+			workspaceID := cmp.Or(member.TeamID, state.workspaceID)
 			if err := upsertDesktopUser(ctx, st, store.User{
 				ID:          member.ID,
 				WorkspaceID: workspaceID,
-				Name:        fallback(member.Name, member.ID),
-				RealName:    fallback(member.Profile.RealName, member.Real),
+				Name:        cmp.Or(member.Name, member.ID),
+				RealName:    cmp.Or(member.Profile.RealName, member.Real),
 				DisplayName: member.Profile.DisplayName,
 				Title:       member.Profile.Title,
 				IsBot:       member.IsBot,
@@ -301,7 +280,7 @@ func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []pr
 				return err
 			}
 		}
-		if err := st.SetSyncState(ctx, sourceName, "indexeddb", "decoded_states", fmt.Sprintf("%d", len(states))); err != nil {
+		if err := st.SetSyncState(ctx, sourceName, "indexeddb", "decoded_states", strconv.Itoa(len(states))); err != nil {
 			return err
 		}
 	}
@@ -367,16 +346,16 @@ func upsertIndexedDBWorkspace(ctx context.Context, st *store.Store, workspaceID 
 	})
 }
 
-func scanReduxBlobRefs(blobRoot string) ([]reduxBlobRef, error) {
-	var refs []reduxBlobRef
+func scanReduxBlobPaths(blobRoot string) ([]string, error) {
+	var paths []string
 	err := filepath.Walk(blobRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if info == nil || info.IsDir() {
+		if info.IsDir() {
 			return nil
 		}
-		refs = append(refs, reduxBlobRef{Path: path})
+		paths = append(paths, path)
 		return nil
 	})
 	if os.IsNotExist(err) {
@@ -385,10 +364,9 @@ func scanReduxBlobRefs(blobRoot string) ([]reduxBlobRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].Path < refs[j].Path
-	})
-	return refs, nil
+	// The first equal-scoring blob wins. Keep full-path order across subdirectories.
+	sort.Strings(paths)
+	return paths, nil
 }
 
 type reduxDecodeError struct {
@@ -415,30 +393,9 @@ type reduxBlobDecode struct {
 	candidate bool
 	v8Version byte
 	payload   []byte
-	state     ReduxDecodedState
 	err       error
 }
 
-// decodeReduxBlob analyzes a blob file and, for supported candidates, decodes
-// it with Node.
-func decodeReduxBlob(ctx context.Context, blobPath string) reduxBlobDecode {
-	result := analyzeReduxBlob(blobPath)
-	if !result.candidate || result.err != nil {
-		return result
-	}
-	state, err := runReduxDecoder(ctx, result.payload)
-	if err != nil {
-		result.payload = nil
-		result.err = err
-		return result
-	}
-	result.state = state
-	return result
-}
-
-// analyzeReduxBlob classifies a blob file and prepares the V8 payload for
-// supported candidates without invoking Node. Files whose framing is not
-// recognized are not Redux candidates and are ignored by callers.
 func analyzeReduxBlob(blobPath string) reduxBlobDecode {
 	raw, err := os.ReadFile(blobPath) //nolint:gosec // Blob path is discovered inside the Slack IndexedDB directory.
 	if err != nil {
@@ -469,37 +426,26 @@ func analyzeReduxBlob(blobPath string) reduxBlobDecode {
 		}
 	}
 
-	payload := append([]byte(nil), decoded[offset:]...)
+	payload := decoded[offset:]
 	if version == v8WireFormatV16 {
-		// V8 wire format 16 only widens ArrayBuffer length and offset fields
-		// beyond 32 bits. Relabel a temporary copy to 15 so released Node
-		// runtimes can deserialize it; the decoded Redux state is validated
-		// before use, and any mismatch surfaces as a decode failure for this
-		// blob only.
+		// The buffer is private to this read. Adapt v16 for Node's v15
+		// decoder but report the original version in diagnostics.
 		payload[1] = v8WireFormatV15
 	}
 
 	return reduxBlobDecode{candidate: true, v8Version: version, payload: payload}
 }
 
-// locateInnerV8Payload finds the inner V8 serialization header in a decoded
-// blob using only anchored or bounded structural recognition. It returns the
-// payload offset and the detected wire format version.
 func locateInnerV8Payload(decoded []byte) (int, byte) {
 	if len(decoded) < 2 || decoded[0] != 0xff {
 		return -1, 0
 	}
 	outer := decoded[1]
-	// Historical split framing: an outer Blink header followed by the inner
-	// V8 header at offset 2. 0xff is never a value tag, so a second version
-	// header at offset 2 is unambiguous.
+	// Split Blink/V8 framing has a second version header at offset 2.
 	if len(decoded) >= 4 && decoded[2] == 0xff && isKnownBlinkVersion(outer) && isRecognizedWireVersion(decoded[3]) {
 		return 2, decoded[3]
 	}
-	// Current Blink v21 envelope: ff 15 fe, a fixed-size binary header, then
-	// the inner V8 payload anchored at offset 15 in every observed cache.
-	// Check this before the bare header because Blink version 21 (0x15) also
-	// falls in the wire version window.
+	// Blink v21 overlaps the bare V8 version range. Its payload starts at 15.
 	if len(decoded) >= 3 && outer == blinkEnvelopeVersion21 && decoded[2] == blinkEnvelopeTag {
 		if len(decoded) > blinkV21InnerPayloadOffset+1 && decoded[blinkV21InnerPayloadOffset] == 0xff && isRecognizedWireVersion(decoded[blinkV21InnerPayloadOffset+1]) {
 			return blinkV21InnerPayloadOffset, decoded[blinkV21InnerPayloadOffset+1]
@@ -551,6 +497,14 @@ func runReduxDecoder(ctx context.Context, payload []byte) (ReduxDecodedState, er
 	return state, nil
 }
 
+func (state ReduxDecodedState) memberNames() map[string]string {
+	names := make(map[string]string, len(state.Members))
+	for _, member := range state.Members {
+		names[member.ID] = firstNonEmpty(member.Profile.DisplayName, member.Profile.RealName, member.Name, member.Real, member.ID)
+	}
+	return names
+}
+
 func reduxChannelKind(channel ReduxChannel) string {
 	switch {
 	case channel.IsIM:
@@ -565,8 +519,8 @@ func reduxChannelKind(channel ReduxChannel) string {
 }
 
 func reduxChannelName(channel ReduxChannel, memberNames map[string]string) string {
-	if strings.TrimSpace(channel.Name) != "" {
-		return strings.TrimSpace(channel.Name)
+	if name := strings.TrimSpace(channel.Name); name != "" {
+		return name
 	}
 	if channel.IsIM {
 		return firstNonEmpty(memberNames[channel.User], channel.User, channel.ID)
@@ -644,39 +598,28 @@ func isSlackConversationID(value string) bool {
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
 }
 
 func normalizeReduxMessage(message ReduxMessage) string {
-	slackMessage := slack.Message{
-		Msg: slack.Msg{
-			Text:            message.Text,
-			Timestamp:       message.TS,
-			ThreadTimestamp: message.ThreadTS,
-			SubType:         message.Subtype,
-			DeletedTimestamp: func() string {
-				if message.Hidden && message.Subtype == "tombstone" {
-					return message.TS
-				}
-				return ""
-			}(),
-		},
+	msg := slack.Message{Msg: slack.Msg{
+		Text:            message.Text,
+		Timestamp:       message.TS,
+		ThreadTimestamp: message.ThreadTS,
+		SubType:         message.Subtype,
+	}}
+	if message.Hidden && message.Subtype == "tombstone" {
+		msg.DeletedTimestamp = message.TS
 	}
-	rawPayload := map[string]any{}
-	if message.Blocks != nil {
-		rawPayload["blocks"] = message.Blocks
+	if message.Blocks == nil && message.Attachments == nil {
+		return search.NormalizeMessage(msg)
 	}
-	if message.Attachments != nil {
-		rawPayload["attachments"] = message.Attachments
-	}
-	if len(rawPayload) > 0 {
-		return search.NormalizeMessageWithRawPayload(slackMessage, rawPayload)
-	}
-	return search.NormalizeMessage(slackMessage)
+	// Preserve the sorted key order of the original payload.
+	return search.NormalizeMessageWithRawPayload(msg, []any{message.Attachments, message.Blocks})
 }
 
 func reduxMentions(text string) []store.Mention {

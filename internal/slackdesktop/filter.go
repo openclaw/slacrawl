@@ -1,54 +1,28 @@
 package slackdesktop
 
-import (
-	"strings"
-)
+import "strings"
 
 func newIngestFilter(opts IngestOptions) ingestFilter {
-	excludeChannels, excludeSelectors := channelSelectorSet(opts.ExcludeChannels)
-	return ingestFilter{
-		workspaceID:      strings.TrimSpace(opts.WorkspaceID),
-		channels:         stringSet(opts.Channels),
-		excludeChannels:  excludeChannels,
-		excludeSelectors: excludeSelectors,
+	f := ingestFilter{
+		workspaceID:     strings.TrimSpace(opts.WorkspaceID),
+		channels:        make(map[string]bool, len(opts.Channels)),
+		excludeChannels: make(map[string]bool, len(opts.ExcludeChannels)),
 	}
-}
-
-func stringSet(values []string) map[string]struct{} {
-	if len(values) == 0 {
-		return nil
+	for _, id := range opts.Channels {
+		if id = strings.TrimSpace(id); id != "" {
+			f.channels[id] = true
+		}
 	}
-	set := make(map[string]struct{}, len(values))
-	for _, value := range values {
+	for _, value := range opts.ExcludeChannels {
 		value = strings.TrimSpace(value)
-		if value != "" {
-			set[value] = struct{}{}
+		if strings.HasPrefix(strings.ToLower(value), "id:") {
+			value = value[len("id:"):]
+		}
+		if selector := normalizeChannelSelector(value); selector != "" {
+			f.excludeChannels[selector] = true
 		}
 	}
-	return set
-}
-
-func channelSelectorSet(values []string) (map[string]struct{}, []channelSelector) {
-	if len(values) == 0 {
-		return nil, nil
-	}
-	set := make(map[string]struct{}, len(values))
-	selectors := make([]channelSelector, 0, len(values))
-	for _, value := range values {
-		raw := strings.TrimSpace(value)
-		selectorValue := raw
-		explicitID := false
-		if strings.HasPrefix(strings.ToLower(selectorValue), "id:") {
-			explicitID = true
-			selectorValue = strings.TrimSpace(selectorValue[len("id:"):])
-		}
-		selector := normalizeChannelSelector(selectorValue)
-		if selector != "" {
-			set[selector] = struct{}{}
-			selectors = append(selectors, channelSelector{raw: raw, normalized: selector, explicitID: explicitID})
-		}
-	}
-	return set, selectors
+	return f
 }
 
 func normalizeChannelSelector(value string) string {
@@ -56,92 +30,25 @@ func normalizeChannelSelector(value string) string {
 }
 
 func (f ingestFilter) allowWorkspace(workspaceID string) bool {
-	workspaceID = strings.TrimSpace(workspaceID)
-	if f.workspaceID == "" {
-		return true
-	}
-	return workspaceID == f.workspaceID
+	return f.workspaceID == "" || strings.TrimSpace(workspaceID) == f.workspaceID
 }
 
 func (f ingestFilter) allowChannelNames(workspaceID, channelID string, channelNames []string) bool {
-	channelID = strings.TrimSpace(channelID)
-	if !f.allowWorkspace(workspaceID) {
+	if !f.allowWorkspace(workspaceID) || len(f.channels) > 0 && !f.channels[strings.TrimSpace(channelID)] {
 		return false
 	}
-	if f.excludesChannel(channelID, channelNames) {
-		return false
-	}
-	if len(f.channels) == 0 {
-		return true
-	}
-	if channelID == "" {
-		return false
-	}
-	_, allowed := f.channels[channelID]
-	return allowed
-}
-
-func (f ingestFilter) excludesChannel(channelID string, channelNames []string) bool {
 	if len(f.excludeChannels) == 0 {
-		return false
-	}
-	if _, excluded := f.excludeChannels[normalizeChannelSelector(channelID)]; excluded {
 		return true
 	}
-	if len(channelNames) == 0 {
+	if f.excludeChannels[normalizeChannelSelector(channelID)] {
 		return false
 	}
-	sawName := false
-	for _, channelName := range channelNames {
-		channelName = normalizeChannelSelector(channelName)
-		if channelName == "" {
-			continue
-		}
-		sawName = true
-		if _, excluded := f.excludeChannels[channelName]; excluded {
-			return true
+	for _, name := range channelNames {
+		if f.excludeChannels[normalizeChannelSelector(name)] {
+			return false
 		}
 	}
-	if !sawName {
-		return false
-	}
-	return false
-}
-
-func (f *ingestFilter) resolveKnownChannelIDs(channelIDs map[string]struct{}) {
-	f.hasNameExclude = false
-}
-
-func desktopChannelIDs(extracted ExtractedData) map[string]struct{} {
-	ids := map[string]struct{}{}
-	add := func(channelID string) {
-		channelID = normalizeChannelSelector(channelID)
-		if channelID != "" {
-			ids[channelID] = struct{}{}
-		}
-	}
-	for _, channelIDs := range extracted.Recent {
-		for _, channelID := range channelIDs {
-			add(channelID)
-		}
-	}
-	for _, marker := range extracted.ReadMarkers {
-		add(marker.ChannelID)
-	}
-	for _, draft := range extracted.Drafts {
-		for _, destination := range draft.Destinations {
-			add(destination.ChannelID)
-		}
-	}
-	for _, state := range extracted.ReduxStates {
-		for _, channel := range state.Channels {
-			add(channel.ID)
-		}
-		for _, message := range state.Messages {
-			add(message.Channel)
-		}
-	}
-	return ids
+	return true
 }
 
 func (f ingestFilter) workspaceIDs(ids []string) []string {
@@ -162,10 +69,7 @@ type channelNameHints map[string][]string
 func channelNamesByWorkspaceID(states []ReduxDecodedState) channelNameHints {
 	names := channelNameHints{}
 	for _, state := range states {
-		memberNames := map[string]string{}
-		for _, member := range state.Members {
-			memberNames[member.ID] = firstNonEmpty(member.Profile.DisplayName, member.Profile.RealName, member.Name, member.Real, member.ID)
-		}
+		memberNames := state.memberNames()
 		for _, channel := range state.Channels {
 			workspaceID := channelContextWorkspaceID(channel.ContextTeamID, state.WorkspaceID)
 			key := channelNameKey(workspaceID, channel.ID)
@@ -175,8 +79,6 @@ func channelNamesByWorkspaceID(states []ReduxDecodedState) channelNameHints {
 			aliases := reduxResolvedChannelNames(channel, memberNames)
 			if len(aliases) > 0 {
 				names[key] = uniqueNonEmptyStrings(append(names[key], aliases...))
-			} else if _, exists := names[key]; !exists {
-				names[key] = nil
 			}
 		}
 	}

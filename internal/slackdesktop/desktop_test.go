@@ -45,13 +45,10 @@ func TestParseLocalStorage(t *testing.T) {
 
 	data, err := ParseLocalStorage(dbPath)
 	require.NoError(t, err)
-	require.Equal(t, 1, data.Summary.WorkspaceCount)
-	require.Equal(t, 1, data.Summary.DraftCount)
-	require.Equal(t, 1, data.Summary.ActivityTeamCount)
-	require.Equal(t, 2, data.Summary.RecentChannelCount)
-	require.Equal(t, 1, data.Summary.ReadMarkerCount)
-	require.Equal(t, 1, data.Summary.CustomStatusCount)
-	require.Equal(t, 2, data.Summary.ExpandableCount)
+	require.Equal(t, LocalStorageSummary{
+		WorkspaceCount: 1, DraftCount: 1, ActivityTeamCount: 1, RecentChannelCount: 2,
+		ReadMarkerCount: 1, CustomStatusCount: 1, ExpandableCount: 2,
+	}, localSummary(data))
 	require.Equal(t, "Team One", data.LocalConfig.Teams["T111"].Name)
 	require.Equal(t, "hello world", draftText(data.Drafts[0]))
 	require.Equal(t, "T111", data.Drafts[0].WorkspaceID)
@@ -64,22 +61,21 @@ func TestParseLocalStorage(t *testing.T) {
 	require.Equal(t, []string{"attach_text_1710000002.000300Channel", "inline_files_msg_1710000002_123Channel"}, data.Expandables[0].Keys)
 }
 
-func TestDraftTSIncludesWorkspace(t *testing.T) {
-	require.Equal(t, "draft:1710000001.0002:T111:C111", draftTS(Draft{
-		WorkspaceID:   "T111",
-		ClientDraftID: "C111",
-		LastUpdatedTS: 1710000001.000200,
-	}))
-	require.Equal(t, "draft:1710000001.0002:T222:C111", draftTS(Draft{
-		WorkspaceID:   "T222",
-		ClientDraftID: "C111",
-		LastUpdatedTS: 1710000001.000200,
-	}))
-	require.Equal(t, "draft:1710000000:T111:C111", draftTS(Draft{
-		WorkspaceID:   "T111",
-		ClientDraftID: "C111",
-		LastUpdatedTS: 1710000000,
-	}))
+func TestDraftTimestamps(t *testing.T) {
+	for _, tc := range []struct {
+		draft           Draft
+		current, legacy string
+	}{
+		{Draft{WorkspaceID: "T111", ClientDraftID: "C111", LastUpdatedTS: 1710000001.000200, LastUpdated: 12}, "draft:1710000001.0002:T111:C111", "draft:1710000001.0002:T111:C111"},
+		{Draft{WorkspaceID: "T222", ClientDraftID: "C111", LastUpdatedTS: 1710000001.000200}, "draft:1710000001.0002:T222:C111", "draft:1710000001.0002:T222:C111"},
+		{Draft{WorkspaceID: "T111", ClientDraftID: "C111", LastUpdatedTS: 1710000000}, "draft:1710000000:T111:C111", "draft:171:T111:C111"},
+		{Draft{ID: "D", LastUpdated: 100}, "draft:100:D", "draft:1:D"},
+		{Draft{ID: "D"}, "draft:D", "draft:D"},
+	} {
+		current, legacy := draftTimestamps(tc.draft)
+		require.Equal(t, tc.current, current)
+		require.Equal(t, tc.legacy, legacy)
+	}
 }
 
 func TestIngestDesktopState(t *testing.T) {
@@ -108,9 +104,7 @@ func TestIngestDesktopState(t *testing.T) {
 	require.NoError(t, indexDB.Put([]byte("https_app.slack.com_0@1#objectStore-T111-U111"), []byte("A"), nil))
 	require.NoError(t, indexDB.Close())
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
 		ChannelID: "C111", TS: "draft:171:T111:draft-1", WorkspaceID: "T111",
 		Text: "legacy draft", NormalizedText: "legacy draft", Subtype: "desktop_draft",
@@ -174,9 +168,7 @@ func TestIngestDesktopStateRespectsWorkspaceFilter(t *testing.T) {
 	require.NoError(t, localDB.Put([]byte("_https://app.slack.compersist-v1::T222::U222::persistedApiCalls"), []byte(`{"mark-1":{"method":"conversations.mark","persistKey":"mark-1","reason":"viewed","args":{"channel":"C000000222","ts":"1710000002.000300"}},"mark-2":{"method":"conversations.mark","persistKey":"mark-2","reason":"viewed","args":{"channel":"C000000223","ts":"1710000003.000300"}}}`), nil))
 	require.NoError(t, localDB.Close())
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	source, err := Ingest(context.Background(), st, root, IngestOptions{WorkspaceID: "T222"})
 	require.NoError(t, err)
@@ -228,9 +220,7 @@ func TestIngestDesktopStateAllowsUnknownChannelsForNameExcludes(t *testing.T) {
 	require.NoError(t, localDB.Put([]byte("_https://app.slack.compersist-v1::T111::U111::persistedApiCalls"), []byte(`{"mark-1":{"method":"conversations.mark","persistKey":"mark-1","reason":"viewed","args":{"channel":"C111","ts":"1710000001.000300"}}}`), nil))
 	require.NoError(t, localDB.Close())
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	source, err := Ingest(context.Background(), st, root, IngestOptions{
 		ExcludeChannels: []string{"GENERAL"},
@@ -253,9 +243,7 @@ func TestIngestDesktopStateAllowsUnknownChannelsForNameExcludes(t *testing.T) {
 }
 
 func TestIngestReduxStatesAllowsUnknownChannelsForNameExcludesWithWorkspaceFilter(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	filter := newIngestFilter(IngestOptions{
@@ -288,9 +276,7 @@ func TestIngestDesktopDraftUsesPersistWorkspace(t *testing.T) {
 	require.NoError(t, localDB.Put([]byte("_https://app.slack.compersist-v1::T222::U222::drafts"), []byte(`{"unifiedDrafts":{"draft-1":{"id":"draft-1","client_draft_id":"draft-1","destinations":[{"channel_id":"C111"}],"ops":[{"insert":"draft body"}],"last_updated_ts":1710000001.000200}}}`), nil))
 	require.NoError(t, localDB.Close())
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	_, err = Ingest(context.Background(), st, root, IngestOptions{})
 	require.NoError(t, err)
@@ -320,15 +306,13 @@ func TestSnapshotPathRejectsEscapingSymlinkAndRemovesPartialSnapshot(t *testing.
 	}
 
 	snapshotParent := withSnapshotTempParent(t)
-	_, err := SnapshotPath(root)
+	_, err := copySnapshot(root)
 	require.Error(t, err)
 	requireEmptyDir(t, snapshotParent)
 }
 
 func TestExtractIndexedDBStates(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node is required for redux blob decoding")
-	}
+	requireNode(t)
 
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "IndexedDB", "https_app.slack.com_0.indexeddb.leveldb"), 0o750))
@@ -412,7 +396,7 @@ fs.writeFileSync(process.argv[1], v8.serialize(value));
 	blobPayload := append([]byte{0xff, 0x11, 0x02}, snappy.Encode(nil, serialized)...)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "IndexedDB", "https_app.slack.com_0.indexeddb.blob", "1", "cd", "cd9a"), blobPayload, 0o600))
 
-	states, err := ExtractIndexedDBStates(context.Background(), root)
+	states, _, err := extractIndexedDBStates(t.Context(), root)
 	require.NoError(t, err)
 	require.Len(t, states, 1)
 	require.Equal(t, "T111", states[0].WorkspaceID)
@@ -432,9 +416,7 @@ fs.writeFileSync(process.argv[1], v8.serialize(value));
 }
 
 func TestIngestReduxStatesIncludesIMs(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -480,9 +462,7 @@ func TestIngestReduxStatesIncludesIMs(t *testing.T) {
 }
 
 func TestIngestReduxStatesRespectsWorkspaceAndChannelFilters(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -568,13 +548,11 @@ func TestIngestReduxStatesRespectsWorkspaceAndChannelFilters(t *testing.T) {
 }
 
 func TestIngestReduxStatesUsesGlobalChannelWorkspaceForMetadataLessMessages(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
-	require.NoError(t, ingestReduxStates(ctx, st, []ReduxDecodedState{
+	states := []ReduxDecodedState{
 		{
 			WorkspaceID: "T222",
 			Channels: []ReduxChannel{{
@@ -594,47 +572,24 @@ func TestIngestReduxStatesUsesGlobalChannelWorkspaceForMetadataLessMessages(t *t
 				Text:    "metadata in another state",
 			}},
 		},
-	}, now, ingestFilter{}))
+	}
+	require.NoError(t, ingestReduxStates(ctx, st, states, now, ingestFilter{}))
 
 	messages, err := st.Messages(ctx, "", "C999", "", 10)
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	require.Equal(t, "T222", messages[0].WorkspaceID)
 
-	filtered, err := store.Open(filepath.Join(t.TempDir(), "filtered.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, filtered.Close()) }()
+	filtered := admissionStore(t)
 	filter := newIngestFilter(IngestOptions{WorkspaceID: "T111"})
-	require.NoError(t, ingestReduxStates(ctx, filtered, []ReduxDecodedState{
-		{
-			WorkspaceID: "T222",
-			Channels: []ReduxChannel{{
-				ID:            "C999",
-				Name:          "connect",
-				IsChannel:     true,
-				ContextTeamID: "T222",
-			}},
-		},
-		{
-			WorkspaceID: "T111",
-			Messages: []ReduxMessage{{
-				Channel: "C999",
-				TS:      "1710000009.000200",
-				Type:    "message",
-				User:    "U111",
-				Text:    "metadata in another state",
-			}},
-		},
-	}, now, filter))
+	require.NoError(t, ingestReduxStates(ctx, filtered, states, now, filter))
 	status, err := filtered.Status(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 0, status.Messages)
 }
 
 func TestIngestReduxStatesUsesStateWorkspaceForEnterpriseContext(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -667,9 +622,7 @@ func TestIngestReduxStatesUsesStateWorkspaceForEnterpriseContext(t *testing.T) {
 }
 
 func TestIngestReduxStatesUsesMatchingStateWorkspaceForConflictedChannel(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -850,54 +803,23 @@ func TestChannelNameHintsAreWorkspaceQualifiedAndDerived(t *testing.T) {
 	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"alice,bob"}})
 	require.False(t, filter.allowChannelNames("T333", "G111", hints.get("T333", "G111")))
 
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"c2"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c555": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C555", nil))
-	require.True(t, filter.allowChannelNames("T555", "C555", []string{"kept"}))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"C000000223"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c000000222": {}, "c000000223": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C000000222", nil))
-	require.True(t, filter.allowChannelNames("T555", "C000000222", []string{"kept"}))
-	require.False(t, filter.allowChannelNames("T555", "C000000223", []string{"excluded"}))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"c000000223"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c000000222": {}, "c000000223": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C000000222", nil))
-	require.False(t, filter.allowChannelNames("T555", "C000000223", nil))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"id:C000000223"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c000000222": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C000000222", nil))
-	require.False(t, filter.allowChannelNames("T555", "C000000223", nil))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"C000000223"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c000000222": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C000000222", nil))
-	require.True(t, filter.allowChannelNames("T555", "C000000222", []string{"kept"}))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"C123"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c999": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C999", nil))
-	require.True(t, filter.allowChannelNames("T555", "C999", []string{"kept"}))
-
-	filter = newIngestFilter(IngestOptions{ExcludeChannels: []string{"DEV2"}})
-	filter.resolveKnownChannelIDs(map[string]struct{}{"c999": {}})
-	require.False(t, filter.hasNameExclude)
-	require.True(t, filter.allowChannelNames("T555", "C999", nil))
-	require.True(t, filter.allowChannelNames("T555", "C999", []string{"kept"}))
+	for _, selector := range []string{"C000000223", "c000000223", "id:C000000223", " ID: #C000000223 "} {
+		filter := newIngestFilter(IngestOptions{ExcludeChannels: []string{selector}})
+		require.True(t, filter.allowChannelNames("T555", "C000000222", nil), selector)
+		require.True(t, filter.allowChannelNames("T555", "C000000222", []string{"kept"}), selector)
+		require.False(t, filter.allowChannelNames("T555", "C000000223", nil), selector)
+		require.False(t, filter.allowChannelNames("T555", "C000000223", []string{"excluded"}), selector)
+	}
+	for _, selector := range []string{"c2", "C123", "DEV2"} {
+		filter := newIngestFilter(IngestOptions{ExcludeChannels: []string{selector}})
+		require.True(t, filter.allowChannelNames("T555", "C999", nil))
+		require.True(t, filter.allowChannelNames("T555", "C999", []string{"kept"}))
+		require.False(t, filter.allowChannelNames("T555", "C999", []string{selector}))
+	}
 }
 
 func TestIngestReduxStatesSkipsDuplicateDesktopUsers(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -916,9 +838,7 @@ func TestIngestReduxStatesSkipsDuplicateDesktopUsers(t *testing.T) {
 }
 
 func TestIngestReduxStatesDoesNotPromoteMemberTeamWorkspaces(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -939,9 +859,7 @@ func TestIngestReduxStatesDoesNotPromoteMemberTeamWorkspaces(t *testing.T) {
 }
 
 func TestIngestReduxStatesSkipsDuplicateDesktopMessages(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -970,9 +888,7 @@ func TestIngestReduxStatesSkipsDuplicateDesktopMessages(t *testing.T) {
 }
 
 func TestIngestReduxStatesSkipsDuplicateDesktopChannels(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := admissionStore(t)
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -1023,9 +939,7 @@ func TestNormalizeReduxMessageIncludesBlocksAndAttachments(t *testing.T) {
 		},
 	})
 
-	require.Contains(t, normalized, "block body @ada")
-	require.Contains(t, normalized, "attachment fallback")
-	require.Contains(t, normalized, "customer visible")
+	require.Equal(t, "attachment fallback impact customer visible block body @ada", normalized)
 }
 
 func TestInspectIncludesSnapshotDerivedDesktopSummaries(t *testing.T) {
