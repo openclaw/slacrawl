@@ -5,113 +5,67 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"time"
 
 	"github.com/openclaw/slacrawl/internal/report"
 )
 
 func (a *App) runAnalytics(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if len(args) == 0 || analyticsHelpRequested(args) {
-		a.printAnalyticsUsage()
+	if len(args) == 0 || (len(args) == 1 && hasHelpArg(args)) {
+		_, _ = fmt.Fprint(a.Stdout, `Usage: slacrawl analytics <subcommand> [flags]
+
+Subcommands:
+  digest  Per-channel activity summary for a window.
+  quiet   Channels with no activity in the lookback window.
+  trends  Week-over-week message counts per channel.
+`)
 		return nil
 	}
-
-	subcommand := args[0]
-	subArgs := args[1:]
-	switch subcommand {
+	command := args[0]
+	fs := flag.NewFlagSet("analytics "+command, flag.ContinueOnError)
+	var since, channel string
+	var weeks int
+	switch command {
 	case "digest":
-		return a.runDigest(ctx, configPath, subArgs, format)
+		return a.runDigest(ctx, configPath, args[1:], format)
 	case "quiet":
-		return a.runAnalyticsQuiet(ctx, configPath, subArgs, format)
+		fs.StringVar(&since, "since", "30d", "lookback window, e.g. 7d, 30d")
 	case "trends":
-		return a.runAnalyticsTrends(ctx, configPath, subArgs, format)
+		fs.IntVar(&weeks, "weeks", 8, "number of weeks")
+		fs.StringVar(&channel, "channel", "", "channel id or name")
 	default:
-		return fmt.Errorf("unknown analytics subcommand: %s; known: digest, quiet, trends", subcommand)
+		return fmt.Errorf("unknown analytics subcommand: %s; known: digest, quiet, trends", command)
 	}
-}
-
-func analyticsHelpRequested(args []string) bool {
-	return len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")
-}
-
-func (a *App) printAnalyticsUsage() {
-	_, _ = fmt.Fprintln(a.Stdout, "Usage: slacrawl analytics <subcommand> [flags]")
-	_, _ = fmt.Fprintln(a.Stdout, "")
-	_, _ = fmt.Fprintln(a.Stdout, "Subcommands:")
-	_, _ = fmt.Fprintln(a.Stdout, "  digest  Per-channel activity summary for a window.")
-	_, _ = fmt.Fprintln(a.Stdout, "  quiet   Channels with no activity in the lookback window.")
-	_, _ = fmt.Fprintln(a.Stdout, "  trends  Week-over-week message counts per channel.")
-}
-
-func (a *App) runAnalyticsQuiet(ctx context.Context, configPath string, args []string, defaultFormat OutputFormat) error {
-	fs := flag.NewFlagSet("analytics quiet", flag.ContinueOnError)
-	since := fs.String("since", "30d", "lookback window, e.g. 7d, 30d")
-	workspaceID := fs.String("workspace", "", "workspace id")
-	formatFlag := fs.String("format", string(defaultFormat), "output format: text|json|log")
+	workspace := fs.String("workspace", "", "workspace id")
+	formatFlag := fs.String("format", string(format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseCommandFlags(fs, args[1:]); err != nil {
 		return err
 	}
-	if err := rejectUnexpectedArgs("analytics quiet", fs.Args()); err != nil {
-		return err
-	}
-	lookback, err := parseLookback(*since)
-	if err != nil {
-		return fmt.Errorf("parse --since: %w", err)
-	}
-	outputFormat, err := resolveOutputFormat(*formatFlag, *jsonOut)
-	if err != nil {
-		return err
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s does not accept positional arguments: %q", fs.Name(), fs.Args())
 	}
 
-	cfg, err := loadConfig(configPath)
-	if err != nil {
-		return err
+	var window time.Duration
+	if command == "quiet" {
+		var err error
+		window, err = parseLookback(since)
+		if err != nil {
+			return fmt.Errorf("parse --since: %w", err)
+		}
 	}
-	st, err := a.openReadableStore(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
-	quiet, err := report.BuildQuiet(ctx, st, report.QuietOptions{
-		Now:         a.nowUTC(),
-		Since:       lookback,
-		WorkspaceID: coalesce(*workspaceID, cfg.WorkspaceID),
-	})
-	if err != nil {
-		return err
-	}
-	return a.writeOutput("Analytics Quiet", quiet, outputFormat, true)
-}
-
-func (a *App) runAnalyticsTrends(ctx context.Context, configPath string, args []string, defaultFormat OutputFormat) error {
-	fs := flag.NewFlagSet("analytics trends", flag.ContinueOnError)
-	weeks := fs.Int("weeks", 8, "number of weeks")
-	workspaceID := fs.String("workspace", "", "workspace id")
-	channel := fs.String("channel", "", "channel id or name")
-	formatFlag := fs.String("format", string(defaultFormat), "output format: text|json|log")
-	jsonOut := fs.Bool("json", false, "json output")
-	if err := a.parseCommandFlags(fs, args); err != nil {
-		return err
-	}
-	if err := rejectUnexpectedArgs("analytics trends", fs.Args()); err != nil {
-		return err
-	}
-	if *weeks < 0 {
+	// Each channel allocates one bucket per week.
+	const maxTrendWeeks = 520
+	if weeks < 0 {
 		return errors.New("--weeks must be zero or greater")
 	}
-	// Every channel row materializes one WeeklyCount per week, so an absurd
-	// count is an OOM, not a long report. A decade of weekly buckets is more
-	// than any digest needs.
-	const maxTrendWeeks = 520
-	if *weeks > maxTrendWeeks {
+	if weeks > maxTrendWeeks {
 		return fmt.Errorf("--weeks must be %d or fewer", maxTrendWeeks)
 	}
 	outputFormat, err := resolveOutputFormat(*formatFlag, *jsonOut)
 	if err != nil {
 		return err
 	}
-
 	cfg, err := loadConfig(configPath)
 	if err != nil {
 		return err
@@ -122,21 +76,17 @@ func (a *App) runAnalyticsTrends(ctx context.Context, configPath string, args []
 	}
 	defer func() { _ = st.Close() }()
 
-	trends, err := report.BuildTrends(ctx, st, report.TrendsOptions{
-		Now:         a.nowUTC(),
-		Weeks:       *weeks,
-		WorkspaceID: coalesce(*workspaceID, cfg.WorkspaceID),
-		Channel:     *channel,
-	})
+	workspaceID := coalesce(*workspace, cfg.WorkspaceID)
+	if command == "quiet" {
+		quiet, err := report.BuildQuiet(ctx, st, report.QuietOptions{Now: a.nowUTC(), Since: window, WorkspaceID: workspaceID})
+		if err != nil {
+			return err
+		}
+		return a.writeOutput("Analytics Quiet", quiet, outputFormat, true)
+	}
+	trends, err := report.BuildTrends(ctx, st, report.TrendsOptions{Now: a.nowUTC(), Weeks: weeks, WorkspaceID: workspaceID, Channel: channel})
 	if err != nil {
 		return err
 	}
 	return a.writeOutput("Analytics Trends", trends, outputFormat, true)
-}
-
-func rejectUnexpectedArgs(command string, args []string) error {
-	if len(args) == 0 {
-		return nil
-	}
-	return fmt.Errorf("%s does not accept positional arguments: %q", command, args)
 }

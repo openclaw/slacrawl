@@ -4,26 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// DigestOptions controls how a Digest is built.
-//
-// Since is the lookback duration from Now. Zero means the caller did not
-// specify a window and the default (7 days) is used. A negative Since is
-// treated as its absolute value.
 type DigestOptions struct {
 	Now         time.Time
-	Since       time.Duration
+	Since       time.Duration // Defaults to seven days. Negative values use their magnitude.
 	WorkspaceID string
 	Channel     string
 	TopN        int
 }
 
-// Digest summarizes recent activity for each channel inside a window.
 type Digest struct {
 	GeneratedAt time.Time       `json:"generated_at"`
 	Since       time.Time       `json:"since"`
@@ -36,7 +29,6 @@ type Digest struct {
 	Totals      DigestTotals    `json:"totals"`
 }
 
-// ChannelDigest is the per-channel roll-up inside a Digest.
 type ChannelDigest struct {
 	ChannelID     string        `json:"channel_id"`
 	ChannelName   string        `json:"channel_name"`
@@ -49,7 +41,6 @@ type ChannelDigest struct {
 	TopMentions   []RankedCount `json:"top_mentions"`
 }
 
-// DigestTotals sums message and channel counts across the digest window.
 type DigestTotals struct {
 	Messages      int `json:"messages"`
 	Threads       int `json:"threads"`
@@ -57,25 +48,10 @@ type DigestTotals struct {
 	ActiveAuthors int `json:"active_authors"`
 }
 
-// BuildDigest computes a per-channel activity digest from the local store.
 func BuildDigest(ctx context.Context, s *store.Store, opts DigestOptions) (Digest, error) {
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
-	since := opts.Since
-	if since < 0 {
-		since = -since
-	}
-	if since == 0 {
-		since = 7 * 24 * time.Hour
-	}
-	topN := opts.TopN
-	if topN <= 0 {
-		topN = 1
-	}
-
+	now := reportTime(opts.Now)
+	since := lookback(opts.Since, 7*24*time.Hour)
+	topN := max(opts.TopN, 1)
 	digest := Digest{
 		GeneratedAt: now,
 		Since:       now.Add(-since),
@@ -111,10 +87,9 @@ func BuildDigest(ctx context.Context, s *store.Store, opts DigestOptions) (Diges
 	return digest, nil
 }
 
-// perChannel returns one row per channel with messages, threads, and active-author counts for the window.
 func perChannel(ctx context.Context, db *sql.DB, since time.Time, until time.Time, workspaceID, channel string) ([]ChannelDigest, error) {
-	query := &strings.Builder{}
-	query.WriteString(`
+	window, args := messageWindow(since, until, workspaceID, channel)
+	query := `
 select
 	m.workspace_id,
 	m.channel_id,
@@ -123,24 +98,10 @@ select
 	count(*) as messages,
 	` + threadCountSQL + ` as threads,
 	count(distinct case when nullif(m.user_id, '') is not null then m.workspace_id || '|' || m.user_id end) as active_authors
-from messages m
-left join channels c on c.id = m.channel_id and c.workspace_id = m.workspace_id
-where ` + messageWindowSQL + `
-`)
-	args := []any{slackTSLowerBound(since), slackTSBoundary(until)}
-	if workspaceID != "" {
-		query.WriteString("  and m.workspace_id = ?\n")
-		args = append(args, workspaceID)
-	}
-	if channel != "" {
-		query.WriteString("  and (m.channel_id = ? or c.name = ?)\n")
-		args = append(args, channel, channel)
-	}
-	query.WriteString(`group by m.workspace_id, m.channel_id
-order by messages desc, channel_name asc
-`)
-
-	rows, err := db.QueryContext(ctx, query.String(), args...)
+` + window + `
+group by m.workspace_id, m.channel_id
+order by messages desc, channel_name asc`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("digest per-channel query: %w", err)
 	}
@@ -156,17 +117,10 @@ order by messages desc, channel_name asc
 	return out, rows.Err()
 }
 
-// topPostersForChannel returns the top posters for a single channel.
 func topPostersForChannel(ctx context.Context, db *sql.DB, since time.Time, until time.Time, workspaceID, channelID string, limit int) ([]RankedCount, error) {
 	return ranked(ctx, db, `
 select
-	coalesce(
-		nullif(u.display_name, ''),
-		nullif(u.real_name, ''),
-		nullif(u.name, ''),
-		nullif(m.user_id, ''),
-		'unknown'
-	) as name,
+	`+authorNameSQL+` as name,
 	count(*) as total
 from messages m
 left join users u on u.id = m.user_id and u.workspace_id = m.workspace_id
@@ -179,7 +133,6 @@ limit ?
 `, slackTSLowerBound(since), slackTSBoundary(until), workspaceID, channelID, limit)
 }
 
-// topMentionsForChannel returns the top mention targets for a single channel.
 func topMentionsForChannel(ctx context.Context, db *sql.DB, since time.Time, until time.Time, workspaceID, channelID string, limit int) ([]RankedCount, error) {
 	return ranked(ctx, db, `
 select
@@ -206,37 +159,22 @@ limit ?
 `, slackTSLowerBound(since), slackTSBoundary(until), workspaceID, channelID, limit)
 }
 
-// digestTotals sums messages/threads/channels/authors across the whole window.
 func digestTotals(ctx context.Context, db *sql.DB, since time.Time, until time.Time, workspaceID, channel string) (DigestTotals, error) {
-	query := &strings.Builder{}
-	query.WriteString(`
+	window, args := messageWindow(since, until, workspaceID, channel)
+	query := `
 select
 	count(*) as messages,
 	` + threadCountSQL + ` as threads,
 	count(distinct m.workspace_id || '|' || m.channel_id) as channels,
 	count(distinct case when nullif(m.user_id, '') is not null then m.workspace_id || '|' || m.user_id end) as active_authors
-from messages m
-left join channels c on c.id = m.channel_id and c.workspace_id = m.workspace_id
-where ` + messageWindowSQL + `
-`)
-	args := []any{slackTSLowerBound(since), slackTSBoundary(until)}
-	if workspaceID != "" {
-		query.WriteString("  and m.workspace_id = ?\n")
-		args = append(args, workspaceID)
-	}
-	if channel != "" {
-		query.WriteString("  and (m.channel_id = ? or c.name = ?)\n")
-		args = append(args, channel, channel)
-	}
-
+` + window
 	var totals DigestTotals
-	if err := db.QueryRowContext(ctx, query.String(), args...).Scan(&totals.Messages, &totals.Threads, &totals.Channels, &totals.ActiveAuthors); err != nil {
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&totals.Messages, &totals.Threads, &totals.Channels, &totals.ActiveAuthors); err != nil {
 		return DigestTotals{}, fmt.Errorf("digest totals: %w", err)
 	}
 	return totals, nil
 }
 
-// humanDuration renders a window duration as a compact human string (e.g. "7d", "36h").
 func humanDuration(d time.Duration) string {
 	if d <= 0 {
 		return "0"

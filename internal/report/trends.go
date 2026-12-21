@@ -1,17 +1,18 @@
 package report
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// TrendsOptions controls how a Trends report is built.
 type TrendsOptions struct {
 	Now         time.Time
 	Weeks       int
@@ -19,7 +20,6 @@ type TrendsOptions struct {
 	Channel     string
 }
 
-// Trends summarizes week-over-week message volume per channel.
 type Trends struct {
 	GeneratedAt time.Time   `json:"generated_at"`
 	Since       time.Time   `json:"since"`
@@ -30,7 +30,6 @@ type Trends struct {
 	Rows        []TrendsRow `json:"rows"`
 }
 
-// TrendsRow is one channel's weekly message trend.
 type TrendsRow struct {
 	WorkspaceID string        `json:"workspace_id"`
 	ChannelID   string        `json:"channel_id"`
@@ -39,19 +38,13 @@ type TrendsRow struct {
 	Weekly      []WeeklyCount `json:"weekly"`
 }
 
-// WeeklyCount is the message count for a specific week bucket.
 type WeeklyCount struct {
 	WeekStart time.Time `json:"week_start"`
 	Messages  int       `json:"messages"`
 }
 
-// BuildTrends computes weekly message counts per channel.
 func BuildTrends(ctx context.Context, s *store.Store, opts TrendsOptions) (Trends, error) {
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
+	now := reportTime(opts.Now)
 	weeks := opts.Weeks
 	if weeks <= 0 {
 		weeks = 8
@@ -84,30 +77,16 @@ type trendKey struct {
 }
 
 func trendsRows(ctx context.Context, db *sql.DB, since time.Time, until time.Time, weeks int, workspaceID string, channel string) ([]TrendsRow, error) {
-	query := &strings.Builder{}
-	query.WriteString(`
+	query := `
 select
 	m.workspace_id,
 	m.channel_id,
 	coalesce(nullif(c.name, ''), m.channel_id) as channel_name,
 	coalesce(c.kind, '') as kind,
 	cast(substr(m.ts, 1, instr(m.ts, '.') - 1) as integer) as ts_epoch
-from messages m
-left join channels c on c.id = m.channel_id and c.workspace_id = m.workspace_id
-where ` + messageWindowSQL + `
-`)
-	args := []any{slackTSLowerBound(since), slackTSBoundary(until)}
-	if workspaceID != "" {
-		query.WriteString("  and m.workspace_id = ?\n")
-		args = append(args, workspaceID)
-	}
-	if channel != "" {
-		query.WriteString("  and (m.channel_id = ? or c.name = ?)\n")
-		args = append(args, channel, channel)
-	}
-	query.WriteString("order by channel_name asc, ts_epoch asc\n")
-
-	rows, err := db.QueryContext(ctx, query.String(), args...)
+`
+	window, args := messageWindow(since, until, workspaceID, channel)
+	rows, err := db.QueryContext(ctx, query+window, args...)
 	if err != nil {
 		return nil, fmt.Errorf("trends rows query: %w", err)
 	}
@@ -125,7 +104,7 @@ where ` + messageWindowSQL + `
 		if countsByChannel[key] == nil {
 			countsByChannel[key] = make(map[int64]int)
 		}
-		weekStart := startOfWeekUTC(time.Unix(tsEpoch, 0).UTC())
+		weekStart := startOfWeekUTC(time.Unix(tsEpoch, 0))
 		countsByChannel[key][weekStart.Unix()]++
 	}
 	if err := rows.Err(); err != nil {
@@ -138,26 +117,14 @@ where ` + messageWindowSQL + `
 			return nil, err
 		}
 		for _, key := range matching {
-			if countsByChannel[key] == nil {
-				countsByChannel[key] = make(map[int64]int)
+			if _, ok := countsByChannel[key]; !ok {
+				countsByChannel[key] = nil
 			}
 		}
 	}
-
-	keys := make([]trendKey, 0, len(countsByChannel))
-	for key := range countsByChannel {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].channelName != keys[j].channelName {
-			return keys[i].channelName < keys[j].channelName
-		}
-		if keys[i].workspaceID != keys[j].workspaceID {
-			return keys[i].workspaceID < keys[j].workspaceID
-		}
-		return keys[i].channelID < keys[j].channelID
+	keys := slices.SortedFunc(maps.Keys(countsByChannel), func(a, b trendKey) int {
+		return cmp.Or(strings.Compare(a.channelName, b.channelName), strings.Compare(a.workspaceID, b.workspaceID), strings.Compare(a.channelID, b.channelID))
 	})
-
 	out := make([]TrendsRow, 0, len(keys))
 	for _, key := range keys {
 		weekly := make([]WeeklyCount, 0, weeks)
@@ -180,24 +147,20 @@ where ` + messageWindowSQL + `
 }
 
 func trendChannels(ctx context.Context, db *sql.DB, workspaceID string, channel string) ([]trendKey, error) {
-	query := &strings.Builder{}
-	query.WriteString(`
+	query := `
 select
 	workspace_id,
 	id,
 	coalesce(nullif(name, ''), id) as channel_name,
 	coalesce(kind, '') as kind
 from channels
-where (id = ? or name = ?)
-`)
+where (id = ? or name = ?)`
 	args := []any{channel, channel}
 	if workspaceID != "" {
-		query.WriteString("  and workspace_id = ?\n")
+		query += " and workspace_id = ?"
 		args = append(args, workspaceID)
 	}
-	query.WriteString("order by channel_name asc, workspace_id asc, id asc\n")
-
-	rows, err := db.QueryContext(ctx, query.String(), args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("trends channels query: %w", err)
 	}
@@ -211,10 +174,7 @@ where (id = ? or name = ?)
 		}
 		out = append(out, key)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func startOfWeekUTC(t time.Time) time.Time {
