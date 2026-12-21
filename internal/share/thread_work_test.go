@@ -13,7 +13,6 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		t.Run(map[bool]string{true: "restore", false: "merge"}[restore], func(t *testing.T) {
 			source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			for _, name := range []string{"api-user", "mcp", "api-bot"} {
 				require.NoError(t, source.SetSyncState(ctx, name, "thread_pending_v1", "opaque", "foreign"))
 			}
@@ -41,7 +40,6 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 			}
 			writeHistorySnapshot(t, opts.RepoPath, &manifest, incoming, false)
 			reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-			defer func() { require.NoError(t, reader.Close()) }()
 			require.NoError(t, reader.SetSyncState(ctx, "api-user", "thread_pending_v1", "same", "local"))
 			before, err := reader.QueryReadOnly(ctx, "select * from sync_state where entity_type='thread_pending_v1'")
 			require.NoError(t, err)

@@ -20,7 +20,6 @@ func selectionFixture(t *testing.T) (*store.Store, string, ExportSelection) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "archive.db")
 	s := seedStore(t, path)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	ctx := context.Background()
 	_, err := s.DB().ExecContext(ctx, `update channels set name = 'selection-channel-name-canary', raw_json = ? where id = 'C1'`, selectionPublicRaw)
 	require.NoError(t, err)
@@ -52,7 +51,7 @@ func selectionFixture(t *testing.T) (*store.Store, string, ExportSelection) {
 func TestExportSelectionRoundTrip(t *testing.T) {
 	s, path, selection := selectionFixture(t)
 	ctx := context.Background()
-	before := historyArchiveState(t, s)
+	before := admissionSnapshot(t, s)
 	plan, err := PrepareExportSelection(ctx, path, selection)
 	require.NoError(t, err)
 	require.Equal(t, ExportSelectionVersion, plan.Version)
@@ -111,7 +110,7 @@ func TestExportSelectionRoundTrip(t *testing.T) {
 	*decoded.Messages[1].Text.Replacement = "later caller mutation"
 	require.Equal(t, "Channel", changed.Channels[0].Label)
 	require.Equal(t, "second review", changed.Messages[1].Text)
-	require.Equal(t, before, historyArchiveState(t, s))
+	require.Equal(t, before, admissionSnapshot(t, s))
 }
 
 func TestExportSelectionBindsStoredScalars(t *testing.T) {
@@ -151,11 +150,11 @@ func TestExportSelectionBindsStoredScalars(t *testing.T) {
 			require.NoError(t, err)
 			_, err = s.DB().Exec(tc.query)
 			require.NoError(t, err)
-			before := historyArchiveState(t, s)
+			before := admissionSnapshot(t, s)
 			projection, err := ResolveExportSelection(context.Background(), path, plan)
 			require.ErrorContains(t, err, "binding changed")
 			require.Empty(t, projection)
-			require.Equal(t, before, historyArchiveState(t, s))
+			require.Equal(t, before, admissionSnapshot(t, s))
 		})
 	}
 }
@@ -270,7 +269,7 @@ func TestExportSelectionCurrentChannelEvidence(t *testing.T) {
 			require.NoError(t, err)
 			_, err = s.DB().Exec(`update channels set kind = ?, is_private = ?, raw_json = ? where id = 'C1'`, tc.kind, tc.private, tc.raw)
 			require.NoError(t, err)
-			before := historyArchiveState(t, s)
+			before := admissionSnapshot(t, s)
 			_, err = PrepareExportSelection(context.Background(), path, selection)
 			if tc.valid {
 				require.NoError(t, err)
@@ -282,7 +281,7 @@ func TestExportSelectionCurrentChannelEvidence(t *testing.T) {
 				require.NotContains(t, err.Error(), "canary")
 				require.Empty(t, projection)
 			}
-			require.Equal(t, before, historyArchiveState(t, s))
+			require.Equal(t, before, admissionSnapshot(t, s))
 		})
 	}
 }
@@ -306,13 +305,13 @@ func TestExportSelectionRejectsUnavailableMessages(t *testing.T) {
 			require.NoError(t, err)
 			_, err = s.DB().Exec(tc.query)
 			require.NoError(t, err)
-			before := historyArchiveState(t, s)
+			before := admissionSnapshot(t, s)
 			_, err = PrepareExportSelection(context.Background(), path, selection)
 			require.Error(t, err)
 			projection, err := ResolveExportSelection(context.Background(), path, plan)
 			require.Error(t, err)
 			require.Empty(t, projection)
-			require.Equal(t, before, historyArchiveState(t, s))
+			require.Equal(t, before, admissionSnapshot(t, s))
 		})
 	}
 	t.Run("draft-key", func(t *testing.T) {

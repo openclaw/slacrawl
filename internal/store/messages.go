@@ -353,7 +353,7 @@ where channel_id = ? and ts = ?
 		return false, &WorkspaceCollisionError{Entity: "message", ID: messageKey(message.ChannelID, message.TS), ExistingWorkspaceID: workspaceID, WorkspaceID: message.WorkspaceID}
 	}
 	incomingUpdatedAt := formatDBTime(message.UpdatedAt)
-	comparison := compareDBTimes(incomingUpdatedAt, updatedAt)
+	comparison := CompareDBTimes(incomingUpdatedAt, updatedAt)
 	if comparison != 0 {
 		return comparison > 0, nil
 	}
@@ -363,20 +363,14 @@ where channel_id = ? and ts = ?
 	return int64(message.SourceRank) <= sourceRank, nil
 }
 
-func compareDBTimes(left, right string) int {
-	leftTime, leftErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(left))
-	rightTime, rightErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(right))
+func CompareDBTimes(left, right string) int {
+	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
+	leftTime, leftErr := time.Parse(time.RFC3339Nano, left)
+	rightTime, rightErr := time.Parse(time.RFC3339Nano, right)
 	if leftErr == nil && rightErr == nil {
-		switch {
-		case leftTime.Before(rightTime):
-			return -1
-		case leftTime.After(rightTime):
-			return 1
-		default:
-			return 0
-		}
+		return leftTime.Compare(rightTime)
 	}
-	return strings.Compare(strings.TrimSpace(left), strings.TrimSpace(right))
+	return strings.Compare(left, right)
 }
 
 func (s *Store) beginMessageTransaction(ctx context.Context, immediate bool) (storedb.DBTX, func() error, func(), error) {

@@ -15,7 +15,6 @@ func TestMCPHistoryWorkStaysLocal(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		t.Run(map[bool]string{false: "merge", true: "restore"}[restore], func(t *testing.T) {
 			source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			work, selected, err := source.BeginMCPHistory(ctx, scope, store.MCPHistoryOptions{})
 			require.NoError(t, err)
 			require.True(t, selected)
@@ -43,14 +42,13 @@ func TestMCPHistoryWorkStaysLocal(t *testing.T) {
 			}
 			incoming := append(exported, historySnapshotRow("mcp", store.MCPHistoryEntityType, `["T1","C1","codex",""]`, "foreign opaque progress"))
 			reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-			defer func() { require.NoError(t, reader.Close()) }()
 			local, selected, err := reader.BeginMCPHistory(ctx, scope, store.MCPHistoryOptions{})
 			require.NoError(t, err)
 			require.True(t, selected)
 			done, err = reader.CompleteMCPHistory(ctx, local, "1710000000.000000")
 			require.NoError(t, err)
 			require.True(t, done)
-			before := historyArchiveState(t, reader)
+			before := admissionSnapshot(t, reader)
 			importer := Import
 			if restore {
 				importer = Restore
@@ -64,7 +62,7 @@ func TestMCPHistoryWorkStaysLocal(t *testing.T) {
 				writeHistorySnapshot(t, opts.RepoPath, &manifest, incoming, false)
 				_, err = importer(ctx, reader, opts)
 				require.Error(t, err)
-				require.Equal(t, before, historyArchiveState(t, reader))
+				require.Equal(t, before, admissionSnapshot(t, reader))
 				row[field] = saved
 			}
 			writeHistorySnapshot(t, opts.RepoPath, &manifest, incoming, false)

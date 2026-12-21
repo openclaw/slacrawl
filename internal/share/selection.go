@@ -234,8 +234,7 @@ func canonicalExportSelection(selection ExportSelection) (ExportSelection, error
 			if message.Text.Replacement == nil || !utf8.ValidString(*message.Text.Replacement) {
 				return ExportSelection{}, fmt.Errorf("selected message %d requires explicit valid replacement text", i)
 			}
-			replacement := *message.Text.Replacement
-			message.Text.Replacement = &replacement
+			message.Text.Replacement = new(*message.Text.Replacement)
 		default:
 			return ExportSelection{}, fmt.Errorf("selected message %d requires keep or replace text choice", i)
 		}
@@ -279,7 +278,7 @@ func selectExportRows(ctx context.Context, tx *sql.Tx, selection ExportSelection
 		channel.RawSHA256 = selectionRawSHA256(raw)
 		plan.Channels = append(plan.Channels, ExportChannelBinding{ExportChannelSelection: selected, SourceSHA256: selectionRowSHA256(channel)})
 	}
-	rows := make(map[selectionMessageKey]selectionMessageRow, len(selection.Messages))
+	roots := make(map[selectionMessageKey]bool)
 	for i, selected := range selection.Messages {
 		message := selectionMessageRow{Version: ExportSelectionVersion}
 		err := tx.QueryRowContext(ctx, `select channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id, text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank, source_name, updated_at, raw_json from messages where channel_id = ? and ts = ?`, selected.ChannelID, selected.TS).
@@ -298,7 +297,9 @@ func selectExportRows(ctx context.Context, tx *sql.Tx, selection ExportSelection
 			return ExportSelectionPlan{}, ExportProjection{}, fmt.Errorf("selected message %d contains invalid text encoding", i)
 		}
 		message.RawSHA256 = selectionRawSHA256(raw)
-		rows[selectionMessageKey{selected.ChannelID, selected.TS}] = message
+		if len(message.ThreadTS) == 0 || string(message.ThreadTS) == selected.TS {
+			roots[selectionMessageKey{selected.ChannelID, selected.TS}] = true
+		}
 		plan.Messages = append(plan.Messages, ExportMessageBinding{ExportMessageSelection: selected, SourceSHA256: selectionRowSHA256(message)})
 		text := string(message.Text)
 		if selected.Text.Mode == ExportTextReplace {
@@ -309,14 +310,8 @@ func selectExportRows(ctx context.Context, tx *sql.Tx, selection ExportSelection
 		}
 		projection.Messages = append(projection.Messages, ExportMessage{ChannelID: selected.ChannelID, TS: selected.TS, UserID: selectionNullableText(message.UserID), Text: text, ThreadTS: selectionNullableText(message.ThreadTS), EditedTS: selectionNullableText(message.EditedTS)})
 	}
-	for i, selected := range selection.Messages {
-		message := rows[selectionMessageKey{selected.ChannelID, selected.TS}]
-		parentTS := string(message.ThreadTS)
-		if parentTS == "" || parentTS == selected.TS {
-			continue
-		}
-		parent, ok := rows[selectionMessageKey{selected.ChannelID, parentTS}]
-		if !ok || (len(parent.ThreadTS) != 0 && string(parent.ThreadTS) != parentTS) {
+	for i, message := range projection.Messages {
+		if message.ThreadTS != nil && *message.ThreadTS != "" && !roots[selectionMessageKey{message.ChannelID, *message.ThreadTS}] {
 			return ExportSelectionPlan{}, ExportProjection{}, fmt.Errorf("selected message %d requires its selected eligible root in the same channel", i)
 		}
 	}
@@ -327,8 +322,7 @@ func selectionNullableText(value []byte) *string {
 	if value == nil {
 		return nil
 	}
-	text := string(value)
-	return &text
+	return new(string(value))
 }
 
 func selectionRowSHA256[T selectionWorkspaceRow | selectionChannelRow | selectionMessageRow](row T) string {
@@ -357,12 +351,13 @@ func selectionNativePublic(raw, channelID, workspaceID string) bool {
 		if err != nil {
 			return false
 		}
-		key, ok := token.(string)
+		field, ok := token.(string)
 		if !ok {
 			return false
 		}
+		var key string
 		for _, recognized := range []string{"id", "channel_id", "workspace_id", "team_id", "context_team_id", "is_channel", "is_private", "is_group", "is_im", "is_mpim"} {
-			if strings.EqualFold(key, recognized) {
+			if strings.EqualFold(field, recognized) {
 				key = recognized
 				break
 			}
@@ -371,16 +366,14 @@ func selectionNativePublic(raw, channelID, workspaceID string) bool {
 		if decoder.Decode(&value) != nil {
 			return false
 		}
-		switch key {
-		case "id", "channel_id", "workspace_id", "team_id", "context_team_id", "is_channel", "is_private", "is_group", "is_im", "is_mpim":
-			// Case-varied or escaped duplicate fields must not overwrite a veto.
-			if seen[key] {
-				return false
-			}
-			seen[key] = true
-		default:
+		if key == "" {
 			continue
 		}
+		// Case-varied or escaped duplicate fields must not overwrite a veto.
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
 		switch key {
 		case "is_channel":
 			if string(value) != "true" {
