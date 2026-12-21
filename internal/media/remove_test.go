@@ -55,10 +55,6 @@ func TestCachedFileAllowsSymlinkedMediaRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires additional privileges on Windows")
 	}
-	// A large attachment cache is often parked on another volume behind a
-	// symlinked media root. Fetch has always written through one, so rejecting
-	// it on the read side left purge failing forever on a cache slacrawl
-	// itself keeps filling.
 	cacheDir := t.TempDir()
 	storage := t.TempDir()
 	require.NoError(t, os.Symlink(storage, filepath.Join(cacheDir, cacheSubdir)))

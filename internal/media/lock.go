@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const cacheLockName = ".slacrawl-media.lock"
@@ -23,10 +24,20 @@ func WithCacheLock(ctx context.Context, cacheDir string, fn func() error) error 
 	}
 	defer func() { _ = file.Close() }()
 
-	unlock, err := lockCacheFile(ctx, file)
-	if err != nil {
-		return err
+	// A nil unlock without an error means another process holds the lock.
+	for {
+		unlock, err := tryCacheLock(file)
+		if err != nil {
+			return err
+		}
+		if unlock != nil {
+			defer unlock()
+			return fn()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	defer unlock()
-	return fn()
 }

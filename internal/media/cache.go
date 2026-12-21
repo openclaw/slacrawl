@@ -57,9 +57,6 @@ func Fetch(ctx context.Context, s *store.Store, opts FetchOptions) (FetchStats, 
 }
 
 func fetchLocked(ctx context.Context, s *store.Store, opts FetchOptions) (FetchStats, error) {
-	if strings.TrimSpace(opts.CacheDir) == "" {
-		return FetchStats{}, errors.New("cache dir is required")
-	}
 	if opts.MaxBytes <= 0 {
 		opts.MaxBytes = DefaultMaxBytes
 	}
@@ -71,8 +68,8 @@ func fetchLocked(ctx context.Context, s *store.Store, opts FetchOptions) (FetchS
 	}
 	list := opts.List
 	limit := list.Limit
-	missingOnly := list.MissingOnly
-	if missingOnly || !opts.Force {
+	reuse := list.MissingOnly || !opts.Force
+	if reuse {
 		list.MissingOnly = false
 		list.Limit = 0
 	}
@@ -85,47 +82,43 @@ func fetchLocked(ctx context.Context, s *store.Store, opts FetchOptions) (FetchS
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if file.MediaPath != "" && (missingOnly || !opts.Force) {
-			if mediaFileReusable(opts.CacheDir, file) {
-				stats.Reused++
-				continue
-			}
+		if reuse && file.MediaPath != "" && mediaFileReusable(opts.CacheDir, file) {
+			stats.Reused++
+			continue
 		}
 		if limit > 0 && stats.Files >= limit {
 			break
 		}
 		stats.Files++
 		result, err := fetchOne(ctx, opts, file)
-		switch {
-		case err != nil:
-			stats.Failed++
+		if err != nil || result.reason != "" {
+			state, detail := result.reason, ""
+			if err != nil {
+				stats.Failed++
+				state, detail = "failed", clampError(err.Error())
+			} else {
+				stats.Skipped++
+			}
 			if opts.StatusUpdate {
-				if err := s.UpdateFileFetchStatus(ctx, file.ChannelID, file.TS, file.FileID, opts.Now().UTC().Format(time.RFC3339Nano), "failed", clampError(err.Error())); err != nil {
+				if err := s.UpdateFileFetchStatus(ctx, file.ChannelID, file.TS, file.FileID, opts.Now().UTC().Format(time.RFC3339Nano), state, detail); err != nil {
 					return stats, err
 				}
 			}
-		case result.status == "skipped":
-			stats.Skipped++
-			if opts.StatusUpdate {
-				if err := s.UpdateFileFetchStatus(ctx, file.ChannelID, file.TS, file.FileID, opts.Now().UTC().Format(time.RFC3339Nano), result.reason, ""); err != nil {
-					return stats, err
-				}
-			}
-		default:
-			stats.Fetched++
-			stats.Bytes += result.size
-			if err := s.UpdateFileMedia(ctx, store.FileMediaUpdate{
-				ChannelID:     file.ChannelID,
-				TS:            file.TS,
-				FileID:        file.FileID,
-				MediaPath:     result.mediaPath,
-				ContentSHA256: result.sha256,
-				ContentSize:   result.size,
-				FetchedAt:     opts.Now().UTC().Format(time.RFC3339Nano),
-				FetchStatus:   "fetched",
-			}); err != nil {
-				return stats, err
-			}
+			continue
+		}
+		stats.Fetched++
+		stats.Bytes += result.size
+		if err := s.UpdateFileMedia(ctx, store.FileMediaUpdate{
+			ChannelID:     file.ChannelID,
+			TS:            file.TS,
+			FileID:        file.FileID,
+			MediaPath:     result.mediaPath,
+			ContentSHA256: result.sha256,
+			ContentSize:   result.size,
+			FetchedAt:     opts.Now().UTC().Format(time.RFC3339Nano),
+			FetchStatus:   "fetched",
+		}); err != nil {
+			return stats, err
 		}
 	}
 	return stats, nil
@@ -148,7 +141,6 @@ func mediaFileReusable(cacheDir string, file store.FileRow) bool {
 }
 
 type fetchResult struct {
-	status    string
 	reason    string
 	mediaPath string
 	sha256    string
@@ -156,36 +148,18 @@ type fetchResult struct {
 }
 
 func fetchOne(ctx context.Context, opts FetchOptions, file store.FileRow) (fetchResult, error) {
-	urls := candidateURLs(file)
-	if len(urls) == 0 {
-		return fetchResult{status: "skipped", reason: "no_url"}, nil
-	}
-	var lastErr error
-	for _, url := range urls {
-		result, err := fetchURL(ctx, opts, file, url)
-		if err == nil || result.status == "skipped" {
+	download := strings.TrimSpace(file.URLPrivateDownload)
+	private := strings.TrimSpace(file.URLPrivate)
+	if download != "" {
+		result, err := fetchURL(ctx, opts, file, download)
+		if err == nil || private == "" || private == download {
 			return result, err
 		}
-		lastErr = err
 	}
-	return fetchResult{}, lastErr
-}
-
-func candidateURLs(file store.FileRow) []string {
-	seen := map[string]struct{}{}
-	out := []string{}
-	for _, raw := range []string{file.URLPrivateDownload, file.URLPrivate} {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		if _, ok := seen[raw]; ok {
-			continue
-		}
-		seen[raw] = struct{}{}
-		out = append(out, raw)
+	if private != "" {
+		return fetchURL(ctx, opts, file, private)
 	}
-	return out
+	return fetchResult{reason: "no_url"}, nil
 }
 
 func fetchURL(ctx context.Context, opts FetchOptions, file store.FileRow, url string) (fetchResult, error) {
@@ -208,14 +182,14 @@ func fetchURL(ctx context.Context, opts FetchOptions, file store.FileRow, url st
 		return fetchResult{}, fmt.Errorf("GET %s returned HTTP %d", url, resp.StatusCode)
 	}
 	if resp.ContentLength > opts.MaxBytes {
-		return fetchResult{status: "skipped", reason: "too_large"}, nil
+		return fetchResult{reason: "too_large"}, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, readLimit(opts.MaxBytes)))
 	if err != nil {
 		return fetchResult{}, err
 	}
 	if int64(len(body)) > opts.MaxBytes {
-		return fetchResult{status: "skipped", reason: "too_large"}, nil
+		return fetchResult{reason: "too_large"}, nil
 	}
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
@@ -257,10 +231,7 @@ func fetchURL(ctx context.Context, opts FetchOptions, file store.FileRow, url st
 	return fetchResult{mediaPath: mediaPath, sha256: hash, size: int64(len(body))}, nil
 }
 
-// readLimit returns the byte budget for a download: one past the cap so an
-// oversized body is detectable. math.MaxInt64 is the natural "no cap" value, and
-// incrementing it wraps negative, which makes io.LimitReader return EOF at once
-// and every attachment look like a successfully fetched empty file.
+// Probe one byte past the cap without overflowing io.LimitReader's budget.
 func readLimit(maxBytes int64) int64 {
 	if maxBytes == math.MaxInt64 {
 		return math.MaxInt64
@@ -308,16 +279,12 @@ func validateFileURL(raw string, withToken bool) error {
 }
 
 func isSlackFileHost(host string) bool {
-	switch {
-	case host == "slack.com" || strings.HasSuffix(host, ".slack.com"):
-		return true
-	case host == "slack-files.com" || strings.HasSuffix(host, ".slack-files.com"):
-		return true
-	case host == "slack-edge.com" || strings.HasSuffix(host, ".slack-edge.com"):
-		return true
-	default:
-		return false
+	for _, domain := range []string{"slack.com", "slack-files.com", "slack-edge.com"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
 	}
+	return false
 }
 
 func mediaTargetNeedsWrite(target, hash string) (bool, error) {
@@ -340,13 +307,11 @@ func mediaTargetNeedsWrite(target, hash string) (bool, error) {
 
 func fileMediaPath(hash, filename, contentType string) string {
 	name := safeFilename(filename)
-	switch {
-	case name == "":
-		name = "file" + extensionForContentType(contentType)
-	case filepath.Ext(name) == "":
-		// safeFilename drops non-ASCII runes, so a fully non-Latin name such as
-		// "写真.png" survives only as "png" and loses its extension. Anything
-		// that types by extension would then mis-serve the cached file.
+	if name == "" {
+		name = "file"
+	}
+	// Non-ASCII names can lose their extension during sanitization.
+	if filepath.Ext(name) == "" {
 		name += extensionForContentType(contentType)
 	}
 	name = truncateFilename(name, 190)
@@ -362,9 +327,6 @@ func truncateFilename(name string, maxLen int) string {
 		return name[:maxLen]
 	}
 	baseLen := maxLen - len(ext)
-	if baseLen <= 0 {
-		return name[:maxLen]
-	}
 	base := strings.TrimRight(name[:baseLen], ".-")
 	if base == "" {
 		return strings.TrimLeft(ext, ".")
@@ -397,7 +359,7 @@ func safeFilename(raw string) string {
 			b.WriteByte('-')
 		}
 	}
-	return strings.Trim(strings.TrimSpace(b.String()), ".-")
+	return strings.Trim(b.String(), ".-")
 }
 
 // FileSHA256 hashes a file after the caller has confined its path.
@@ -414,12 +376,7 @@ func FileSHA256(path string) (string, error) {
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// ResolveRoot returns the media root with its own symlinks resolved. Parking a
-// large attachment cache on another volume behind a symlink is a supported
-// setup, and the fetch path has always written through one, so the read paths
-// must not reject it — otherwise purge and publish wedge on a cache that
-// slacrawl itself keeps filling. Symlinks *inside* the tree stay rejected by
-// the per-component checks, which is where an escape could actually come from.
+// ResolveRoot follows the root symlink so caches can live on another volume.
 func ResolveRoot(root string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -444,9 +401,7 @@ func RepoPath(repoPath, mediaPath string) (string, error) {
 	return containedJoin(repoPath, mediaPath, "repo")
 }
 
-// containedJoin is the single lexical-containment check for media paths: the
-// joined result must stay under <base>/media. Both the cache and the share
-// repo enforce the same invariant, so they share one implementation.
+// containedJoin checks lexical containment. VerifiedFile also checks the filesystem.
 func containedJoin(base, mediaPath, label string) (string, error) {
 	root := filepath.Clean(filepath.Join(base, cacheSubdir))
 	clean := filepath.Clean(filepath.FromSlash(strings.TrimSpace(mediaPath)))
