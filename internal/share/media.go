@@ -2,9 +2,7 @@ package share
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +63,7 @@ order by f.media_path, f.channel_id, f.ts, f.file_id
 		if err := copyFile(target, source); err != nil {
 			return nil, fmt.Errorf("copy media %s: %w", mediaPath, err)
 		}
-		hash, err := fileSHA256(target)
+		hash, err := media.FileSHA256(target)
 		if err != nil {
 			return nil, err
 		}
@@ -105,7 +103,7 @@ func importMedia(ctx context.Context, opts Options, manifest *MediaManifest) (in
 		if err != nil {
 			return copied, err
 		}
-		hash, err := fileSHA256(source)
+		hash, err := media.FileSHA256(source)
 		if err != nil {
 			return copied, fmt.Errorf("hash media %s: %w", item.Path, err)
 		}
@@ -180,7 +178,7 @@ where coalesce(media_path, '') <> ''
 	return out, rows.Err()
 }
 
-func clearUnmanifestedFileMedia(ctx context.Context, tx *sql.Tx, manifest *MediaManifest) error {
+func manifestedMediaPaths(manifest *MediaManifest) map[string]struct{} {
 	manifested := map[string]struct{}{}
 	if manifest != nil {
 		for _, item := range manifest.Items {
@@ -190,6 +188,11 @@ func clearUnmanifestedFileMedia(ctx context.Context, tx *sql.Tx, manifest *Media
 			}
 		}
 	}
+	return manifested
+}
+
+func clearUnmanifestedFileMedia(ctx context.Context, tx *sql.Tx, manifest *MediaManifest) error {
+	manifested := manifestedMediaPaths(manifest)
 	rows, err := tx.QueryContext(ctx, `
 select channel_id, ts, file_id, coalesce(media_path, '')
 from message_files
@@ -242,15 +245,7 @@ func clearUnmanifestedImportedFileMedia(ctx context.Context, tx *sql.Tx, manifes
 	if len(imported) == 0 {
 		return nil
 	}
-	manifested := map[string]struct{}{}
-	if manifest != nil {
-		for _, item := range manifest.Items {
-			mediaPath, ok := strings.CutPrefix(filepath.ToSlash(item.Path), "media/")
-			if ok && strings.TrimSpace(mediaPath) != "" {
-				manifested[mediaPath] = struct{}{}
-			}
-		}
-	}
+	manifested := manifestedMediaPaths(manifest)
 	stmt, err := tx.PrepareContext(ctx, `
 update message_files
 set media_path = null, content_sha256 = null, content_size = 0, fetched_at = null,
@@ -367,20 +362,7 @@ func copyFile(dst, src string) error {
 	return nil
 }
 
-func fileSHA256(path string) (string, error) {
-	file, err := os.Open(path) //nolint:gosec // Caller confines path.
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = file.Close() }()
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
-}
-
 func sameFileHash(path, hash string) bool {
-	current, err := fileSHA256(path)
+	current, err := media.FileSHA256(path)
 	return err == nil && current == hash
 }

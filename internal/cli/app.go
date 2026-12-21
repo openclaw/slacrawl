@@ -188,10 +188,8 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return normalizeCommandHelp(a.runMentions(ctx, configPath, rest[1:], outputFormat))
 	case "sql":
 		return a.runSQL(ctx, configPath, rest[1:], outputFormat)
-	case "users":
-		return normalizeCommandHelp(a.runUsers(ctx, configPath, rest[1:], outputFormat))
-	case "channels":
-		return normalizeCommandHelp(a.runChannels(ctx, configPath, rest[1:], outputFormat))
+	case "users", "channels":
+		return normalizeCommandHelp(a.runDirectory(ctx, configPath, rest[0], rest[1:], outputFormat))
 	case "completion":
 		return a.runCompletion(rest[1:])
 	case "tail":

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,10 +32,13 @@ func TestClientInitializeListsToolsAndCallsTool(t *testing.T) {
 		var result any
 		switch req.Method {
 		case "initialize":
+			assert.Equal(t, DefaultProtocolVersion, req.Params["protocolVersion"])
+			assert.Equal(t, map[string]any{"name": "slacrawl", "version": "dev"}, req.Params["clientInfo"])
 			result = map[string]any{"protocolVersion": DefaultProtocolVersion}
 		case "notifications/initialized":
 			require.Nil(t, req.ID)
 			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("accepted"))
 			return
 		case "tools/list":
 			listCalls++

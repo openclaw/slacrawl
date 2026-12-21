@@ -10,6 +10,7 @@ import (
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
+	"github.com/openclaw/slacrawl/internal/search"
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
@@ -87,9 +88,9 @@ func (c *Client) HandleEventsAPIEvent(ctx context.Context, st *store.Store, work
 		deleted := msg.SubType == "message_deleted" || msg.DeletedTimestamp != ""
 		var err error
 		if deleted {
-			_, err = st.MarkMessageDeletedWithRetention(ctx, stored, toStoreMentions(msg))
+			_, err = st.MarkMessageDeletedWithRetention(ctx, stored, search.ExtractMentions(msg.Text))
 		} else {
-			_, err = st.UpsertMessageWithRetention(ctx, stored, toStoreMentions(msg))
+			_, err = st.UpsertMessageWithRetention(ctx, stored, search.ExtractMentions(msg.Text))
 		}
 		if err != nil && c.skipMessageCollision(err, workspaceID, stored.ChannelID, stored.TS) {
 			return nil

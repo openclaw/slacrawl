@@ -143,7 +143,7 @@ func mediaFileReusable(cacheDir string, file store.FileRow) bool {
 	if file.ContentSHA256 == "" {
 		return true
 	}
-	current, err := fileSHA256(path)
+	current, err := FileSHA256(path)
 	return err == nil && current == file.ContentSHA256
 }
 
@@ -331,7 +331,7 @@ func mediaTargetNeedsWrite(target, hash string) (bool, error) {
 	if !info.Mode().IsRegular() {
 		return true, nil
 	}
-	current, err := fileSHA256(target)
+	current, err := FileSHA256(target)
 	if err != nil {
 		return false, err
 	}
@@ -400,7 +400,8 @@ func safeFilename(raw string) string {
 	return strings.Trim(strings.TrimSpace(b.String()), ".-")
 }
 
-func fileSHA256(path string) (string, error) {
+// FileSHA256 hashes a file after the caller has confined its path.
+func FileSHA256(path string) (string, error) {
 	file, err := os.Open(path) //nolint:gosec // Callers pass confined cache paths.
 	if err != nil {
 		return "", err

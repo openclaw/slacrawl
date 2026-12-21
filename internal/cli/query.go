@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openclaw/slacrawl/internal/config"
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
@@ -125,10 +124,6 @@ func (a *App) runMessages(ctx context.Context, configPath string, args []string,
 }
 
 func (a *App) runMentions(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
 	fs := flag.NewFlagSet("mentions", flag.ContinueOnError)
 	workspaceID := fs.String("workspace", "", "workspace id")
 	target := fs.String("target", "", "target id or label")
@@ -136,8 +131,9 @@ func (a *App) runMentions(ctx context.Context, configPath string, args []string,
 	if err := a.parseCommandFlags(fs, args); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		return err
 	}
 	st, err := a.openReadableStore(ctx, cfg)
 	if err != nil {
@@ -207,86 +203,46 @@ type slacrawlSQLArgs struct {
 	Query []string `arg:"" optional:"" passthrough:"all" name:"query" help:"Read-only SQL query."`
 }
 
-func (a *App) runUsers(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
-	fs := flag.NewFlagSet("users", flag.ContinueOnError)
-	workspaceID := fs.String("workspace", "", "workspace id")
+func (a *App) runDirectory(ctx context.Context, configPath, command string, args []string, format OutputFormat) error {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	workspace := fs.String("workspace", "", "workspace id")
 	limit := fs.Int("limit", 100, "row limit")
-	ordered, err := reorderFlagsBeforePositionals(args, map[string]bool{
-		"workspace": true,
-		"limit":     true,
-	})
+	var kind string
+	if command == "channels" {
+		fs.StringVar(&kind, "kind", "", "channel kind")
+	}
+	ordered, err := reorderDirectoryFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if err := a.parseCommandFlags(fs, ordered); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		return err
 	}
 	if *limit <= 0 {
-		return errors.New("users --limit must be positive")
+		return fmt.Errorf("%s --limit must be positive", command)
 	}
-	query := ""
-	if fs.NArg() > 0 {
-		query = fs.Arg(0)
-	}
-	st, err := a.openReadableStore(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-	results, err := st.Users(ctx, coalesce(*workspaceID, cfg.WorkspaceID), query, *limit)
-	if err != nil {
-		return err
-	}
-	return a.writeOutput("Users", results, format, false)
-}
-
-func (a *App) runChannels(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
-	fs := flag.NewFlagSet("channels", flag.ContinueOnError)
-	workspaceID := fs.String("workspace", "", "workspace id")
-	kind := fs.String("kind", "", "channel kind")
-	limit := fs.Int("limit", 100, "row limit")
-	ordered, err := reorderFlagsBeforePositionals(args, map[string]bool{
-		"workspace": true,
-		"kind":      true,
-		"limit":     true,
-	})
-	if err != nil {
-		return err
-	}
-	if err := a.parseCommandFlags(fs, ordered); err != nil {
-		return err
-	}
-	if configErr != nil {
-		return configErr
-	}
-	if *limit <= 0 {
-		return errors.New("channels --limit must be positive")
-	}
-	resolvedKind := normalizeChannelKind(*kind)
+	resolvedKind := normalizeChannelKind(kind)
 	if resolvedKind != "" && !isValidChannelKind(resolvedKind) {
-		return fmt.Errorf("invalid channel kind %q: use im, mpim, public, private, public_channel, or private_channel", *kind)
-	}
-	query := ""
-	if fs.NArg() > 0 {
-		query = fs.Arg(0)
+		return fmt.Errorf("invalid channel kind %q: use im, mpim, public, private, public_channel, or private_channel", kind)
 	}
 	st, err := a.openReadableStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	results, err := st.ChannelsByKind(ctx, coalesce(*workspaceID, cfg.WorkspaceID), query, resolvedKind, *limit)
+	workspaceID := coalesce(*workspace, cfg.WorkspaceID)
+	if command == "users" {
+		results, err := st.Users(ctx, workspaceID, fs.Arg(0), *limit)
+		if err != nil {
+			return err
+		}
+		return a.writeOutput("Users", results, format, false)
+	}
+	results, err := st.ChannelsByKind(ctx, workspaceID, fs.Arg(0), resolvedKind, *limit)
 	if err != nil {
 		return err
 	}

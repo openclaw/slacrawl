@@ -14,11 +14,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/openclaw/crawlkit/remote"
 	crawlstore "github.com/openclaw/crawlkit/store"
 	"github.com/openclaw/slacrawl/internal/store"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -174,7 +177,7 @@ func openOutbox(ctx context.Context, path string, allowUpgrade bool) (*Outbox, e
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	base, err := crawlstore.Open(ctx, crawlstore.Options{Path: path})
+	base, err := openOutboxWriter(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +189,25 @@ func openOutbox(ctx context.Context, path string, allowUpgrade bool) (*Outbox, e
 		}
 	}
 	return o, nil
+}
+
+// Two openers switching a rollback journal to WAL can each hold a read
+// lock. SQLite may return BUSY without calling its busy handler. Reopen to
+// release that lock, before starting any migration or delivery transaction.
+func openOutboxWriter(ctx context.Context, path string) (*crawlstore.Store, error) {
+	deadline := time.Now().Add(crawlstore.DefaultBusyTimeoutMillis * time.Millisecond)
+	for delay := 5 * time.Millisecond; ; delay = min(2*delay, 100*time.Millisecond) {
+		base, err := crawlstore.Open(ctx, crawlstore.Options{Path: path})
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_BUSY || time.Until(deadline) < delay {
+			return base, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
 
 func literalOutboxPath(path string) error {

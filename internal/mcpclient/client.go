@@ -64,14 +64,12 @@ type Options struct {
 }
 
 type Client struct {
-	endpoint        string
-	accessToken     string
-	accountID       string
-	protocolVersion string
-	clientName      string
-	clientVersion   string
-	httpClient      *http.Client
-	nextID          atomic.Int64
+	endpoint    string
+	accessToken string
+	accountID   string
+	identity    clientIdentity
+	httpClient  *http.Client
+	nextID      atomic.Int64
 }
 
 type Session interface {
@@ -79,15 +77,6 @@ type Session interface {
 	ListTools(context.Context) ([]Tool, error)
 	CallToolText(context.Context, string, map[string]any) (string, error)
 	Close() error
-}
-
-type rpcEnvelope struct {
-	Result *json.RawMessage `json:"result"`
-	Error  *rpcError        `json:"error"`
-}
-
-type rpcError struct {
-	Code int64 `json:"code"`
 }
 
 type toolsPage struct {
@@ -107,15 +96,6 @@ func New(opts Options) (*Client, error) {
 	opts.Endpoint = strings.TrimSpace(opts.Endpoint)
 	if opts.Endpoint == "" {
 		return nil, errors.New("MCP endpoint is required")
-	}
-	if opts.ProtocolVersion == "" {
-		opts.ProtocolVersion = DefaultProtocolVersion
-	}
-	if opts.ClientName == "" {
-		opts.ClientName = "slacrawl"
-	}
-	if opts.ClientVersion == "" {
-		opts.ClientVersion = "dev"
 	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 60 * time.Second}
@@ -147,13 +127,11 @@ func New(opts Options) (*Client, error) {
 		opts.HTTPClient = &client
 	}
 	return &Client{
-		endpoint:        opts.Endpoint,
-		accessToken:     strings.TrimSpace(opts.AccessToken),
-		accountID:       strings.TrimSpace(opts.AccountID),
-		protocolVersion: opts.ProtocolVersion,
-		clientName:      opts.ClientName,
-		clientVersion:   opts.ClientVersion,
-		httpClient:      opts.HTTPClient,
+		endpoint:    opts.Endpoint,
+		accessToken: strings.TrimSpace(opts.AccessToken),
+		accountID:   strings.TrimSpace(opts.AccountID),
+		identity:    clientIdentity{opts.ProtocolVersion, opts.ClientName, opts.ClientVersion},
+		httpClient:  opts.HTTPClient,
 	}, nil
 }
 
@@ -171,23 +149,7 @@ func sameHTTPSOrigin(a, b *url.URL) bool {
 func (c *Client) Close() error { return nil }
 
 func (c *Client) Initialize(ctx context.Context) error {
-	var result struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": c.protocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    c.clientName,
-			"version": c.clientVersion,
-		},
-	}, &result); err != nil {
-		return err
-	}
-	if strings.TrimSpace(result.ProtocolVersion) == "" {
-		return errors.New("MCP initialize response missing protocolVersion")
-	}
-	return c.notify(ctx, "notifications/initialized", map[string]any{})
+	return c.identity.initialize(ctx, c.call, c.notify)
 }
 
 func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
@@ -200,12 +162,19 @@ func (c *Client) CallToolText(ctx context.Context, name string, arguments map[st
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
 	id := c.nextID.Add(1)
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  method,
-		"params":  params,
-	})
+	return c.post(ctx, method, params, &id, out)
+}
+
+func (c *Client) notify(ctx context.Context, method string, params any) error {
+	return c.post(ctx, method, params, nil, nil)
+}
+
+func (c *Client) post(ctx context.Context, method string, params any, id *int64, out any) error {
+	payload := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+	if id != nil {
+		payload["id"] = *id
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode MCP %s request: invalid parameters", method)
 	}
@@ -226,66 +195,27 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		return ioDiagnostic(fmt.Sprintf("MCP %s request failed", method), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
+	var raw []byte
+	if id == nil {
+		// Notifications have no JSON-RPC response. Drain without buffering.
+		_, err = io.Copy(io.Discard, resp.Body)
+	} else {
+		raw, err = io.ReadAll(resp.Body)
+	}
 	if err != nil {
 		return ioDiagnostic(fmt.Sprintf("read MCP %s HTTP %d response failed", method, resp.StatusCode), err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("MCP %s returned HTTP %d", method, resp.StatusCode)
+	}
+	if id == nil {
+		return nil
 	}
 	var envelope rpcEnvelope
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return fmt.Errorf("decode MCP %s JSON-RPC response: invalid response", method)
 	}
-	if envelope.Error != nil {
-		return fmt.Errorf("MCP %s JSON-RPC error %d", method, envelope.Error.Code)
-	}
-	if envelope.Result == nil {
-		return fmt.Errorf("MCP %s response missing result", method)
-	}
-	if out == nil {
-		return nil
-	}
-	if err := json.Unmarshal(*envelope.Result, out); err != nil {
-		return fmt.Errorf("decode MCP %s result: invalid response", method)
-	}
-	return nil
-}
-
-func (c *Client) notify(ctx context.Context, method string, params any) error {
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  method,
-		"params":  params,
-	})
-	if err != nil {
-		return fmt.Errorf("encode MCP %s request: invalid parameters", method)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create MCP %s request: invalid endpoint", method)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if c.accessToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.accessToken)
-	}
-	if c.accountID != "" {
-		req.Header.Set("ChatGPT-Account-ID", c.accountID)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return ioDiagnostic(fmt.Sprintf("MCP %s request failed", method), err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, err = io.Copy(io.Discard, resp.Body)
-	if err != nil {
-		return ioDiagnostic(fmt.Sprintf("read MCP %s HTTP %d response failed", method, resp.StatusCode), err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("MCP %s returned HTTP %d", method, resp.StatusCode)
-	}
-	return nil
+	return envelope.decode(method, out)
 }
 
 func stripEmptyArguments(arguments map[string]any) map[string]any {

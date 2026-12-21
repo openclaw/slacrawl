@@ -9,15 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openclaw/slacrawl/internal/config"
 	"github.com/openclaw/slacrawl/internal/report"
 )
 
 func (a *App) runDigest(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	if configErr != nil {
-		cfg = config.Default()
-	}
 	fs := flag.NewFlagSet("digest", flag.ContinueOnError)
 	since := fs.String("since", "7d", "lookback window, e.g. 24h, 7d, 30d")
 	workspaceID := fs.String("workspace", "", "workspace id")
@@ -28,8 +23,9 @@ func (a *App) runDigest(ctx context.Context, configPath string, args []string, f
 	if err := a.parseCommandFlags(fs, args); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		return err
 	}
 	lookback, err := parseLookback(*since)
 	if err != nil {

@@ -25,10 +25,6 @@ func (s *Store) UpsertMessageWithRetention(ctx context.Context, message Message,
 	return s.upsertMessage(ctx, message, mentions, false, true)
 }
 
-func (s *Store) UpsertMessageByPriorityWithRetention(ctx context.Context, message Message, mentions []Mention) (bool, error) {
-	return s.upsertMessage(ctx, message, mentions, true, true)
-}
-
 func (s *Store) upsertMessage(ctx context.Context, message Message, mentions []Mention, preserveHigherPriority, enforceRetention bool) (bool, error) {
 	dbtx, commit, rollback, err := s.beginMessageTransaction(ctx, enforceRetention)
 	if err != nil {
@@ -64,26 +60,20 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 			return false, nil
 		}
 	}
-	var err error
+	params := storedb.UpsertMessageParams{
+		ChannelID: message.ChannelID, Ts: message.TS, WorkspaceID: message.WorkspaceID,
+		UserID: dbText(message.UserID), Subtype: dbText(message.Subtype), ClientMsgID: dbText(message.ClientMsgID),
+		ThreadTs: dbText(message.ThreadTS), ParentUserID: dbText(message.ParentUserID), Text: message.Text,
+		NormalizedText: message.NormalizedText, ReplyCount: int64(message.ReplyCount), LatestReply: dbText(message.LatestReply),
+		EditedTs: dbText(message.EditedTS), DeletedTs: dbText(message.DeletedTS), SourceRank: int64(message.SourceRank),
+		SourceName: message.SourceName, RawJson: message.RawJSON, UpdatedAt: formatDBTime(message.UpdatedAt),
+	}
 	var rows int64
+	var err error
 	if preserveHigherPriority {
-		rows, err = qtx.UpsertMessageByPriority(ctx, storedb.UpsertMessageByPriorityParams{
-			ChannelID: message.ChannelID, Ts: message.TS, WorkspaceID: message.WorkspaceID,
-			UserID: dbText(message.UserID), Subtype: dbText(message.Subtype), ClientMsgID: dbText(message.ClientMsgID),
-			ThreadTs: dbText(message.ThreadTS), ParentUserID: dbText(message.ParentUserID), Text: message.Text,
-			NormalizedText: message.NormalizedText, ReplyCount: int64(message.ReplyCount), LatestReply: dbText(message.LatestReply),
-			EditedTs: dbText(message.EditedTS), DeletedTs: dbText(message.DeletedTS), SourceRank: int64(message.SourceRank),
-			SourceName: message.SourceName, RawJson: message.RawJSON, UpdatedAt: formatDBTime(message.UpdatedAt),
-		})
+		rows, err = qtx.UpsertMessageByPriority(ctx, storedb.UpsertMessageByPriorityParams(params))
 	} else {
-		rows, err = qtx.UpsertMessage(ctx, storedb.UpsertMessageParams{
-			ChannelID: message.ChannelID, Ts: message.TS, WorkspaceID: message.WorkspaceID,
-			UserID: dbText(message.UserID), Subtype: dbText(message.Subtype), ClientMsgID: dbText(message.ClientMsgID),
-			ThreadTs: dbText(message.ThreadTS), ParentUserID: dbText(message.ParentUserID), Text: message.Text,
-			NormalizedText: message.NormalizedText, ReplyCount: int64(message.ReplyCount), LatestReply: dbText(message.LatestReply),
-			EditedTs: dbText(message.EditedTS), DeletedTs: dbText(message.DeletedTS), SourceRank: int64(message.SourceRank),
-			SourceName: message.SourceName, RawJson: message.RawJSON, UpdatedAt: formatDBTime(message.UpdatedAt),
-		})
+		rows, err = qtx.UpsertMessage(ctx, params)
 	}
 	if err != nil {
 		return false, err

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"encoding/json"
 	"html"
 	"regexp"
@@ -12,6 +13,8 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/slack-go/slack"
+
+	"github.com/openclaw/slacrawl/internal/store"
 )
 
 var (
@@ -19,12 +22,6 @@ var (
 	channelMentionRe = regexp.MustCompile(`<#([A-Z0-9]+)(?:\|([^>]+))?>`)
 	slackTokenRe     = regexp.MustCompile(`<([^>|]+)(?:\|([^>]*))?>`)
 )
-
-type Mention struct {
-	Type        string
-	TargetID    string
-	DisplayText string
-}
 
 var rawVisibleTextKeys = map[string]struct{}{
 	"accessibility_label": {},
@@ -699,36 +696,29 @@ func renderSlackToken(target string, label string) string {
 	}
 }
 
-func ExtractMentions(text string) []Mention {
+func ExtractMentions(text string) []store.Mention {
 	// Match against the still-escaped text, exactly like normalizeMessageText:
 	// Slack escapes literal <, >, & in message bodies, so a user *talking
 	// about* mention syntax arrives as &lt;@U…&gt;. Unescaping first made that
 	// indistinguishable from a real mention token; only the display label may
 	// be unescaped.
 	text = sanitizeText(text)
-	var mentions []Mention
+	mentions := []store.Mention{}
 	for _, match := range userMentionRe.FindAllStringSubmatch(text, -1) {
-		mentions = append(mentions, Mention{
+		mentions = append(mentions, store.Mention{
 			Type:        "user",
 			TargetID:    match[1],
-			DisplayText: display(sanitizeDisplayText(match[2]), match[1]),
+			DisplayText: cmp.Or(sanitizeDisplayText(match[2]), match[1]),
 		})
 	}
 	for _, match := range channelMentionRe.FindAllStringSubmatch(text, -1) {
-		mentions = append(mentions, Mention{
+		mentions = append(mentions, store.Mention{
 			Type:        "channel",
 			TargetID:    match[1],
-			DisplayText: display(sanitizeDisplayText(match[2]), match[1]),
+			DisplayText: cmp.Or(sanitizeDisplayText(match[2]), match[1]),
 		})
 	}
 	return mentions
-}
-
-func display(label string, fallback string) string {
-	if label != "" {
-		return label
-	}
-	return fallback
 }
 
 func sanitizeText(raw string) string {

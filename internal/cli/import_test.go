@@ -15,6 +15,34 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
+func TestExportMessageFilesAndMentions(t *testing.T) {
+	now := time.Unix(123, 0).UTC()
+	raw := map[string]any{
+		"ts": "123.000001", "user": "U1", "text": "ping <@U2|bob> in <#C2|dev>",
+		"files": []any{
+			map[string]any{"title": "no ID"},
+			map[string]any{"id": "F1", "title": "draft"},
+			map[string]any{"id": "F2", "user": "U2", "plain_text": "review"},
+		},
+	}
+	msg, mentions, ok := toStoreMessage("T1", "C1", raw, now)
+	require.True(t, ok)
+	require.Equal(t, []store.Mention{
+		{Type: "user", TargetID: "U2", DisplayText: "bob"},
+		{Type: "channel", TargetID: "C2", DisplayText: "dev"},
+	}, mentions)
+	require.Len(t, msg.Files, 2)
+	require.Equal(t, "F1", msg.Files[0].FileID)
+	require.Equal(t, "U1", msg.Files[0].UserID)
+	require.Equal(t, "U2", msg.Files[1].UserID)
+	require.Equal(t, "review", msg.Files[1].PlainText)
+
+	delete(raw, "files")
+	msg, _, ok = toStoreMessage("T1", "C1", raw, now)
+	require.True(t, ok)
+	require.Equal(t, []store.MessageFile{}, msg.Files)
+}
+
 func TestImportCommandJSON(t *testing.T) {
 	tmp := t.TempDir()
 	configPath := filepath.Join(tmp, "config.toml")

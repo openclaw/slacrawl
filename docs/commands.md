@@ -17,6 +17,7 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 | `status` | Show workspace, archive, sync, and git-share status. |
 | `metadata` | Print crawlkit control metadata for launchers and automation. |
 | `check-update` | Check GitHub Releases for a newer build. |
+| `remote login`, `remote whoami`, `remote status` | Connect to a [cloud archive](../README.md#read-a-cloud-archive) and check the active session. |
 
 The default paths are:
 
@@ -100,6 +101,13 @@ must review selection, labels and kept/replacement text. See
 | `tail` | Listen for live events through Slack Socket Mode and run periodic repair syncs. |
 | `watch` | Refresh Slack Desktop state on an interval. |
 | `files` | List stored Slack file metadata or fetch media into the local cache. |
+| `acquire` | Collect channel messages directly into a [prepared PostgreSQL source](../README.md#collect-directly-into-postgresql). |
+| `delivery` | [Stage and deliver](../SPEC.md#operator-delivery-commands) a private seed or changes from an existing archive. |
+
+Delivery commands require a current outbox and never upgrade an older schema.
+When another process is switching a recognized outbox to WAL, the writable
+open retries transient SQLite lock conflicts within the normal busy timeout.
+This does not retry a delivery request or replace the external scheduling lock.
 
 `sync` is incremental by default. `--full` deliberately removes the local history cursor; `--latest-only` skips channels that do not already have local history.
 
@@ -137,8 +145,10 @@ and completed empty history is recorded. See [MCP history checkpoints](configura
 
 Ordinary API sync revisits retained thread roots and resumes saved replies work.
 `--full` does too; explicit `--since`, `--full --since` and Tail repair leave the
-ordinary backlog untouched. Replies need user authentication; unavailable replies
-keep partial coverage and pending work. See [Retained API threads](configuration.md#retained-api-threads).
+ordinary backlog untouched. API sync prefers a user token for replies. With no
+user token configured, it uses the bot where permitted and reports partial
+coverage. A rejected user token never triggers a bot retry. See
+[Retained API threads](configuration.md#retained-api-threads).
 
 Import a workspace export with an explicit workspace ID:
 
