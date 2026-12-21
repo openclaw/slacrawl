@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -162,16 +163,22 @@ func Export(ctx context.Context, s *store.Store, opts Options) (Manifest, error)
 	if err := ValidateExportPolicy(opts.DMPolicy); err != nil {
 		return Manifest{}, err
 	}
-	if opts.IncludeMedia && strings.TrimSpace(opts.CacheDir) != "" {
-		var manifest Manifest
-		err := media.WithCacheLock(ctx, opts.CacheDir, func() error {
-			var err error
-			manifest, err = exportLocked(ctx, s, opts)
-			return err
-		})
-		return manifest, err
+	return withMediaLock(ctx, opts, func() (Manifest, error) {
+		return exportLocked(ctx, s, opts)
+	})
+}
+
+func withMediaLock(ctx context.Context, opts Options, run func() (Manifest, error)) (Manifest, error) {
+	if !opts.IncludeMedia || strings.TrimSpace(opts.CacheDir) == "" {
+		return run()
 	}
-	return exportLocked(ctx, s, opts)
+	var manifest Manifest
+	err := media.WithCacheLock(ctx, opts.CacheDir, func() error {
+		var err error
+		manifest, err = run()
+		return err
+	})
+	return manifest, err
 }
 
 func exportLocked(ctx context.Context, s *store.Store, opts Options) (Manifest, error) {
@@ -203,12 +210,10 @@ func exportLocked(ctx context.Context, s *store.Store, opts Options) (Manifest, 
 		manifest.Tables = append(manifest.Tables, entry)
 	}
 	if opts.IncludeMedia {
-		entry, err := exportMediaLocked(ctx, s.DB(), opts)
+		var err error
+		manifest.Media, err = exportMediaLocked(ctx, s.DB(), opts)
 		if err != nil {
 			return Manifest{}, err
-		}
-		if entry != nil {
-			manifest.Media = entry
 		}
 	} else if err := os.RemoveAll(filepath.Join(opts.RepoPath, "media")); err != nil {
 		return Manifest{}, fmt.Errorf("reset media dir: %w", err)
@@ -238,16 +243,9 @@ func importWithMode(ctx context.Context, s *store.Store, opts Options, restore b
 	if err := ValidateImportPolicy(opts.DMPolicy); err != nil {
 		return Manifest{}, err
 	}
-	if opts.IncludeMedia && strings.TrimSpace(opts.CacheDir) != "" {
-		var manifest Manifest
-		err := media.WithCacheLock(ctx, opts.CacheDir, func() error {
-			var err error
-			manifest, err = importLocked(ctx, s, opts, restore)
-			return err
-		})
-		return manifest, err
-	}
-	return importLocked(ctx, s, opts, restore)
+	return withMediaLock(ctx, opts, func() (Manifest, error) {
+		return importLocked(ctx, s, opts, restore)
+	})
 }
 
 func importLocked(ctx context.Context, s *store.Store, opts Options, restore bool) (Manifest, error) {
@@ -262,18 +260,11 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	if err != nil {
 		return Manifest{}, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
+
 	existingMedia, err := fileMediaByKey(ctx, tx)
 	if err != nil {
 		return Manifest{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `delete from message_fts`); err != nil {
-		return Manifest{}, fmt.Errorf("clear message_fts: %w", err)
 	}
 	if restore {
 		if _, err := tx.ExecContext(ctx, `delete from message_event_heads`); err != nil {
@@ -289,7 +280,7 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	mergeState := &mergeImportState{
 		rejectedMessages:          map[string]struct{}{},
 		retentionRejectedMessages: map[string]struct{}{},
-		importedFiles:             map[string]struct{}{},
+		importedFiles:             map[fileMediaKey]struct{}{},
 	}
 	manifestTables := make(map[string]TableManifest, len(manifest.Tables))
 	for _, table := range manifest.Tables {
@@ -306,9 +297,6 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 		}
 	}
 	if err := store.BackfillDeletedSubordinates(ctx, tx); err != nil {
-		return Manifest{}, err
-	}
-	if err := rebuildMessageFTS(ctx, tx); err != nil {
 		return Manifest{}, err
 	}
 	if err := rebuildMessageEventHeads(ctx, tx); err != nil {
@@ -331,12 +319,11 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 		return Manifest{}, err
 	}
 	if opts.IncludeMedia {
-		if _, err := importMedia(ctx, opts, mediaManifest); err != nil {
+		if err := importMedia(ctx, opts, mediaManifest); err != nil {
 			return Manifest{}, err
 		}
 	}
-	// Keep base rows and their derived search index in one visibility boundary:
-	// readers see either the previous complete snapshot or the imported one.
+	// Rebuild once, after the import, with the final message rowids.
 	if err := store.RebuildSearchIndexesInTransaction(ctx, tx); err != nil {
 		return Manifest{}, fmt.Errorf("rebuild imported search index: %w", err)
 	}
@@ -348,28 +335,10 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	if err := tx.Commit(); err != nil {
 		return Manifest{}, err
 	}
-	committed = true
 	if err := MarkImported(ctx, s, manifest); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
-}
-
-func rebuildMessageFTS(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `
-delete from message_fts;
-insert into message_fts (message_key, content)
-select m.channel_id || '|' || m.ts,
-       trim(m.normalized_text || ' ' || coalesce((
-         select group_concat(trim(f.name || ' ' || f.title || ' ' || f.plain_text || ' ' || f.preview_plain_text), ' ')
-         from message_files f
-         where f.channel_id = m.channel_id and f.ts = m.ts and f.deleted_at is null
-       ), ''))
-from messages m;
-`); err != nil {
-		return fmt.Errorf("rebuild message_fts: %w", err)
-	}
-	return nil
 }
 
 func rebuildMessageEventHeads(ctx context.Context, tx *sql.Tx) error {
@@ -409,13 +378,9 @@ on conflict(channel_id, ts, event_type, source_name) do update set
 }
 
 func validateManifest(ctx context.Context, db *sql.DB, repoPath string, manifest Manifest) error {
-	expected := make(map[string]struct{}, len(SnapshotTables))
-	for _, table := range SnapshotTables {
-		expected[table] = struct{}{}
-	}
 	seen := make(map[string]struct{}, len(manifest.Tables))
 	for _, table := range manifest.Tables {
-		if _, ok := expected[table.Name]; !ok {
+		if !slices.Contains(SnapshotTables, table.Name) {
 			return fmt.Errorf("manifest contains unknown table %q", table.Name)
 		}
 		if _, ok := seen[table.Name]; ok {
@@ -459,16 +424,9 @@ func ImportIfChanged(ctx context.Context, s *store.Store, opts Options) (Manifes
 		return Manifest{}, false, err
 	}
 	if ManifestAlreadyImported(ctx, s, manifest) {
-		if opts.IncludeMedia && strings.TrimSpace(opts.CacheDir) != "" {
-			var imported Manifest
-			err := media.WithCacheLock(ctx, opts.CacheDir, func() error {
-				var err error
-				imported, err = importCurrentManifestLocked(ctx, s, opts, manifest)
-				return err
-			})
-			return imported, false, err
-		}
-		imported, err := importCurrentManifestLocked(ctx, s, opts, manifest)
+		imported, err := withMediaLock(ctx, opts, func() (Manifest, error) {
+			return importCurrentManifestLocked(ctx, s, opts, manifest)
+		})
 		return imported, false, err
 	}
 	imported, err := Import(ctx, s, opts)
@@ -487,7 +445,7 @@ func importCurrentManifestLocked(ctx context.Context, s *store.Store, opts Optio
 		if missing {
 			return importLocked(ctx, s, opts, false)
 		}
-		if _, err := importMedia(ctx, opts, manifest.Media); err != nil {
+		if err := importMedia(ctx, opts, manifest.Media); err != nil {
 			return Manifest{}, err
 		}
 	}

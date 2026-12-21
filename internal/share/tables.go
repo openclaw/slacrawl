@@ -13,7 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -63,10 +63,10 @@ func exportTable(ctx context.Context, db *sql.DB, dataDir, table string) (TableM
 		if err := writer.rotateIfNeeded(); err != nil {
 			return TableManifest{}, err
 		}
-		if _, err := writer.Write(body); err != nil {
+		if _, err := writer.gz.Write(body); err != nil {
 			return TableManifest{}, fmt.Errorf("write %s row: %w", table, err)
 		}
-		if _, err := writer.Write([]byte{'\n'}); err != nil {
+		if _, err := writer.gz.Write([]byte{'\n'}); err != nil {
 			return TableManifest{}, fmt.Errorf("write %s newline: %w", table, err)
 		}
 		count++
@@ -96,31 +96,21 @@ func tableManifestFiles(table TableManifest) []string {
 type mergeImportState struct {
 	rejectedMessages          map[string]struct{}
 	retentionRejectedMessages map[string]struct{}
-	importedFiles             map[string]struct{}
+	importedFiles             map[fileMediaKey]struct{}
 }
 
 func importTable(ctx context.Context, tx *sql.Tx, repoPath string, table TableManifest, restore, includeMedia bool, state *mergeImportState) (int, error) {
 	files := tableManifestFiles(table)
-	columns := append([]string{}, table.Columns...)
-	legacyColumns := map[string][]string{
-		"message_files":    {"deleted_at", "deletion_source", "deletion_reason"},
-		"message_events":   {"event_key"},
-		"message_mentions": {"deleted_at", "deletion_source", "deletion_reason", "updated_at"},
-	}[table.Name]
-	for _, column := range legacyColumns {
-		if !containsString(columns, column) {
+	columns := slices.Clone(table.Columns)
+	for _, column := range legacyColumns[table.Name] {
+		if !slices.Contains(columns, column) {
 			columns = append(columns, column)
 		}
 	}
 	if !restore && table.Name == "message_events" {
-		columns = withoutString(columns, "id")
+		columns = slices.DeleteFunc(columns, func(c string) bool { return c == "id" })
 	}
-	statement := insertSQL(table.Name, columns)
-	if table.Name == "message_events" {
-		statement += " on conflict(event_key) do nothing"
-	} else if !restore {
-		statement = mergeSQL(table.Name, columns)
-	}
+	statement := importSQL(table.Name, columns, restore)
 	var stmt *sql.Stmt
 	var err error
 	if statement != "" {
@@ -190,7 +180,7 @@ func importTableFile(ctx context.Context, tx *sql.Tx, stmt *sql.Stmt, columns []
 			row["fetch_status"] = ""
 			row["fetch_error"] = ""
 		}
-		if (table.Name == "message_files" || table.Name == "message_mentions") && !containsString(table.Columns, "deleted_at") {
+		if (table.Name == "message_files" || table.Name == "message_mentions") && !slices.Contains(table.Columns, "deleted_at") {
 			if err := synthesizeLegacySubordinateTombstone(ctx, tx, row); err != nil {
 				return 0, err
 			}
@@ -226,7 +216,10 @@ func importTableFile(ctx context.Context, tx *sql.Tx, stmt *sql.Stmt, columns []
 			}
 		}
 		if !restore && table.Name == "message_files" {
-			state.importedFiles[fileMediaKey(snapshotStringValue(row["channel_id"]), snapshotStringValue(row["ts"]), snapshotStringValue(row["file_id"]))] = struct{}{}
+			key := fileMediaKey{snapshotStringValue(row["channel_id"]), snapshotStringValue(row["ts"]), snapshotStringValue(row["file_id"])}
+			if key.valid() {
+				state.importedFiles[key] = struct{}{}
+			}
 		}
 		rows++
 	}
@@ -347,53 +340,33 @@ func tableColumns(ctx context.Context, db *sql.DB, table string) ([]string, erro
 	return columns, nil
 }
 
-func sameStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
+// Older snapshots predate event keys and subordinate tombstones.
+var legacyColumns = map[string][]string{
+	"message_files":    {"deleted_at", "deletion_source", "deletion_reason"},
+	"message_events":   {"event_key"},
+	"message_mentions": {"deleted_at", "deletion_source", "deletion_reason", "updated_at"},
 }
 
 func compatibleTableColumns(table string, imported, current []string) bool {
-	if sameStrings(imported, current) {
+	if slices.Equal(imported, current) {
 		return true
 	}
-	optional := map[string]map[string]struct{}{
-		"message_files": {
-			"deleted_at": {}, "deletion_source": {}, "deletion_reason": {},
-		},
-		"message_mentions": {
-			"deleted_at": {}, "deletion_source": {}, "deletion_reason": {}, "updated_at": {},
-		},
-		"message_events": {"event_key": {}},
-	}[table]
+	optional := legacyColumns[table]
 	if len(optional) == 0 {
 		return false
 	}
-	currentSet := make(map[string]struct{}, len(current))
+	missing := make(map[string]bool, len(current))
 	for _, column := range current {
-		currentSet[column] = struct{}{}
+		missing[column] = true
 	}
-	importedSet := make(map[string]struct{}, len(imported))
 	for _, column := range imported {
-		if _, ok := currentSet[column]; !ok {
+		if !missing[column] {
 			return false
 		}
-		if _, duplicate := importedSet[column]; duplicate {
-			return false
-		}
-		importedSet[column] = struct{}{}
+		delete(missing, column)
 	}
-	for _, column := range current {
-		if _, ok := importedSet[column]; ok {
-			continue
-		}
-		if _, ok := optional[column]; !ok {
+	for column := range missing {
+		if !slices.Contains(optional, column) {
 			return false
 		}
 	}
@@ -412,8 +385,9 @@ type tableShardWriter struct {
 }
 
 func (w *tableShardWriter) open() error {
-	rel := filepath.ToSlash(filepath.Join("tables", w.table, fmt.Sprintf("%06d.jsonl.gz", w.nextShard)))
-	path := filepath.Join(w.dataDir, w.table, fmt.Sprintf("%06d.jsonl.gz", w.nextShard))
+	name := fmt.Sprintf("%06d.jsonl.gz", w.nextShard)
+	rel := filepath.ToSlash(filepath.Join("tables", w.table, name))
+	path := filepath.Join(w.dataDir, w.table, name)
 	file, err := os.Create(path) //nolint:gosec // Export creates files below the configured backup repo.
 	if err != nil {
 		return fmt.Errorf("create %s: %w", rel, err)
@@ -425,10 +399,6 @@ func (w *tableShardWriter) open() error {
 	w.counter = &countingWriter{w: file}
 	w.gz = gzip.NewWriter(w.counter)
 	return nil
-}
-
-func (w *tableShardWriter) Write(p []byte) (int, error) {
-	return w.gz.Write(p)
 }
 
 func (w *tableShardWriter) rotateIfNeeded() error {
@@ -507,25 +477,21 @@ func importValue(value any) any {
 	}
 }
 
-func insertSQL(table string, columns []string) string {
+func importSQL(table string, columns []string, restore bool) string {
 	quoted := make([]string, len(columns))
 	placeholders := make([]string, len(columns))
 	for i, column := range columns {
 		quoted[i] = quoteIdent(column)
 		placeholders[i] = "?"
 	}
-	return "insert into " + quoteIdent(table) + "(" + strings.Join(quoted, ",") + ") values(" + strings.Join(placeholders, ",") + ")"
-}
-
-func mergeSQL(table string, columns []string) string {
-	if table == "embedding_jobs" {
+	insert := "insert into " + quoteIdent(table) + "(" + strings.Join(quoted, ",") + ") values(" + strings.Join(placeholders, ",") + ")"
+	switch {
+	case table == "message_events":
+		return insert + " on conflict(event_key) do nothing"
+	case restore:
+		return insert
+	case table == "embedding_jobs":
 		return ""
-	}
-	if table == "message_events" {
-		return insertSQL(table, columns) + " on conflict(event_key) do nothing"
-	}
-	if table == "sync_state" {
-		return insertSQL(table, columns) + " on conflict do nothing"
 	}
 	primaryKeys := map[string]map[string]struct{}{
 		"workspaces":       {"id": {}},
@@ -537,7 +503,7 @@ func mergeSQL(table string, columns []string) string {
 	}
 	keys, ok := primaryKeys[table]
 	if !ok {
-		return insertSQL(table, columns) + " on conflict do nothing"
+		return insert + " on conflict do nothing"
 	}
 	updates := make([]string, 0, len(columns))
 	for _, column := range columns {
@@ -548,8 +514,8 @@ func mergeSQL(table string, columns []string) string {
 		updates = append(updates, quoted+"=excluded."+quoted)
 	}
 	if len(updates) == 0 {
-		return insertSQL(table, columns) + " on conflict do nothing"
+		return insert + " on conflict do nothing"
 	}
-	sort.Strings(updates)
-	return insertSQL(table, columns) + " on conflict do update set " + strings.Join(updates, ",")
+	slices.Sort(updates)
+	return insert + " on conflict do update set " + strings.Join(updates, ",")
 }

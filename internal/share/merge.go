@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/openclaw/slacrawl/internal/store"
 )
@@ -80,7 +79,7 @@ func shouldMergeSnapshotRow(ctx context.Context, tx *sql.Tx, table string, row m
 		return false, fmt.Errorf("read existing %s merge version: %w", table, err)
 	}
 	incomingUpdated := snapshotStringValue(row["updated_at"])
-	comparison := compareSnapshotTimes(incomingUpdated, localUpdated)
+	comparison := store.CompareDBTimes(incomingUpdated, localUpdated)
 	if comparison != 0 {
 		apply := comparison > 0
 		if table == "messages" && !apply {
@@ -179,24 +178,8 @@ where channel_id = ? and ts = ?
 	if !parentDeleted {
 		return true, nil
 	}
-	comparison := compareSnapshotTimes(snapshotStringValue(row["updated_at"]), parentUpdated)
+	comparison := store.CompareDBTimes(snapshotStringValue(row["updated_at"]), parentUpdated)
 	return comparison > 0 || (comparison == 0 && snapshotTombstoneValue(row["deleted_at"])), nil
-}
-
-func compareSnapshotTimes(left, right string) int {
-	leftTime, leftErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(left))
-	rightTime, rightErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(right))
-	if leftErr == nil && rightErr == nil {
-		switch {
-		case leftTime.Before(rightTime):
-			return -1
-		case leftTime.After(rightTime):
-			return 1
-		default:
-			return 0
-		}
-	}
-	return strings.Compare(strings.TrimSpace(left), strings.TrimSpace(right))
 }
 
 func snapshotTombstoneValue(value any) bool {
@@ -229,25 +212,6 @@ func snapshotStringValue(value any) string {
 	default:
 		return ""
 	}
-}
-
-func withoutString(values []string, remove string) []string {
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if value != remove {
-			out = append(out, value)
-		}
-	}
-	return out
-}
-
-func containsString(values []string, expected string) bool {
-	for _, value := range values {
-		if value == expected {
-			return true
-		}
-	}
-	return false
 }
 
 func quoteIdent(s string) string {

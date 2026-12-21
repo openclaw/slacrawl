@@ -257,6 +257,17 @@ func TestProjectionRejectsInvalidExpected(t *testing.T) {
 	}
 }
 
+func requireRejectedProjection(t *testing.T, messages, manifest string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "projection")
+	writeManualProjection(t, dir, messages, manifest)
+	receipt, err := VerifyProjection(t.Context(), dir, projectionTestExpected(), projectionTestRevision)
+	require.Error(t, err)
+	require.Empty(t, receipt)
+	require.NotContains(t, err.Error(), "canary")
+}
+
+// Recompute the digest so only independent field and framing checks can reject the messages.
 func TestProjectionRejectsChangedMessageBytes(t *testing.T) {
 	for _, tc := range []struct{ name, from, to string }{
 		{"unknown", `"text":"kept text"`, `"text":"kept text","raw_json":"raw-canary"`},
@@ -280,13 +291,7 @@ func TestProjectionRejectsChangedMessageBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			messages := strings.Replace(projectionTestMessages, tc.from, tc.to, 1)
 			require.NotEqual(t, projectionTestMessages, messages)
-			dir := filepath.Join(t.TempDir(), "projection")
-			// Update the digest too: verification must independently enforce fields.
-			writeManualProjection(t, dir, messages, projectionTestManifest(messages))
-			receipt, err := VerifyProjection(context.Background(), dir, projectionTestExpected(), projectionTestRevision)
-			require.Error(t, err)
-			require.Empty(t, receipt)
-			require.NotContains(t, err.Error(), "canary")
+			requireRejectedProjection(t, messages, projectionTestManifest(messages))
 		})
 	}
 	for _, mode := range []string{"no-lf", "crlf", "blank-line", "trailing-data", "extra-row", "missing-row", "row-order", "oversize"} {
@@ -311,12 +316,7 @@ func TestProjectionRejectsChangedMessageBytes(t *testing.T) {
 			case "oversize":
 				messages = strings.Repeat("x", 16384) + "\n"
 			}
-			dir := filepath.Join(t.TempDir(), "projection")
-			writeManualProjection(t, dir, messages, projectionTestManifest(messages))
-			receipt, err := VerifyProjection(context.Background(), dir, projectionTestExpected(), projectionTestRevision)
-			require.Error(t, err)
-			require.Empty(t, receipt)
-			require.NotContains(t, err.Error(), "canary")
+			requireRejectedProjection(t, messages, projectionTestManifest(messages))
 		})
 	}
 }
@@ -346,12 +346,7 @@ func TestProjectionRejectsChangedManifest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := strings.Replace(projectionTestManifest(projectionTestMessages), tc.from, tc.to, 1)
 			require.NotEqual(t, projectionTestManifest(projectionTestMessages), manifest)
-			dir := filepath.Join(t.TempDir(), "projection")
-			writeManualProjection(t, dir, projectionTestMessages, manifest)
-			receipt, err := VerifyProjection(context.Background(), dir, projectionTestExpected(), projectionTestRevision)
-			require.Error(t, err)
-			require.Empty(t, receipt)
-			require.NotContains(t, err.Error(), "canary")
+			requireRejectedProjection(t, projectionTestMessages, manifest)
 		})
 	}
 	for _, mode := range []string{"no-lf", "extra-lf", "trailing-value", "checksum", "bytes", "oversize"} {
@@ -371,11 +366,7 @@ func TestProjectionRejectsChangedManifest(t *testing.T) {
 			case "oversize":
 				manifest += strings.Repeat(" ", 16384)
 			}
-			dir := filepath.Join(t.TempDir(), "projection")
-			writeManualProjection(t, dir, projectionTestMessages, manifest)
-			receipt, err := VerifyProjection(context.Background(), dir, projectionTestExpected(), projectionTestRevision)
-			require.Error(t, err)
-			require.Empty(t, receipt)
+			requireRejectedProjection(t, projectionTestMessages, manifest)
 		})
 	}
 }
@@ -647,12 +638,7 @@ func TestProjectionCaptureRejectsIncompleteVerification(t *testing.T) {
 			captured, err := CaptureProjection(context.Background(), dir, expected, projectionTestRevision)
 			require.ErrorContains(t, err, tc.failure)
 			require.NotContains(t, err.Error(), "canary")
-			require.Equal(t, CapturedProjection{}, captured)
-			gotManifest, gotMessages, receipt, err := captured.Contents()
-			require.Error(t, err)
-			require.Empty(t, gotManifest)
-			require.Empty(t, gotMessages)
-			require.Empty(t, receipt)
+			require.Empty(t, captured)
 		})
 	}
 }
@@ -687,12 +673,7 @@ func TestProjectionCaptureCancellation(t *testing.T) {
 			captured, err := CaptureProjection(ctx, dir, projectionTestExpected(), projectionTestRevision)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Equal(t, tc.cancelAt, ctx.checks)
-			require.Equal(t, CapturedProjection{}, captured)
-			manifest, messages, receipt, err := captured.Contents()
-			require.Error(t, err)
-			require.Empty(t, manifest)
-			require.Empty(t, messages)
-			require.Empty(t, receipt)
+			require.Empty(t, captured)
 		})
 	}
 }

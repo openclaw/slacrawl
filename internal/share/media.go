@@ -21,7 +21,7 @@ func exportMediaLocked(ctx context.Context, db *sql.DB, opts Options) (*MediaMan
 		return nil, fmt.Errorf("reset media dir: %w", err)
 	}
 	rows, err := db.QueryContext(ctx, `
-select f.workspace_id, f.channel_id, f.ts, f.file_id, coalesce(f.media_path, ''), coalesce(f.content_sha256, '')
+select coalesce(f.media_path, ''), coalesce(f.content_sha256, '')
 from message_files f
 join channels c on c.id = f.channel_id and c.workspace_id = f.workspace_id
 where coalesce(f.media_path, '') <> ''
@@ -35,8 +35,8 @@ order by f.media_path, f.channel_id, f.ts, f.file_id
 	manifest := &MediaManifest{}
 	seen := map[string]struct{}{}
 	for rows.Next() {
-		var workspaceID, channelID, ts, fileID, mediaPath, expectedHash string
-		if err := rows.Scan(&workspaceID, &channelID, &ts, &fileID, &mediaPath, &expectedHash); err != nil {
+		var mediaPath, expectedHash string
+		if err := rows.Scan(&mediaPath, &expectedHash); err != nil {
 			return nil, err
 		}
 		if _, ok := seen[mediaPath]; ok {
@@ -72,10 +72,6 @@ order by f.media_path, f.channel_id, f.ts, f.file_id
 		}
 		manifest.Items = append(manifest.Items, MediaFileManifest{Path: rel, Size: info.Size(), SHA256: hash})
 		manifest.Bytes += info.Size()
-		_ = workspaceID
-		_ = channelID
-		_ = ts
-		_ = fileID
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -86,43 +82,41 @@ order by f.media_path, f.channel_id, f.ts, f.file_id
 	return manifest, nil
 }
 
-func importMedia(ctx context.Context, opts Options, manifest *MediaManifest) (int, error) {
+func importMedia(ctx context.Context, opts Options, manifest *MediaManifest) error {
 	if manifest == nil || strings.TrimSpace(opts.CacheDir) == "" {
-		return 0, nil
+		return nil
 	}
-	copied := 0
 	for _, item := range manifest.Items {
 		if err := ctx.Err(); err != nil {
-			return copied, err
+			return err
 		}
 		mediaPath, ok := strings.CutPrefix(filepath.ToSlash(item.Path), "media/")
 		if !ok || strings.TrimSpace(mediaPath) == "" {
-			return copied, fmt.Errorf("invalid media manifest path %q", item.Path)
+			return fmt.Errorf("invalid media manifest path %q", item.Path)
 		}
 		source, _, err := media.VerifiedFile(opts.RepoPath, mediaPath)
 		if err != nil {
-			return copied, err
+			return err
 		}
 		hash, err := media.FileSHA256(source)
 		if err != nil {
-			return copied, fmt.Errorf("hash media %s: %w", item.Path, err)
+			return fmt.Errorf("hash media %s: %w", item.Path, err)
 		}
 		if item.SHA256 != "" && hash != item.SHA256 {
-			return copied, fmt.Errorf("media hash mismatch for %s: got %s want %s", item.Path, hash, item.SHA256)
+			return fmt.Errorf("media hash mismatch for %s: got %s want %s", item.Path, hash, item.SHA256)
 		}
 		target, err := media.LocalPath(opts.CacheDir, mediaPath)
 		if err != nil {
-			return copied, err
+			return err
 		}
 		if sameFileHash(target, hash) {
 			continue
 		}
 		if err := copyFile(target, source); err != nil {
-			return copied, fmt.Errorf("copy media %s: %w", item.Path, err)
+			return fmt.Errorf("copy media %s: %w", item.Path, err)
 		}
-		copied++
 	}
-	return copied, nil
+	return nil
 }
 
 func mediaMetadataMissing(ctx context.Context, db *sql.DB, manifest *MediaManifest) (bool, error) {
@@ -155,7 +149,7 @@ type fileMediaRecord struct {
 	FetchError    string
 }
 
-func fileMediaByKey(ctx context.Context, tx *sql.Tx) (map[string]fileMediaRecord, error) {
+func fileMediaByKey(ctx context.Context, tx *sql.Tx) (map[fileMediaKey]fileMediaRecord, error) {
 	rows, err := tx.QueryContext(ctx, `
 select channel_id, ts, file_id, coalesce(media_path, ''), coalesce(content_sha256, ''),
        content_size, coalesce(fetched_at, ''), fetch_status, fetch_error
@@ -166,14 +160,16 @@ where coalesce(media_path, '') <> ''
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	out := map[string]fileMediaRecord{}
+	out := map[fileMediaKey]fileMediaRecord{}
 	for rows.Next() {
-		var channelID, ts, fileID string
+		var key fileMediaKey
 		var record fileMediaRecord
-		if err := rows.Scan(&channelID, &ts, &fileID, &record.MediaPath, &record.ContentSHA256, &record.ContentSize, &record.FetchedAt, &record.FetchStatus, &record.FetchError); err != nil {
+		if err := rows.Scan(&key.channelID, &key.ts, &key.fileID, &record.MediaPath, &record.ContentSHA256, &record.ContentSize, &record.FetchedAt, &record.FetchStatus, &record.FetchError); err != nil {
 			return nil, err
 		}
-		out[fileMediaKey(channelID, ts, fileID)] = record
+		if key.valid() {
+			out[key] = record
+		}
 	}
 	return out, rows.Err()
 }
@@ -202,19 +198,14 @@ where coalesce(media_path, '') <> ''
 		return err
 	}
 	defer func() { _ = rows.Close() }()
-	type key struct {
-		channelID string
-		ts        string
-		fileID    string
-	}
-	clear := []key{}
+	var clear []fileMediaKey
 	for rows.Next() {
 		var channelID, ts, fileID, mediaPath string
 		if err := rows.Scan(&channelID, &ts, &fileID, &mediaPath); err != nil {
 			return err
 		}
 		if _, ok := manifested[mediaPath]; !ok {
-			clear = append(clear, key{channelID: channelID, ts: ts, fileID: fileID})
+			clear = append(clear, fileMediaKey{channelID, ts, fileID})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -241,7 +232,7 @@ where channel_id = ? and ts = ? and file_id = ?
 	return nil
 }
 
-func clearUnmanifestedImportedFileMedia(ctx context.Context, tx *sql.Tx, manifest *MediaManifest, imported map[string]struct{}) error {
+func clearUnmanifestedImportedFileMedia(ctx context.Context, tx *sql.Tx, manifest *MediaManifest, imported map[fileMediaKey]struct{}) error {
 	if len(imported) == 0 {
 		return nil
 	}
@@ -259,15 +250,11 @@ where channel_id = ? and ts = ? and file_id = ?
 	}
 	defer func() { _ = stmt.Close() }()
 	for key := range imported {
-		channelID, ts, fileID, ok := splitFileMediaKey(key)
-		if !ok {
-			continue
-		}
 		var mediaPath string
 		err := tx.QueryRowContext(ctx, `
 select coalesce(media_path, '') from message_files
 where channel_id = ? and ts = ? and file_id = ?
-`, channelID, ts, fileID).Scan(&mediaPath)
+`, key.channelID, key.ts, key.fileID).Scan(&mediaPath)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -280,14 +267,14 @@ where channel_id = ? and ts = ? and file_id = ?
 		if _, ok := manifested[mediaPath]; ok {
 			continue
 		}
-		if _, err := stmt.ExecContext(ctx, channelID, ts, fileID, mediaPath); err != nil {
+		if _, err := stmt.ExecContext(ctx, key.channelID, key.ts, key.fileID, mediaPath); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func preserveImportedFileMedia(ctx context.Context, tx *sql.Tx, existing map[string]fileMediaRecord) error {
+func preserveImportedFileMedia(ctx context.Context, tx *sql.Tx, existing map[fileMediaKey]fileMediaRecord) error {
 	if len(existing) == 0 {
 		return nil
 	}
@@ -302,27 +289,18 @@ where channel_id = ? and ts = ? and file_id = ? and coalesce(media_path, '') = '
 	}
 	defer func() { _ = stmt.Close() }()
 	for key, record := range existing {
-		channelID, ts, fileID, ok := splitFileMediaKey(key)
-		if !ok {
-			continue
-		}
-		if _, err := stmt.ExecContext(ctx, record.MediaPath, nullableString(record.ContentSHA256), record.ContentSize, nullableString(record.FetchedAt), record.FetchStatus, record.FetchError, channelID, ts, fileID); err != nil {
+		if _, err := stmt.ExecContext(ctx, record.MediaPath, nullableString(record.ContentSHA256), record.ContentSize, nullableString(record.FetchedAt), record.FetchStatus, record.FetchError, key.channelID, key.ts, key.fileID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func fileMediaKey(channelID, ts, fileID string) string {
-	return channelID + "\x00" + ts + "\x00" + fileID
-}
+type fileMediaKey struct{ channelID, ts, fileID string }
 
-func splitFileMediaKey(key string) (string, string, string, bool) {
-	parts := strings.Split(key, "\x00")
-	if len(parts) != 3 {
-		return "", "", "", false
-	}
-	return parts[0], parts[1], parts[2], true
+// Keep the old NUL-delimited key restriction when associating cache metadata.
+func (k fileMediaKey) valid() bool {
+	return !strings.ContainsRune(k.channelID, 0) && !strings.ContainsRune(k.ts, 0) && !strings.ContainsRune(k.fileID, 0)
 }
 
 func nullableString(value string) any {

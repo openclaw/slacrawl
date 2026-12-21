@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +29,6 @@ func TestExportImportRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	manifest, err := Export(ctx, source, opts)
@@ -37,7 +38,6 @@ func TestExportImportRoundTrip(t *testing.T) {
 	require.FileExists(t, filepath.Join(opts.RepoPath, ManifestName))
 
 	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
 
 	imported, err := Import(ctx, reader, opts)
 	require.NoError(t, err)
@@ -64,7 +64,6 @@ func TestImportRollsBackWhenAtomicSearchIndexRebuildFails(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	// Make the snapshot newer than the local reader state so merge import has
 	// a visible replacement to commit after the forced rollback is removed.
 	require.NoError(t, source.UpsertMessage(ctx, store.Message{
@@ -136,20 +135,17 @@ where source_name = 'store'
 `).Scan(&pending))
 	require.Equal(t, int64(1), ftsRows)
 	require.Zero(t, pending)
-	require.NoError(t, reader.Close())
 }
 
 func TestImportMergesWithoutRemovingLocalRowsOrNewerTombstones(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	_, err := Export(ctx, source, opts)
 	require.NoError(t, err)
 
 	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
 	newer := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
 	_, err = reader.DB().ExecContext(ctx, `
 update channels set is_archived = 1, updated_at = ? where id = 'C1';
@@ -191,7 +187,6 @@ func TestImportRejectsCrossWorkspaceIdentityCollisions(t *testing.T) {
 		t.Run(table, func(t *testing.T) {
 			dir := t.TempDir()
 			source := seedStore(t, filepath.Join(dir, "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			_, err := source.DB().ExecContext(ctx, `insert into workspaces (id, name, raw_json, updated_at) values ('T2', 'other', '{}', '2026-07-17T00:00:00Z')`)
 			require.NoError(t, err)
 			_, err = source.DB().ExecContext(ctx, "update "+table+" set workspace_id = 'T2' where id = ?", map[string]string{"channels": "C1", "users": "U1"}[table])
@@ -201,7 +196,6 @@ func TestImportRejectsCrossWorkspaceIdentityCollisions(t *testing.T) {
 			require.NoError(t, err)
 
 			destination := seedStore(t, filepath.Join(dir, "destination.db"))
-			defer func() { require.NoError(t, destination.Close()) }()
 			_, err = Import(ctx, destination, opts)
 			require.ErrorContains(t, err, "workspace collision")
 			rows, queryErr := destination.QueryReadOnly(ctx, "select workspace_id from "+table+" where id = '"+map[string]string{"channels": "C1", "users": "U1"}[table]+"'")
@@ -215,7 +209,6 @@ func TestImportRejectsMessageWorkspaceCollisionWithoutLocalChannel(t *testing.T)
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	_, err := source.DB().ExecContext(ctx, `
 insert into workspaces (id, name, raw_json, updated_at) values ('T2', 'other', '{}', '2026-07-17T00:00:00Z');
 update channels set workspace_id = 'T2' where id = 'C1';
@@ -227,7 +220,6 @@ update messages set workspace_id = 'T2', updated_at = '2026-07-17T00:00:01Z' whe
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	_, err = destination.DB().ExecContext(ctx, `delete from channels where id = 'C1'`)
 	require.NoError(t, err)
 	_, err = Import(ctx, destination, opts)
@@ -242,7 +234,6 @@ func TestImportPreservesHigherPriorityMessageOnEqualTimestamp(t *testing.T) {
 	dir := t.TempDir()
 	updatedAt := time.Now().UTC().Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	require.NoError(t, source.UpsertMessage(ctx, store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
 		Text: "lower priority", NormalizedText: "lower priority", SourceRank: 4,
@@ -254,7 +245,6 @@ func TestImportPreservesHigherPriorityMessageOnEqualTimestamp(t *testing.T) {
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	require.NoError(t, destination.UpsertMessage(ctx, store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
 		Text: "higher priority", NormalizedText: "higher priority", SourceRank: 1,
@@ -290,7 +280,6 @@ func TestImportDoesNotCrossLocalRetentionFloor(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	old := time.Unix(123, 456000000).UTC()
 	require.NoError(t, source.UpsertMessage(ctx, store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
@@ -326,7 +315,6 @@ func TestImportRejectsUnseenChildrenBehindNewerParentTombstone(t *testing.T) {
 	dir := t.TempDir()
 	base := time.Now().UTC().Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	require.NoError(t, source.UpsertMessage(ctx, store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
 		Text: "stale", NormalizedText: "stale", SourceRank: 2, SourceName: "api-bot",
@@ -338,7 +326,6 @@ func TestImportRejectsUnseenChildrenBehindNewerParentTombstone(t *testing.T) {
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	require.NoError(t, destination.MarkMessageDeleted(ctx, store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", DeletedTS: "124.000",
 		SourceRank: 2, SourceName: "api-bot", RawJSON: `{"deleted":true}`, UpdatedAt: base.Add(time.Second),
@@ -358,7 +345,6 @@ func TestImportPreservesEqualVersionSubordinateTombstones(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC().Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	message := store.Message{
 		ChannelID: "C1", TS: "600.000", WorkspaceID: "T1", UserID: "U1",
 		Text: "deleted children", NormalizedText: "deleted children", SourceRank: 2,
@@ -391,7 +377,6 @@ func TestImportRejectsUnseenChildrenBehindNewerActiveParent(t *testing.T) {
 	dir := t.TempDir()
 	base := time.Now().UTC().Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	message := store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
 		Text: "stale child", NormalizedText: "stale child", SourceRank: 2,
@@ -404,7 +389,6 @@ func TestImportRejectsUnseenChildrenBehindNewerActiveParent(t *testing.T) {
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	message.Text = "new canonical"
 	message.NormalizedText = "new canonical"
 	message.RawJSON = `{"version":"new"}`
@@ -428,13 +412,11 @@ func TestRestoreExactlyReplacesSnapshotTables(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	_, err := Export(ctx, source, opts)
 	require.NoError(t, err)
 
 	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
 	require.NoError(t, reader.UpsertMessage(ctx, store.Message{
 		ChannelID: "C1", TS: "999.000", WorkspaceID: "T1", Text: "local only",
 		NormalizedText: "local only", SourceRank: 3, SourceName: "desktop-indexeddb",
@@ -457,7 +439,6 @@ func TestImportMergesVersionedSubordinateTombstonesAndResurrections(t *testing.T
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	reader, err := store.Open(filepath.Join(dir, "reader.db"))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reader.Close()) }()
@@ -515,9 +496,7 @@ func TestImportRebuildsMessageEventHeadsFromMergedHistory(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
 	message := store.Message{
 		ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", UserID: "U1",
 		Text: "new", NormalizedText: "new", SourceRank: 2, SourceName: "api-bot",
@@ -553,7 +532,6 @@ func TestImportPreservesCompactedNewerEventHead(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	_, err := source.DB().ExecContext(ctx, `
 delete from message_events;
 insert into message_events (channel_id, ts, event_type, source_name, payload_json, created_at)
@@ -567,7 +545,6 @@ where channel_id = 'C1' and ts = '123.456';
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	_, err = destination.DB().ExecContext(ctx, `delete from message_events`)
 	require.NoError(t, err)
 	_, err = Import(ctx, destination, opts)
@@ -581,7 +558,6 @@ func TestImportPreservesAmbiguousCompactedEventHeadAcrossPayloadReversion(t *tes
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	_, err := source.DB().ExecContext(ctx, `
 insert into message_events (channel_id, ts, event_type, source_name, payload_json, created_at) values
   ('C1', '123.456', 'message_changed', 'api-bot', '{"state":"A"}', '2026-07-17T00:00:00Z'),
@@ -596,7 +572,6 @@ on conflict(channel_id, ts, event_type, source_name) do update set payload_json 
 	require.NoError(t, err)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	_, err = destination.DB().ExecContext(ctx, `
 delete from message_events where channel_id = 'C1' and ts = '123.456';
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
@@ -612,57 +587,28 @@ on conflict(channel_id, ts, event_type, source_name) do update set payload_json 
 }
 
 func TestCompareSnapshotTimesPreservesNanosecondsAndOffsets(t *testing.T) {
-	require.Equal(t, -1, compareSnapshotTimes("2026-07-17T12:00:00.000000100Z", "2026-07-17T12:00:00.000000200Z"))
-	require.Equal(t, 1, compareSnapshotTimes("2026-07-17T05:00:00.000000300-07:00", "2026-07-17T12:00:00.000000200Z"))
-	require.Zero(t, compareSnapshotTimes("2026-07-17T05:00:00-07:00", "2026-07-17T12:00:00Z"))
+	require.Equal(t, -1, store.CompareDBTimes(" legacy-a", "legacy-b "))
+	require.Equal(t, -1, store.CompareDBTimes("2026-07-17T12:00:00.000000100Z", "2026-07-17T12:00:00.000000200Z"))
+	require.Equal(t, 1, store.CompareDBTimes("2026-07-17T05:00:00.000000300-07:00", "2026-07-17T12:00:00.000000200Z"))
+	require.Zero(t, store.CompareDBTimes("2026-07-17T05:00:00-07:00", "2026-07-17T12:00:00Z"))
 }
 
 func TestRestorePreservesDistinctLegacyMessageEvents(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	manifest, err := Export(ctx, source, opts)
 	require.NoError(t, err)
-	for i := range manifest.Tables {
-		if manifest.Tables[i].Name != "message_events" {
-			continue
-		}
-		manifest.Tables[i].Columns = withoutString(manifest.Tables[i].Columns, "event_key")
-		filePath := filepath.Join(opts.RepoPath, filepath.FromSlash(manifest.Tables[i].Files[0]))
-		file, err := os.Open(filePath)
-		require.NoError(t, err)
-		reader, err := gzip.NewReader(file)
-		require.NoError(t, err)
-		body, err := io.ReadAll(reader)
-		require.NoError(t, err)
-		require.NoError(t, reader.Close())
-		require.NoError(t, file.Close())
-		var duplicate map[string]any
-		require.NoError(t, json.Unmarshal(bytes.TrimSpace(body), &duplicate))
-		delete(duplicate, "event_key")
-		duplicate["id"] = 999
-		bodyRows := bytes.Split(bytes.TrimSpace(body), []byte{'\n'})
-		for i := range bodyRows {
-			var row map[string]any
-			require.NoError(t, json.Unmarshal(bodyRows[i], &row))
-			delete(row, "event_key")
-			bodyRows[i], err = json.Marshal(row)
-			require.NoError(t, err)
-		}
-		body = append(bytes.Join(bodyRows, []byte{'\n'}), '\n')
-		duplicateBody, err := json.Marshal(duplicate)
-		require.NoError(t, err)
-		duplicateBody = append(duplicateBody, '\n')
-		var compressed bytes.Buffer
-		writer := gzip.NewWriter(&compressed)
-		_, err = writer.Write(append(append([]byte{}, body...), duplicateBody...))
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
-		require.NoError(t, os.WriteFile(filePath, compressed.Bytes(), 0o600))
-		manifest.Tables[i].Rows *= 2
-	}
+	table := snapshotTable(t, manifest, "message_events")
+	events := historySnapshotRows(t, opts.RepoPath, *table)
+	require.Len(t, events, 1)
+	delete(events[0], "event_key")
+	duplicate := maps.Clone(events[0])
+	duplicate["id"] = 999
+	table.Columns = slices.DeleteFunc(table.Columns, func(c string) bool { return c == "event_key" })
+	table.Rows = 2
+	writeSnapshotShard(t, opts.RepoPath, table.Files[0], append(events, duplicate))
 	writeManifest(t, opts.RepoPath, manifest)
 
 	destination, err := store.Open(filepath.Join(dir, "destination.db"))
@@ -679,7 +625,6 @@ func TestLegacySnapshotBackfillsDeletedSubordinates(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	now := time.Now().UTC().Add(time.Hour)
 	message := store.Message{
 		ChannelID: "C1", TS: "300.000", WorkspaceID: "T1", UserID: "U1",
@@ -694,29 +639,8 @@ func TestLegacySnapshotBackfillsDeletedSubordinates(t *testing.T) {
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	manifest, err := Export(ctx, source, opts)
 	require.NoError(t, err)
-	for i := range manifest.Tables {
-		switch manifest.Tables[i].Name {
-		case "message_files":
-			for _, column := range []string{"deleted_at", "deletion_source", "deletion_reason"} {
-				manifest.Tables[i].Columns = withoutString(manifest.Tables[i].Columns, column)
-			}
-			rewriteSnapshotTableRows(t, opts.RepoPath, manifest.Tables[i], func(row map[string]any) {
-				delete(row, "deleted_at")
-				delete(row, "deletion_source")
-				delete(row, "deletion_reason")
-			})
-		case "message_mentions":
-			for _, column := range []string{"deleted_at", "deletion_source", "deletion_reason", "updated_at"} {
-				manifest.Tables[i].Columns = withoutString(manifest.Tables[i].Columns, column)
-			}
-			rewriteSnapshotTableRows(t, opts.RepoPath, manifest.Tables[i], func(row map[string]any) {
-				delete(row, "deleted_at")
-				delete(row, "deletion_source")
-				delete(row, "deletion_reason")
-				delete(row, "updated_at")
-			})
-		}
-	}
+	dropSnapshotColumns(t, opts.RepoPath, snapshotTable(t, manifest, "message_files"), "deleted_at", "deletion_source", "deletion_reason")
+	dropSnapshotColumns(t, opts.RepoPath, snapshotTable(t, manifest, "message_mentions"), "deleted_at", "deletion_source", "deletion_reason", "updated_at")
 	writeManifest(t, opts.RepoPath, manifest)
 
 	destination, err := store.Open(filepath.Join(dir, "destination.db"))
@@ -755,7 +679,6 @@ func TestImportVersionsLegacyMentionsFromParent(t *testing.T) {
 	dir := t.TempDir()
 	base := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	message := store.Message{
 		ChannelID: "C1", TS: "400.000", WorkspaceID: "T1", UserID: "U1",
 		Text: "active mention", NormalizedText: "active mention", SourceRank: 2,
@@ -766,24 +689,10 @@ func TestImportVersionsLegacyMentionsFromParent(t *testing.T) {
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	manifest, err := Export(ctx, source, opts)
 	require.NoError(t, err)
-	for i := range manifest.Tables {
-		if manifest.Tables[i].Name != "message_mentions" {
-			continue
-		}
-		for _, column := range []string{"deleted_at", "deletion_source", "deletion_reason", "updated_at"} {
-			manifest.Tables[i].Columns = withoutString(manifest.Tables[i].Columns, column)
-		}
-		rewriteSnapshotTableRows(t, opts.RepoPath, manifest.Tables[i], func(row map[string]any) {
-			delete(row, "deleted_at")
-			delete(row, "deletion_source")
-			delete(row, "deletion_reason")
-			delete(row, "updated_at")
-		})
-	}
+	dropSnapshotColumns(t, opts.RepoPath, snapshotTable(t, manifest, "message_mentions"), "deleted_at", "deletion_source", "deletion_reason", "updated_at")
 	writeManifest(t, opts.RepoPath, manifest)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	message.UpdatedAt = base
 	require.NoError(t, destination.UpsertMessage(ctx, message, []store.Mention{mention}))
 	message.UpdatedAt = base.Add(time.Second)
@@ -795,75 +704,42 @@ func TestImportVersionsLegacyMentionsFromParent(t *testing.T) {
 	require.Equal(t, int64(1), rows[0]["count"])
 }
 
-func TestImportRejectsIncompleteManifestBeforeClearing(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
-	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
-	manifest, err := Export(ctx, source, opts)
+func copySnapshot(t *testing.T, original Options) (Options, Manifest) {
+	t.Helper()
+	opts := Options{RepoPath: t.TempDir()}
+	require.NoError(t, os.CopyFS(filepath.Join(opts.RepoPath, "tables"), os.DirFS(filepath.Join(original.RepoPath, "tables"))))
+	manifest, err := ReadManifest(original.RepoPath)
 	require.NoError(t, err)
-	manifest.Tables = manifest.Tables[:1]
-	writeManifest(t, opts.RepoPath, manifest)
-
-	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
-
-	_, err = Import(ctx, reader, opts)
-	require.ErrorContains(t, err, "manifest missing table")
-	assertArchiveStillPresent(t, ctx, reader)
+	return opts, manifest
 }
 
-func TestImportRejectsTableRowCountMismatch(t *testing.T) {
-	ctx := context.Background()
+func TestImportRejectsInvalidManifest(t *testing.T) {
+	ctx := t.Context()
 	dir := t.TempDir()
-
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
-	manifest, err := Export(ctx, source, opts)
+	_, err := Export(ctx, source, opts)
 	require.NoError(t, err)
-	for i := range manifest.Tables {
-		if manifest.Tables[i].Name == "messages" {
-			manifest.Tables[i].Rows++
-			break
-		}
+	for _, tc := range []struct {
+		name, want string
+		edit       func(*Manifest, *TableManifest)
+	}{
+		{"missing", "manifest missing table", func(m *Manifest, _ *TableManifest) { m.Tables = m.Tables[:1] }},
+		{"duplicate", "duplicate table", func(m *Manifest, msg *TableManifest) { m.Tables = append(m.Tables, *msg) }},
+		{"count", "row count mismatch", func(_ *Manifest, msg *TableManifest) { msg.Rows++ }},
+		{"escape", "path escapes share repo", func(_ *Manifest, msg *TableManifest) { msg.Files = []string{"../outside.jsonl.gz"} }},
+		{"duplicate column", "columns mismatch", func(_ *Manifest, msg *TableManifest) { msg.Columns = append(msg.Columns, msg.Columns[0]) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copyOpts, manifest := copySnapshot(t, opts)
+			tc.edit(&manifest, snapshotTable(t, manifest, "messages"))
+			writeManifest(t, copyOpts.RepoPath, manifest)
+			reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
+			_, err := Import(ctx, reader, copyOpts)
+			require.ErrorContains(t, err, tc.want)
+			assertArchiveStillPresent(t, ctx, reader)
+		})
 	}
-	writeManifest(t, opts.RepoPath, manifest)
-
-	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
-
-	_, err = Import(ctx, reader, opts)
-	require.ErrorContains(t, err, "row count mismatch")
-	assertArchiveStillPresent(t, ctx, reader)
-}
-
-func TestImportRejectsEscapedManifestTablePath(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
-	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
-	manifest, err := Export(ctx, source, opts)
-	require.NoError(t, err)
-	for i := range manifest.Tables {
-		if manifest.Tables[i].Name == "messages" {
-			manifest.Tables[i].Files = []string{"../outside.jsonl.gz"}
-			manifest.Tables[i].File = ""
-			break
-		}
-	}
-	writeManifest(t, opts.RepoPath, manifest)
-
-	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
-
-	_, err = Import(ctx, reader, opts)
-	require.ErrorContains(t, err, "path escapes share repo")
-	assertArchiveStillPresent(t, ctx, reader)
 }
 
 func TestImportRejectsSymlinkedManifestTableDir(t *testing.T) {
@@ -871,7 +747,6 @@ func TestImportRejectsSymlinkedManifestTableDir(t *testing.T) {
 	dir := t.TempDir()
 
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	_, err := Export(ctx, source, opts)
 	require.NoError(t, err)
@@ -885,7 +760,6 @@ func TestImportRejectsSymlinkedManifestTableDir(t *testing.T) {
 	}
 
 	reader := seedStore(t, filepath.Join(dir, "reader.db"))
-	defer func() { require.NoError(t, reader.Close()) }()
 
 	_, err = Import(ctx, reader, opts)
 	require.ErrorContains(t, err, "path escapes share repo")
@@ -947,7 +821,6 @@ func TestImportIfChangedSkipsCurrentManifest(t *testing.T) {
 	dir := t.TempDir()
 
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
 	manifest, err := Export(ctx, source, opts)
@@ -971,7 +844,6 @@ func TestImportAtRestoresTaggedSnapshotWithoutMovingCheckout(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 
 	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main", Tag: "snapshot-old"}
 	_, err := Export(ctx, source, opts)
@@ -1023,7 +895,6 @@ func TestExportImportRestoresMediaFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(fullPath, body, 0o600))
 
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	require.NoError(t, source.UpsertChannel(ctx, store.Channel{
 		ID:          "C1",
 		WorkspaceID: "T1",
@@ -1112,7 +983,6 @@ func TestMergeClearsUnmanifestedIncomingMediaAndPreservesLocalCache(t *testing.T
 	dir := t.TempDir()
 	base := time.Now().UTC().Truncate(time.Second)
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	message := store.Message{
 		ChannelID: "C1", TS: "500.000", WorkspaceID: "T1", UserID: "U1",
 		Text: "shared media", NormalizedText: "shared media", SourceRank: 2,
@@ -1129,7 +999,6 @@ func TestMergeClearsUnmanifestedIncomingMediaAndPreservesLocalCache(t *testing.T
 	require.Nil(t, manifest.Media)
 
 	destination := seedStore(t, filepath.Join(dir, "destination.db"))
-	defer func() { require.NoError(t, destination.Close()) }()
 	message.UpdatedAt = base
 	message.Files[0].MediaPath = "files/local-cache.txt"
 	message.Files[0].ContentSHA256 = "local-hash"
@@ -1164,7 +1033,6 @@ func TestNeedsImportUsesLastImportTime(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	s := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, s.Close()) }()
 
 	require.True(t, NeedsImport(ctx, s, time.Hour))
 
@@ -1179,7 +1047,6 @@ func TestHistoryCheckpointsStayLocalOnExport(t *testing.T) {
 		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
 			ctx := context.Background()
 			source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			_, err := source.DB().Exec(`delete from sync_state`)
 			require.NoError(t, err)
 			for _, sourceName := range []string{"api-bot", "api-user"} {
@@ -1234,7 +1101,6 @@ func TestHistoryCheckpointsIgnoredByMergeAndRestore(t *testing.T) {
 			t.Run(fmt.Sprintf("restore=%t/legacy=%t", restore, legacy), func(t *testing.T) {
 				ctx := context.Background()
 				source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-				defer func() { require.NoError(t, source.Close()) }()
 				opts := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
 				manifest, err := Export(ctx, source, opts)
 				require.NoError(t, err)
@@ -1251,7 +1117,6 @@ func TestHistoryCheckpointsIgnoredByMergeAndRestore(t *testing.T) {
 				}
 				writeHistorySnapshot(t, opts.RepoPath, &manifest, incoming, legacy)
 				reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-				defer func() { require.NoError(t, reader.Close()) }()
 				require.NoError(t, reader.SetSyncState(ctx, "api-bot", "history_coverage_v1", "same", "local"))
 				require.NoError(t, reader.SetSyncState(ctx, "api-user", "history_coverage_v1", "local-only", "pending"))
 				require.NoError(t, reader.SetSyncState(ctx, "provider:test", "cursor", "cursor", "local"))
@@ -1287,6 +1152,13 @@ func TestHistoryCheckpointsIgnoredByMergeAndRestore(t *testing.T) {
 }
 
 func TestHistoryCheckpointImportFailuresRollBackAndRetry(t *testing.T) {
+	ctx := t.Context()
+	source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
+	_, err := source.DB().Exec(`update messages set text='incoming replacement', normalized_text='incoming replacement', updated_at='2099-01-01T00:00:00Z'`)
+	require.NoError(t, err)
+	original := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
+	_, err = Export(ctx, source, original)
+	require.NoError(t, err)
 	cases := []string{"count", "malformed-json", "truncated-gzip"}
 	for _, field := range []string{"source_name", "entity_type", "entity_id", "value", "updated_at"} {
 		for _, invalid := range []string{"missing", "null", "object", "array"} {
@@ -1296,14 +1168,7 @@ func TestHistoryCheckpointImportFailuresRollBackAndRetry(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		for _, failure := range cases {
 			t.Run(fmt.Sprintf("restore=%t/%s", restore, failure), func(t *testing.T) {
-				ctx := context.Background()
-				source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-				defer func() { require.NoError(t, source.Close()) }()
-				_, err := source.DB().Exec(`update messages set text='incoming replacement', normalized_text='incoming replacement', updated_at='2099-01-01T00:00:00Z'`)
-				require.NoError(t, err)
-				opts := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
-				manifest, err := Export(ctx, source, opts)
-				require.NoError(t, err)
+				opts, manifest := copySnapshot(t, original)
 				row := historySnapshotRow("api-bot", "history_coverage_v1", "same", "foreign")
 				parts := strings.Split(failure, "/")
 				if len(parts) == 2 {
@@ -1321,11 +1186,7 @@ func TestHistoryCheckpointImportFailuresRollBackAndRetry(t *testing.T) {
 				file := writeHistorySnapshot(t, opts.RepoPath, &manifest, []map[string]any{row}, false)
 				switch failure {
 				case "count":
-					for i := range manifest.Tables {
-						if manifest.Tables[i].Name == "sync_state" {
-							manifest.Tables[i].Rows++
-						}
-					}
+					snapshotTable(t, manifest, "sync_state").Rows++
 					writeManifest(t, opts.RepoPath, manifest)
 				case "malformed-json":
 					var buf bytes.Buffer
@@ -1341,19 +1202,18 @@ func TestHistoryCheckpointImportFailuresRollBackAndRetry(t *testing.T) {
 					require.NoError(t, os.WriteFile(file, body[:len(body)-5], 0o600))
 				}
 				reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-				defer func() { require.NoError(t, reader.Close()) }()
 				require.NoError(t, reader.SetSyncState(ctx, "api-bot", "history_coverage_v1", "same", "local"))
-				before := historyArchiveState(t, reader)
+				before := admissionSnapshot(t, reader)
 				importer := Import
 				if restore {
 					importer = Restore
 				}
-				_, err = importer(ctx, reader, opts)
+				_, err := importer(ctx, reader, opts)
 				require.Error(t, err)
 				if failure == "count" {
 					require.ErrorContains(t, err, "row count mismatch")
 				}
-				require.Equal(t, before, historyArchiveState(t, reader))
+				require.Equal(t, before, admissionSnapshot(t, reader))
 				writeHistorySnapshot(t, opts.RepoPath, &manifest, []map[string]any{
 					historySnapshotRow("api-bot", "history_coverage_v1", "same", "{opaque invalid json"),
 				}, false)
@@ -1375,14 +1235,12 @@ func TestSharedHistoricalCoverageClampsLocalPending(t *testing.T) {
 		t.Run(fmt.Sprintf("restore=%t", restore), func(t *testing.T) {
 			ctx := context.Background()
 			source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			require.NoError(t, source.SetSyncState(ctx, "doctor", "threads", "coverage", "full"))
 			opts := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
 			manifest, err := Export(ctx, source, opts)
 			require.NoError(t, err)
 			require.Equal(t, 1, manifest.Version)
 			reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-			defer func() { require.NoError(t, reader.Close()) }()
 			scope := store.APIHistoryScope{SourceName: "api-bot", WorkspaceID: "T1", ChannelID: "C1"}
 			_, err = reader.BeginAPIHistory(ctx, scope, store.APIHistoryOptions{}, "1710000100.000000")
 			require.NoError(t, err)
@@ -1418,36 +1276,45 @@ func historySnapshotRow(source, entityType, key, value string) map[string]any {
 
 func writeHistorySnapshot(t *testing.T, repoPath string, manifest *Manifest, rows []map[string]any, legacy bool) string {
 	t.Helper()
-	for i := range manifest.Tables {
-		table := &manifest.Tables[i]
-		if table.Name != "sync_state" {
-			continue
-		}
-		file := tableManifestFiles(*table)[0]
-		table.Rows, table.File, table.Files = len(rows), "", []string{file}
-		if legacy {
-			table.File, table.Files = file, nil
-		}
-		groups := [][]map[string]any{rows}
-		if !legacy && len(rows) > 1 {
-			table.Files = append(table.Files, "tables/sync_state/000002.jsonl.gz")
-			groups = [][]map[string]any{rows[:1], rows[1:]}
-		}
-		for j, group := range groups {
-			var compressed bytes.Buffer
-			gz := gzip.NewWriter(&compressed)
-			for _, row := range group {
-				require.NoError(t, json.NewEncoder(gz).Encode(row))
-			}
-			require.NoError(t, gz.Close())
-			fullPath := filepath.Join(repoPath, filepath.FromSlash(tableManifestFiles(*table)[j]))
-			require.NoError(t, os.WriteFile(fullPath, compressed.Bytes(), 0o600))
-		}
-		writeManifest(t, repoPath, *manifest)
-		return filepath.Join(repoPath, filepath.FromSlash(file))
+	table := snapshotTable(t, *manifest, "sync_state")
+	file := tableManifestFiles(*table)[0]
+	table.Rows, table.File, table.Files = len(rows), "", []string{file}
+	if legacy {
+		table.File, table.Files = file, nil
 	}
-	t.Fatal("sync_state table missing")
-	return ""
+	groups := [][]map[string]any{rows}
+	if !legacy && len(rows) > 1 {
+		table.Files = append(table.Files, "tables/sync_state/000002.jsonl.gz")
+		groups = [][]map[string]any{rows[:1], rows[1:]}
+	}
+	for j, group := range groups {
+		writeSnapshotShard(t, repoPath, tableManifestFiles(*table)[j], group)
+	}
+	writeManifest(t, repoPath, *manifest)
+	return filepath.Join(repoPath, filepath.FromSlash(file))
+}
+
+func snapshotTable(t *testing.T, manifest Manifest, name string) *TableManifest {
+	t.Helper()
+	for i := range manifest.Tables {
+		if manifest.Tables[i].Name == name {
+			return &manifest.Tables[i]
+		}
+	}
+	t.Fatalf("snapshot missing table %q", name)
+	return nil
+}
+
+func writeSnapshotShard(t *testing.T, repoPath, file string, rows []map[string]any) {
+	t.Helper()
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	enc := json.NewEncoder(gz)
+	for _, row := range rows {
+		require.NoError(t, enc.Encode(row))
+	}
+	require.NoError(t, gz.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(repoPath, filepath.FromSlash(file)), compressed.Bytes(), 0o600))
 }
 
 func historySnapshotRows(t *testing.T, repoPath string, table TableManifest) []map[string]any {
@@ -1474,17 +1341,6 @@ func historySnapshotRows(t *testing.T, repoPath string, table TableManifest) []m
 	return result
 }
 
-func historyArchiveState(t *testing.T, s *store.Store) map[string][]map[string]any {
-	t.Helper()
-	result := map[string][]map[string]any{}
-	for _, table := range append(append([]string{}, SnapshotTables...), "message_fts", "message_event_heads") {
-		rows, err := s.QueryReadOnly(context.Background(), "select * from "+quoteIdent(table)+" order by 1,2")
-		require.NoError(t, err)
-		result[table] = rows
-	}
-	return result
-}
-
 func writeManifest(t *testing.T, repoPath string, manifest Manifest) {
 	t.Helper()
 	body, err := json.MarshalIndent(manifest, "", "  ")
@@ -1493,37 +1349,17 @@ func writeManifest(t *testing.T, repoPath string, manifest Manifest) {
 	require.NoError(t, os.WriteFile(filepath.Join(repoPath, ManifestName), body, 0o600))
 }
 
-func rewriteSnapshotTableRows(t *testing.T, repoPath string, table TableManifest, transform func(map[string]any)) {
+func dropSnapshotColumns(t *testing.T, repoPath string, table *TableManifest, columns ...string) {
 	t.Helper()
-	for _, relative := range tableManifestFiles(table) {
-		filePath := filepath.Join(repoPath, filepath.FromSlash(relative))
-		file, err := os.Open(filePath)
-		require.NoError(t, err)
-		reader, err := gzip.NewReader(file)
-		require.NoError(t, err)
-		decoder := json.NewDecoder(reader)
-		decoder.UseNumber()
-		var rows []map[string]any
-		for {
-			row := map[string]any{}
-			err := decoder.Decode(&row)
-			if err == io.EOF {
-				break
-			}
-			require.NoError(t, err)
-			transform(row)
-			rows = append(rows, row)
-		}
-		require.NoError(t, reader.Close())
-		require.NoError(t, file.Close())
-		var compressed bytes.Buffer
-		writer := gzip.NewWriter(&compressed)
-		encoder := json.NewEncoder(writer)
+	table.Columns = slices.DeleteFunc(table.Columns, func(c string) bool { return slices.Contains(columns, c) })
+	for _, file := range tableManifestFiles(*table) {
+		rows := historySnapshotRows(t, repoPath, TableManifest{File: file})
 		for _, row := range rows {
-			require.NoError(t, encoder.Encode(row))
+			for _, c := range columns {
+				delete(row, c)
+			}
 		}
-		require.NoError(t, writer.Close())
-		require.NoError(t, os.WriteFile(filePath, compressed.Bytes(), 0o600))
+		writeSnapshotShard(t, repoPath, file, rows)
 	}
 }
 
@@ -1567,6 +1403,7 @@ func seedStore(t *testing.T, path string) *store.Store {
 	t.Helper()
 	s, err := store.Open(path)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1613,7 +1450,6 @@ func TestDesktopReadMarkerSnapshotCompatibility(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
 			source := seedStore(t, filepath.Join(dir, "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			for _, marker := range [][3]string{
 				{"read_marker", "C1", "legacy-channel"},
 				{"read_marker", "[\"T1\",\"C1\"]", "legacy-json-looking-channel"},
