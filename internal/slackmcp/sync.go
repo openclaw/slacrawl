@@ -402,15 +402,6 @@ func toMessageWrite(workspaceID string, message MessageRecord, enforceRetention 
 		ReplyCount:      message.ReplyCount,
 		LatestReply:     normalizeTimestamp(message.LatestReply),
 	}}
-	mentions := search.ExtractMentions(message.Text)
-	storedMentions := make([]store.Mention, 0, len(mentions))
-	for _, mention := range mentions {
-		storedMentions = append(storedMentions, store.Mention{
-			Type:        mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: mention.DisplayText,
-		})
-	}
 	stored := store.Message{
 		ChannelID:      message.ChannelID,
 		TS:             message.TS,
@@ -429,7 +420,7 @@ func toMessageWrite(workspaceID string, message MessageRecord, enforceRetention 
 	}
 	return store.MessageWrite{
 		Message:                stored,
-		Mentions:               storedMentions,
+		Mentions:               search.ExtractMentions(message.Text),
 		PreserveHigherPriority: true,
 		EnforceRetention:       enforceRetention,
 	}

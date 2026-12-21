@@ -25,30 +25,22 @@ type StdioOptions struct {
 	ClientVersion   string
 }
 
-type stdioResponse struct {
-	ID     json.RawMessage  `json:"id"`
-	Result *json.RawMessage `json:"result"`
-	Error  *rpcError        `json:"error"`
-}
-
 type stdioResult struct {
-	response stdioResponse
+	response rpcEnvelope
 	err      error
 }
 
 type StdioClient struct {
-	cmd             *exec.Cmd
-	stdin           io.WriteCloser
-	protocolVersion string
-	clientName      string
-	clientVersion   string
-	nextID          atomic.Int64
-	writeMu         sync.Mutex
-	pendingMu       sync.Mutex
-	pending         map[int64]chan stdioResult
-	waitCh          chan error
-	closeOnce       sync.Once
-	waitErr         error
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	identity  clientIdentity
+	nextID    atomic.Int64
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[int64]chan stdioResult
+	waitCh    chan error
+	closeOnce sync.Once
+	waitErr   error
 }
 
 func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
@@ -57,15 +49,6 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if opts.ProtocolVersion == "" {
-		opts.ProtocolVersion = DefaultProtocolVersion
-	}
-	if opts.ClientName == "" {
-		opts.ClientName = "slacrawl"
-	}
-	if opts.ClientVersion == "" {
-		opts.ClientVersion = "dev"
 	}
 	cmd := exec.CommandContext(ctx, opts.Command, opts.Args...)
 	cmd.Env = stdioEnvironment(opts)
@@ -88,9 +71,9 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 		return nil, fmt.Errorf("start MCP stdio command %q: %w", opts.Command, err)
 	}
 	client := &StdioClient{
-		cmd: cmd, stdin: stdin, protocolVersion: opts.ProtocolVersion,
-		clientName: opts.ClientName, clientVersion: opts.ClientVersion,
-		pending: make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
+		cmd: cmd, stdin: stdin,
+		identity: clientIdentity{opts.ProtocolVersion, opts.ClientName, opts.ClientVersion},
+		pending:  make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
 	}
 	go func() { _, _ = io.Copy(io.Discard, stderr) }()
 	readDone := make(chan struct{})
@@ -164,20 +147,7 @@ func stdioEnvironment(opts StdioOptions) []string {
 }
 
 func (c *StdioClient) Initialize(ctx context.Context) error {
-	var result struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": c.protocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": c.clientName, "version": c.clientVersion},
-	}, &result); err != nil {
-		return err
-	}
-	if strings.TrimSpace(result.ProtocolVersion) == "" {
-		return errors.New("MCP initialize response missing protocolVersion")
-	}
-	return c.notify(ctx, "notifications/initialized", map[string]any{})
+	return c.identity.initialize(ctx, c.call, c.notify)
 }
 
 func (c *StdioClient) ListTools(ctx context.Context) ([]Tool, error) {
@@ -206,19 +176,7 @@ func (c *StdioClient) call(ctx context.Context, method string, params any, out a
 		if result.err != nil {
 			return result.err
 		}
-		if result.response.Error != nil {
-			return fmt.Errorf("MCP %s JSON-RPC error %d", method, result.response.Error.Code)
-		}
-		if result.response.Result == nil {
-			return fmt.Errorf("MCP %s response missing result", method)
-		}
-		if out == nil {
-			return nil
-		}
-		if err := json.Unmarshal(*result.response.Result, out); err != nil {
-			return fmt.Errorf("decode MCP %s result: invalid response", method)
-		}
-		return nil
+		return result.response.decode(method, out)
 	}
 }
 
@@ -266,7 +224,7 @@ func (c *StdioClient) write(ctx context.Context, value any) error {
 func (c *StdioClient) readLoop(stdout io.Reader) {
 	decoder := json.NewDecoder(bufio.NewReader(stdout))
 	for {
-		var response stdioResponse
+		var response rpcEnvelope
 		if err := decoder.Decode(&response); err != nil {
 			c.failPending(errors.New("decode MCP stdio JSON-RPC response: invalid or closed response stream"))
 			return

@@ -13,6 +13,7 @@ import (
 	"github.com/openclaw/crawlkit/progress"
 	"github.com/slack-go/slack"
 
+	"github.com/openclaw/slacrawl/internal/search"
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
@@ -191,7 +192,7 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			}
 			batch.Messages = append(batch.Messages, store.MessageWrite{
 				Message:                toStoreMessage(workspaceID, msg, source.sourceName, source.sourceRank, rawMsg.RawPayload, now),
-				Mentions:               toStoreMentions(msg),
+				Mentions:               search.ExtractMentions(msg.Text),
 				EnforceRetention:       enforceRetention,
 				SkipWorkspaceCollision: true,
 			})
@@ -365,7 +366,7 @@ func (c *Client) syncThread(ctx context.Context, st *store.Store, workspaceID st
 			}
 			batch.Messages = append(batch.Messages, store.MessageWrite{
 				Message:                toStoreMessage(workspaceID, msg, source.sourceName, source.sourceRank, rawMsg.RawPayload, now),
-				Mentions:               toStoreMentions(msg),
+				Mentions:               search.ExtractMentions(msg.Text),
 				EnforceRetention:       enforceRetention,
 				SkipWorkspaceCollision: true,
 			})
@@ -555,112 +556,76 @@ func (c *Client) syncChannelsWithSource(ctx context.Context, st *store.Store, wo
 	if len(channels) == 0 {
 		return nil
 	}
-	workerCount := opts.Concurrency
-	if workerCount <= 0 {
-		workerCount = 1
-	}
-	if workerCount > len(channels) {
-		workerCount = len(channels)
-	}
 	tracker := progress.New(c.logger, progress.Options{
 		Name:  "sync",
 		Unit:  "channels",
 		Total: int64(len(channels)),
 		Attrs: []any{"workspace_id", workspaceID, "source", source.sourceName},
 	})
-	if workerCount == 1 {
-		for _, channel := range channels {
-			skip, err := c.skipChannelCollision(ctx, st, workspaceID, channel, now)
-			if err != nil {
-				tracker.Finish(err)
-				return err
-			}
-			if skip {
-				source.threadSkip.RecordOmission()
-				continue
-			}
-			if err := c.syncChannelMessagesWithSource(ctx, st, workspaceID, channel, historyOptions, now, replies, source); err != nil {
-				tracker.Finish(err)
-				return err
-			}
-			tracker.Add(1, "channel_id", channel.ID, "channel_name", channel.Name)
+	syncOne := func(ctx context.Context, channel slack.Channel) error {
+		skip, err := c.skipChannelCollision(ctx, st, workspaceID, channel, now)
+		if err != nil {
+			return err
 		}
-		tracker.Finish(nil)
+		if skip {
+			source.threadSkip.RecordOmission()
+			return nil
+		}
+		if err := c.syncChannelMessagesWithSource(ctx, st, workspaceID, channel, historyOptions, now, replies, source); err != nil {
+			return err
+		}
+		tracker.Add(1, "channel_id", channel.ID, "channel_name", channel.Name)
 		return nil
+	}
+
+	workers := min(opts.Concurrency, len(channels))
+	if workers <= 1 {
+		for _, channel := range channels {
+			if err = syncOne(ctx, channel); err != nil {
+				break
+			}
+		}
+		tracker.Finish(err)
+		return err
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	workCh := make(chan slack.Channel)
-	errCh := make(chan error, 1)
+	work := make(chan slack.Channel)
 	var wg sync.WaitGroup
-	worker := func() {
-		defer wg.Done()
-		for channel := range workCh {
-			skip, err := c.skipChannelCollision(ctx, st, workspaceID, channel, now)
-			if err != nil {
-				select {
-				case errCh <- err:
-				default:
+	var firstFailure sync.Once
+	var workerErr error
+	for range workers {
+		wg.Go(func() {
+			for channel := range work {
+				if err := syncOne(ctx, channel); err != nil {
+					firstFailure.Do(func() {
+						workerErr = err
+						cancel()
+					})
+					return
 				}
-				cancel()
-				return
 			}
-			if skip {
-				source.threadSkip.RecordOmission()
-				continue
-			}
-			if err := c.syncChannelMessagesWithSource(ctx, st, workspaceID, channel, historyOptions, now, replies, source); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-				cancel()
-				return
-			}
-			tracker.Add(1, "channel_id", channel.ID, "channel_name", channel.Name)
-		}
+		})
 	}
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go worker()
-	}
+send:
 	for _, channel := range channels {
 		select {
 		case <-ctx.Done():
-			close(workCh)
-			wg.Wait()
-			select {
-			case err := <-errCh:
-				tracker.Finish(err)
-				return err
-			default:
-				if ctx.Err() != nil {
-					tracker.Finish(ctx.Err())
-					return ctx.Err()
-				}
-				tracker.Finish(nil)
-				return nil
-			}
-		case workCh <- channel:
+			break send
+		case work <- channel:
 		}
 	}
-	close(workCh)
+	close(work)
 	wg.Wait()
 
-	select {
-	case err := <-errCh:
-		tracker.Finish(err)
-		return err
-	default:
-		if ctx.Err() != nil {
-			tracker.Finish(ctx.Err())
-			return ctx.Err()
-		}
-		tracker.Finish(nil)
-		return nil
+	// Caller cancellation can arrive after the final write. Prefer the error
+	// that stopped the workers over cancellation of their siblings.
+	if workerErr == nil {
+		workerErr = ctx.Err()
 	}
+	tracker.Finish(workerErr)
+	return workerErr
 }
 
 func (c *Client) channelSyncPlan(ctx context.Context, st *store.Store, workspaceID string, channels []slack.Channel, opts SyncOptions) ([]slack.Channel, store.APIHistoryOptions, error) {

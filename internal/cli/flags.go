@@ -151,10 +151,10 @@ func normalizeChannelKind(kind string) string {
 	}
 }
 
-func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) ([]string, error) {
+func reorderDirectoryFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	// Keep the original leading options, including --help and -h, so FlagSet
 	// still decides help before it consumes a later value. Only value flags
-	// that follow a positional move forward.
+	// that follow a positional move forward. All registered directory flags take a value.
 	leading := make([]string, 0, len(args))
 	hoisted := make([]string, 0, len(args))
 	positionals := make([]string, 0, len(args))
@@ -173,7 +173,7 @@ func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) ([
 			case "h", "help":
 				sawHelp = true
 			}
-			if valueFlags[flagName(arg)] && !strings.Contains(arg, "=") && i+1 < len(args) {
+			if fs.Lookup(flagName(arg)) != nil && !strings.Contains(arg, "=") && i+1 < len(args) {
 				i++
 				leading = append(leading, args[i])
 			}
@@ -185,7 +185,7 @@ func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) ([
 			continue
 		}
 		name := flagName(arg)
-		if valueFlags[name] {
+		if fs.Lookup(name) != nil {
 			if strings.Contains(arg, "=") {
 				hoisted = append(hoisted, arg)
 				continue

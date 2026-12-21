@@ -10,6 +10,8 @@ import (
 
 	"github.com/openclaw/crawlkit/remote"
 	"github.com/slack-go/slack"
+
+	"github.com/openclaw/slacrawl/internal/search"
 )
 
 // AcquisitionPage retains original JSON alongside the existing SDK mapping.
@@ -151,7 +153,7 @@ func AcquisitionChanges(raw json.RawMessage, workspace, channel, source string, 
 		r := []remote.ChangeValue{text(workspace), text(channel), text(m.TS), text(f.FileID), nullable(f.UserID), nullable(f.Name), nullable(f.Title), nullable(f.Mimetype), nullable(f.Filetype), nullable(f.PrettyType), nullable(f.Mode), integer(f.Size), nullable(f.URLPrivate), nullable(f.URLPrivateDownload), nullable(f.Permalink), boolean(f.IsPublic), nullable(f.PlainText), nullable(f.PreviewPlainText), nullable(f.ContentSHA256), integer(f.ContentSize), nullable(f.FetchedAt), text(fileRaw[f.FileID]), text(now.Format(time.RFC3339Nano)), nullable(""), nullable(""), nullable("")}
 		changes = append(changes, remote.Change{Table: "message_files", Operation: "upsert", Key: []remote.ChangeValue{text(channel), text(m.TS), text(f.FileID)}, Row: r})
 	}
-	for _, mtn := range toStoreMentions(msg) {
+	for _, mtn := range search.ExtractMentions(msg.Text) {
 		changes = append(changes, remote.Change{Table: "message_mentions", Operation: "upsert", Key: []remote.ChangeValue{text(channel), text(m.TS), text(mtn.Type), text(mtn.TargetID)}, Row: []remote.ChangeValue{text(channel), text(m.TS), text(mtn.Type), text(mtn.TargetID), nullable(mtn.DisplayText), nullable(""), nullable(""), nullable(""), text(now.Format(time.RFC3339Nano))}})
 	}
 	return changes, nil

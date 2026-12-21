@@ -488,13 +488,6 @@ func (c *consumer) applyMessage(ctx context.Context, item record) error {
 		Channel: item.ChannelID, Timestamp: item.TS, ThreadTimestamp: threadTS,
 		User: item.UserID, Text: item.Text,
 	}}
-	mentions := search.ExtractMentions(item.Text)
-	storedMentions := make([]store.Mention, 0, len(mentions))
-	for _, mention := range mentions {
-		storedMentions = append(storedMentions, store.Mention{
-			Type: mention.Type, TargetID: mention.TargetID, DisplayText: mention.DisplayText,
-		})
-	}
 	message := store.Message{
 		ChannelID: item.ChannelID, TS: item.TS, WorkspaceID: item.WorkspaceID,
 		UserID: item.UserID, ThreadTS: threadTS, Text: item.Text,
@@ -507,7 +500,7 @@ func (c *consumer) applyMessage(ctx context.Context, item record) error {
 		return fmt.Errorf("read provider message retention for %s: %w", item.ChannelID, err)
 	}
 	c.batch.Messages = append(c.batch.Messages, store.MessageWrite{
-		Message: message, Mentions: storedMentions,
+		Message: message, Mentions: search.ExtractMentions(item.Text),
 		PreserveHigherPriority: true, EnforceRetention: enforceRetention, SkipUnchangedProviderRow: true,
 	})
 	return nil

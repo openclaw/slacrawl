@@ -689,11 +689,7 @@ func reduxMentions(text string) []store.Mention {
 			continue
 		}
 		seen[key] = struct{}{}
-		mentions = append(mentions, store.Mention{
-			Type:        mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: mention.DisplayText,
-		})
+		mentions = append(mentions, mention)
 	}
 	return mentions
 }

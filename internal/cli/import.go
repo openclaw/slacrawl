@@ -467,16 +467,6 @@ func toStoreMessage(workspaceID, channelID string, raw map[string]any, now time.
 	message.Files = slackFilesFromRaw(raw["files"])
 	normalizedText := search.NormalizeMessageWithRawPayload(message, []any{raw["blocks"], raw["attachments"]})
 
-	rawMentions := search.ExtractMentions(text)
-	mentions := make([]store.Mention, 0, len(rawMentions))
-	for _, mention := range rawMentions {
-		mentions = append(mentions, store.Mention{
-			Type:        mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: mention.DisplayText,
-		})
-	}
-
 	return store.Message{
 		ChannelID:      channelID,
 		TS:             ts,
@@ -496,8 +486,8 @@ func toStoreMessage(workspaceID, channelID string, raw map[string]any, now time.
 		SourceName:     slackExportSourceName,
 		RawJSON:        store.MarshalRaw(raw),
 		UpdatedAt:      now,
-		Files:          toStoreFilesFromSlack(workspaceID, message, now),
-	}, mentions, true
+		Files:          slackapi.ToStoreFiles(workspaceID, message, now),
+	}, search.ExtractMentions(text), true
 }
 
 func slackFilesFromRaw(value any) []slack.File {
@@ -511,42 +501,6 @@ func slackFilesFromRaw(value any) []slack.File {
 	var files []slack.File
 	if err := json.Unmarshal(body, &files); err != nil {
 		return nil
-	}
-	return files
-}
-
-func toStoreFilesFromSlack(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
-	files := make([]store.MessageFile, 0, len(msg.Files))
-	for _, file := range msg.Files {
-		if file.ID == "" {
-			continue
-		}
-		userID := file.User
-		if userID == "" {
-			userID = msg.User
-		}
-		files = append(files, store.MessageFile{
-			WorkspaceID:        workspaceID,
-			ChannelID:          msg.Channel,
-			TS:                 msg.Timestamp,
-			FileID:             file.ID,
-			UserID:             userID,
-			Name:               file.Name,
-			Title:              file.Title,
-			Mimetype:           file.Mimetype,
-			Filetype:           file.Filetype,
-			PrettyType:         file.PrettyType,
-			Mode:               file.Mode,
-			Size:               int64(file.Size),
-			URLPrivate:         file.URLPrivate,
-			URLPrivateDownload: file.URLPrivateDownload,
-			Permalink:          file.Permalink,
-			IsPublic:           file.IsPublic,
-			PlainText:          file.PlainText,
-			PreviewPlainText:   file.PreviewPlainText,
-			RawJSON:            store.MarshalRaw(file),
-			UpdatedAt:          now,
-		})
 	}
 	return files
 }

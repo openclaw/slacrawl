@@ -1,6 +1,7 @@
 package slackapi
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -11,9 +12,9 @@ import (
 
 func toStoreChannel(workspaceID string, channel slack.Channel, now time.Time) store.Channel {
 	kind := "public_channel"
-	switch dmChannelKind(channel) {
+	switch dm := dmChannelKind(channel); dm {
 	case "im", "mpim":
-		kind = dmChannelKind(channel)
+		kind = dm
 	case "":
 		if channel.IsPrivate {
 			kind = "private_channel"
@@ -80,11 +81,13 @@ func toStoreMessage(workspaceID string, msg slack.Message, sourceName string, so
 		SourceName:     sourceName,
 		RawJSON:        store.MarshalRaw(msg),
 		UpdatedAt:      now,
-		Files:          toStoreFiles(workspaceID, msg, now),
+		Files:          ToStoreFiles(workspaceID, msg, now),
 	}
 }
 
-func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
+// ToStoreFiles returns a non-nil slice even when Slack removed all files.
+// A nil slice would tell the store to preserve the existing file records.
+func ToStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
 	files := make([]store.MessageFile, 0, len(msg.Files))
 	for _, file := range msg.Files {
 		if file.ID == "" {
@@ -95,7 +98,7 @@ func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.
 			ChannelID:          msg.Channel,
 			TS:                 msg.Timestamp,
 			FileID:             file.ID,
-			UserID:             firstNonEmpty(file.User, msg.User),
+			UserID:             cmp.Or(file.User, msg.User),
 			Name:               file.Name,
 			Title:              file.Title,
 			Mimetype:           file.Mimetype,
@@ -114,26 +117,4 @@ func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.
 		})
 	}
 	return files
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func toStoreMentions(msg slack.Message) []store.Mention {
-	raw := search.ExtractMentions(msg.Text)
-	mentions := make([]store.Mention, 0, len(raw))
-	for _, mention := range raw {
-		mentions = append(mentions, store.Mention{
-			Type:        mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: mention.DisplayText,
-		})
-	}
-	return mentions
 }
