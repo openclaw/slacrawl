@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 
 	crawlstore "github.com/openclaw/crawlkit/store"
@@ -54,38 +53,23 @@ func readStatus(ctx context.Context, dbtx storedb.DBTX, includeFacts bool) (Stat
 	if err != nil {
 		return Status{}, APIThreadCoverageFacts{}, err
 	}
-	status := Status{NativeChanges: feed}
-	countWorkspaces, err := q.CountWorkspaces(ctx)
+	counts, err := q.ArchiveCounts(ctx)
 	if err != nil {
 		return Status{}, APIThreadCoverageFacts{}, err
 	}
-	countChannels, err := q.CountChannels(ctx)
-	if err != nil {
-		return Status{}, APIThreadCoverageFacts{}, err
+	status := Status{
+		NativeChanges: feed,
+		Workspaces:    int(counts.Workspaces),
+		Channels:      int(counts.Channels),
+		Users:         int(counts.Users),
+		Messages:      int(counts.Messages),
 	}
-	countUsers, err := q.CountUsers(ctx)
-	if err != nil {
-		return Status{}, APIThreadCoverageFacts{}, err
-	}
-	countMessages, err := q.CountMessages(ctx)
-	if err != nil {
-		return Status{}, APIThreadCoverageFacts{}, err
-	}
-	status.Workspaces = int(countWorkspaces)
-	status.Channels = int(countChannels)
-	status.Users = int(countUsers)
-	status.Messages = int(countMessages)
 
 	lastSync, err := q.LastSyncAt(ctx)
 	if err != nil {
 		return Status{}, APIThreadCoverageFacts{}, err
 	}
-	if lastSync != "" {
-		parsed, err := time.Parse(time.RFC3339, lastSync)
-		if err == nil {
-			status.LastSyncAt = parsed
-		}
-	}
+	status.LastSyncAt = parseDBTime(lastSync)
 
 	status.ThreadState = "partial"
 	threadState, err := q.ThreadCoverageState(ctx)
@@ -276,44 +260,26 @@ func (s *Store) hydrateThreadContext(ctx context.Context, rows []MessageRow, lim
 	if len(rows) == 0 {
 		return rows, nil
 	}
-	type threadRef struct {
-		workspaceID string
-		channelID   string
-		threadTS    string
-	}
-	refs := make([]threadRef, 0)
-	seenRefs := map[string]struct{}{}
+	seen := make(map[string]bool)
+	var clauses []string
+	var args []any
 	for _, row := range rows {
 		threadTS := slackThreadRootTS(row)
 		if threadTS == "" {
 			continue
 		}
 		key := row.WorkspaceID + "\x00" + row.ChannelID + "\x00" + threadTS
-		if _, ok := seenRefs[key]; ok {
+		if seen[key] {
 			continue
 		}
-		seenRefs[key] = struct{}{}
-		refs = append(refs, threadRef{workspaceID: row.WorkspaceID, channelID: row.ChannelID, threadTS: threadTS})
+		seen[key] = true
+		clauses = append(clauses, `(m.workspace_id = ? and m.channel_id = ? and (m.ts = ? or m.thread_ts = ?))`)
+		args = append(args, row.WorkspaceID, row.ChannelID, threadTS, threadTS)
 	}
-	if len(refs) == 0 {
+	if len(clauses) == 0 {
 		return rows, nil
 	}
-	clauses := make([]string, 0, len(refs))
-	args := make([]any, 0, len(refs)*4+1)
-	for _, ref := range refs {
-		clauses = append(clauses, `(m.workspace_id = ? and m.channel_id = ? and (m.ts = ? or m.thread_ts = ?))`)
-		args = append(args, ref.workspaceID, ref.channelID, ref.threadTS, ref.threadTS)
-	}
-	contextLimit := limit * 5
-	if contextLimit < len(rows) {
-		contextLimit = len(rows)
-	}
-	if contextLimit < 200 {
-		contextLimit = 200
-	}
-	if contextLimit > 2000 {
-		contextLimit = 2000
-	}
+	contextLimit := min(2000, max(200, len(rows), limit*5))
 	query := `
 select ` + messageRowSelect + `
 from messages m

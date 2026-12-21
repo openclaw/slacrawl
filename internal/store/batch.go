@@ -3,12 +3,14 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/store/storedb"
 )
 
+// ApplyWriteBatch commits archive records and their sync cursor together.
 func (s *Store) ApplyWriteBatch(ctx context.Context, batch WriteBatch) (WriteBatchResult, error) {
 	// BEGIN IMMEDIATE keeps the batched exact-state preflight and subsequent
 	// sequential writes in one serialized writer snapshot.
@@ -346,15 +348,7 @@ func providerMentionsEqual(actual map[providerMentionIdentity]string, expected [
 	for _, mention := range expected {
 		expectedByID[providerMentionIdentity{mentionType: mention.Type, targetID: mention.TargetID}] = mention.DisplayText
 	}
-	if len(actual) != len(expectedByID) {
-		return false
-	}
-	for key, displayText := range expectedByID {
-		if actualDisplayText, ok := actual[key]; !ok || actualDisplayText != displayText {
-			return false
-		}
-	}
-	return true
+	return maps.Equal(actual, expectedByID)
 }
 
 func providerMessageKeyPredicate(keys []providerMessageIdentity) (string, []any) {

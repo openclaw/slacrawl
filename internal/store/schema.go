@@ -327,6 +327,9 @@ func readSchemaVersion(db *sql.DB) (int, error) {
 	if err := db.QueryRow(`pragma user_version`).Scan(&version); err != nil {
 		return 0, fmt.Errorf("read sqlite schema version: %w", err)
 	}
+	if version > schemaVersion {
+		return 0, fmt.Errorf("database schema version %d is newer than this slacrawl build supports (%d)", version, schemaVersion)
+	}
 	return version, nil
 }
 
@@ -415,38 +418,29 @@ func migrateSchema(db *sql.DB, currentVersion int) error {
 }
 
 func migrateTombstonesV6(tx *sql.Tx) error {
-	for _, column := range []struct {
-		table string
-		name  string
-	}{
-		{"message_files", "deleted_at"},
-		{"message_files", "deletion_source"},
-		{"message_files", "deletion_reason"},
-		{"message_mentions", "deleted_at"},
-		{"message_mentions", "deletion_source"},
-		{"message_mentions", "deletion_reason"},
-		{"message_mentions", "updated_at"},
-	} {
-		exists, err := schemaColumnExists(tx, column.table, column.name)
+	for _, table := range []string{"message_files", "message_mentions"} {
+		columns, err := schemaColumns(tx, table)
 		if err != nil {
 			return err
 		}
-		if exists {
-			continue
+		for _, name := range []string{"deleted_at", "deletion_source", "deletion_reason"} {
+			if !columns[name] {
+				if _, err := tx.Exec("alter table " + table + " add column " + name + " text"); err != nil { //nolint:gosec // Fixed migration identifiers.
+					return err
+				}
+			}
 		}
-		definition := " text"
-		if column.name == "updated_at" {
-			definition = " text not null default ''"
-		}
-		if _, err := tx.Exec("alter table " + column.table + " add column " + column.name + definition); err != nil { //nolint:gosec // Fixed migration identifiers.
-			return err
+		if table == "message_mentions" && !columns["updated_at"] {
+			if _, err := tx.Exec(`alter table message_mentions add column updated_at text not null default ''`); err != nil {
+				return err
+			}
 		}
 	}
-	eventKeyExists, err := schemaColumnExists(tx, "message_events", "event_key")
+	columns, err := schemaColumns(tx, "message_events")
 	if err != nil {
 		return err
 	}
-	if !eventKeyExists {
+	if !columns["event_key"] {
 		if _, err := tx.Exec(`alter table message_events add column event_key text`); err != nil {
 			return err
 		}
@@ -509,45 +503,33 @@ where updated_at = '';
 	if err := BackfillDeletedSubordinates(context.Background(), tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`delete from message_fts;` + rebuildMessageFTSRowsSQL + `;
-delete from sync_state
-where source_name = '` + searchIndexMaintenanceSource + `'
-  and entity_type = '` + searchIndexMaintenanceEntityType + `'
-  and entity_id = '` + searchIndexMaintenanceEntityID + `';
-`); err != nil {
+	if err := rebuildSearchIndexesInTransaction(context.Background(), tx); err != nil {
 		return err
 	}
 	_, err = tx.Exec(schemaV6EventMigration)
 	return err
 }
 
-func schemaColumnExists(q schemaQueryer, table, column string) (bool, error) {
-	rows, err := q.QueryContext(context.Background(), fmt.Sprintf("pragma table_info(%s)", table))
+func schemaColumns(tx *sql.Tx, table string) (map[string]bool, error) {
+	rows, err := tx.Query("pragma table_info(" + table + ")") //nolint:gosec // Fixed migration table names.
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer rows.Close()
+	columns := map[string]bool{}
 	for rows.Next() {
-		var cid int
+		var cid, notNull, pk int
 		var name, typ string
-		var notNull int
 		var defaultValue any
-		var pk int
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
-			return false, err
+			return nil, err
 		}
-		if name == column {
-			return true, nil
-		}
+		columns[name] = true
 	}
-	return false, rows.Err()
+	return columns, rows.Err()
 }
 
-type schemaQueryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-func validateCurrentSchema(q schemaQueryer) error {
+func validateCurrentSchema(tx *sql.Tx) error {
 	required := map[string][]string{
 		"workspaces":          {"id", "name", "domain", "enterprise_id", "raw_json", "updated_at"},
 		"channels":            {"id", "workspace_id", "name", "kind", "topic", "purpose", "is_private", "is_archived", "is_shared", "is_general", "raw_json", "updated_at"},
@@ -561,42 +543,18 @@ func validateCurrentSchema(q schemaQueryer) error {
 		"embedding_jobs":      {"id", "channel_id", "ts", "state", "created_at"},
 		"message_fts":         {"message_key", "content"},
 	}
-	for table, columns := range required {
-		if err := requireSchemaColumns(q, table, columns); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func requireSchemaColumns(q schemaQueryer, table string, required []string) error {
-	rows, err := q.QueryContext(context.Background(), fmt.Sprintf("pragma table_info(%s)", table))
-	if err != nil {
-		return fmt.Errorf("inspect sqlite table %s: %w", table, err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	columns := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notNull int
-		var defaultValue any
-		var pk int
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+	for table, names := range required {
+		columns, err := schemaColumns(tx, table)
+		if err != nil {
 			return fmt.Errorf("inspect sqlite table %s: %w", table, err)
 		}
-		columns[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect sqlite table %s: %w", table, err)
-	}
-	if len(columns) == 0 {
-		return fmt.Errorf("sqlite schema missing table %s", table)
-	}
-	for _, column := range required {
-		if !columns[column] {
-			return fmt.Errorf("sqlite schema table %s missing column %s", table, column)
+		if len(columns) == 0 {
+			return fmt.Errorf("sqlite schema missing table %s", table)
+		}
+		for _, name := range names {
+			if !columns[name] {
+				return fmt.Errorf("sqlite schema table %s missing column %s", table, name)
+			}
 		}
 	}
 	return nil
