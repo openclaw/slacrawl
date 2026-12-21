@@ -242,13 +242,12 @@ func (c *Client) referenceThreadMessages(ctx context.Context, tools toolset, wor
 	result := threadPage{coverage: response.coverage()}
 	for i, message := range response.Messages {
 		record := referenceMessageRecord(channelID, message)
-		if message.TS == threadTS || i == 0 && result.Parent == nil {
+		if message.TS == threadTS || i == 0 {
 			if message.TS != threadTS {
 				return threadPage{}, errors.New("MCP thread parent does not match requested conversation and timestamp")
 			}
 			record.ThreadTS = ""
-			copy := record
-			result.Parent = &copy
+			result.Parent = &record
 			continue
 		}
 		record.ThreadTS = threadTS

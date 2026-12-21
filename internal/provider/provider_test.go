@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -245,14 +247,29 @@ func TestApplyMessagePreservesUncataloguedUserID(t *testing.T) {
 	require.Equal(t, "later profile", profile[0]["name"])
 }
 
-func TestProviderHelperProcess(t *testing.T) {
-	separator := -1
-	for i, arg := range os.Args {
-		if arg == "--" {
-			separator = i
-			break
-		}
+func TestCompletionCountsStayFlatInSummary(t *testing.T) {
+	c := consumer{store: openTestStore(t)}
+	stream := strings.NewReader(`{"type":"hello","protocol":"slacrawl-provider-v1"}
+		{"type":"done","records":0,"skipped_users":2,"rounded_threads":4,"unresolved_thread_messages":6}`)
+	require.NoError(t, c.consume(t.Context(), stream))
+	body, err := json.Marshal(c.summary)
+	require.NoError(t, err)
+	require.Equal(t, `{"name":"","workspace_id":"","records":0,"workspaces":0,"channels":0,"users":0,"messages":0,"messages_written":0,"checkpoints":0,"skipped_users":2,"rounded_threads":4,"unresolved_thread_messages":6}`, string(body))
+}
+
+func TestCappedBufferRetainsStderrTail(t *testing.T) {
+	var buf cappedBuffer
+	full := strings.Repeat("a", 64<<10)
+	for _, chunk := range []string{"prefix", full, "end"} {
+		n, err := buf.Write([]byte(chunk))
+		require.NoError(t, err)
+		require.Equal(t, len(chunk), n)
 	}
+	require.Equal(t, full[3:]+"end", buf.String())
+}
+
+func TestProviderHelperProcess(t *testing.T) {
+	separator := slices.Index(os.Args, "--")
 	if separator < 0 || len(os.Args) <= separator+2 {
 		return
 	}
@@ -263,10 +280,12 @@ func TestProviderHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	data, _ := json.Marshal(sent)
-	_ = os.WriteFile(requestPath, data, 0o600)
+	data, err := json.Marshal(sent)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(requestPath, data, 0o600))
+	encoder := json.NewEncoder(os.Stdout)
 	emit := func(value any) {
-		_ = json.NewEncoder(os.Stdout).Encode(value)
+		require.NoError(t, encoder.Encode(value))
 	}
 	emit(map[string]any{"type": "hello", "protocol": ProtocolVersion, "provider": "fixture-cache"})
 	switch mode {

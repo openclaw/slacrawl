@@ -108,7 +108,6 @@ func RunWithTokens(ctx context.Context, cfg config.Config, st *store.Store, opts
 			Since:           opts.Since,
 			Full:            opts.Full,
 			LatestOnly:      opts.LatestOnly,
-			Logger:          opts.Logger,
 			Config:          cfg.Slack.MCP,
 		})
 		summary.MCP = &mcpSummary
