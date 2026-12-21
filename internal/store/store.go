@@ -27,61 +27,55 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db := base.DB()
-	currentVersion, err := readSchemaVersion(db)
-	if err != nil {
+	if err := prepareArchive(db); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if currentVersion > schemaVersion {
-		_ = base.Close()
-		return nil, fmt.Errorf("database schema version %d is newer than this slacrawl build supports (%d)", currentVersion, schemaVersion)
+	return &Store{db: db, q: storedb.New(db), ftsRowIDAligned: true}, nil
+}
+
+func prepareArchive(db *sql.DB) error {
+	currentVersion, err := readSchemaVersion(db)
+	if err != nil {
+		return err
 	}
 	if currentVersion == 0 {
 		empty, err := storeSchemaEmpty(db)
 		if err != nil {
-			_ = base.Close()
-			return nil, err
+			return err
 		}
 		if !empty {
 			currentVersion = 1
 		}
 	}
-	if currentVersion == 0 {
-		if err := createSchema(db); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
-	} else if currentVersion < schemaVersion {
-		if err := migrateSchema(db, currentVersion); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
-	} else {
-		if _, err := db.Exec(schema); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
+	switch {
+	case currentVersion == 0:
+		err = createSchema(db)
+	case currentVersion < schemaVersion:
+		err = migrateSchema(db, currentVersion)
+	default:
+		_, err = db.Exec(schema)
+	}
+	if err != nil {
+		return err
 	}
 	if err := initializeNativeChanges(db, currentVersion == 0); err != nil {
-		_ = base.Close()
-		return nil, err
+		return err
 	}
-	if err := repairPendingSearchIndex(context.Background(), db); err != nil {
-		_ = base.Close()
-		return nil, err
+	ctx := context.Background()
+	if err := repairPendingSearchIndex(ctx, db); err != nil {
+		return err
 	}
-	aligned, err := searchIndexRowsAligned(context.Background(), db)
+	aligned, err := searchIndexRowsAligned(ctx, db)
 	if err != nil {
-		_ = base.Close()
-		return nil, err
+		return err
 	}
 	if !aligned {
-		if err := rebuildSearchIndexes(context.Background(), db); err != nil {
-			_ = base.Close()
-			return nil, fmt.Errorf("align search index rows: %w", err)
+		if err := rebuildSearchIndexes(ctx, db); err != nil {
+			return fmt.Errorf("align search index rows: %w", err)
 		}
 	}
-	return &Store{db: db, q: storedb.New(db), ftsRowIDAligned: true}, nil
+	return nil
 }
 
 func createSchema(db *sql.DB) error {
@@ -111,10 +105,6 @@ func OpenReadOnly(path string) (*Store, error) {
 	if err != nil {
 		_ = base.Close()
 		return nil, err
-	}
-	if currentVersion > schemaVersion {
-		_ = base.Close()
-		return nil, fmt.Errorf("database schema version %d is newer than this slacrawl build supports (%d)", currentVersion, schemaVersion)
 	}
 	aligned := false
 	if currentVersion >= 6 {
@@ -195,7 +185,7 @@ func (s *Store) UpsertChannel(ctx context.Context, channel Channel) error {
 		return err
 	}
 	if rows == 0 {
-		existing, err := s.getChannelWorkspaceKind(ctx, channel.ID)
+		existing, err := getChannelWorkspaceKind(ctx, s.db, channel.ID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("channel %q upsert affected no rows", channel.ID)
@@ -254,10 +244,6 @@ on conflict(id) do nothing
 type channelWorkspaceKind struct {
 	WorkspaceID string
 	Kind        string
-}
-
-func (s *Store) getChannelWorkspaceKind(ctx context.Context, channelID string) (channelWorkspaceKind, error) {
-	return getChannelWorkspaceKind(ctx, s.db, channelID)
 }
 
 func getChannelWorkspaceKind(ctx context.Context, q queryRower, channelID string) (channelWorkspaceKind, error) {
@@ -357,9 +343,6 @@ where users.workspace_id = excluded.workspace_id
 	return nil
 }
 
-// ApplyWriteBatch commits normalized archive records and their sync cursor as
-// one unit. Message writes share the single-message priority, retention, FTS,
-// file, mention, and event path.
 func MarshalRaw(v any) string {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -384,16 +367,11 @@ func formatDBTime(value time.Time) string {
 }
 
 func parseDBTime(value string) time.Time {
-	if value == "" {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
 		return time.Time{}
 	}
-	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return parsed
-	}
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed
-	}
-	return time.Time{}
+	return parsed
 }
 
 func slackTSFromTime(value time.Time) string {

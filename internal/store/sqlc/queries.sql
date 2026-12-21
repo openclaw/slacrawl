@@ -129,9 +129,6 @@ select file_id, coalesce(media_path, '') as media_path,
 from message_files
 where channel_id = ? and ts = ?;
 
--- name: DeleteMessageFiles :exec
-delete from message_files where channel_id = ? and ts = ?;
-
 -- name: InsertMessageFile :exec
 insert into message_files (
   workspace_id, channel_id, ts, file_id, user_id, name, title, mimetype, filetype,
@@ -229,10 +226,6 @@ on conflict(source_name, entity_type, entity_id) do update set
 delete from sync_state
 where source_name = ? and entity_type = ? and entity_id = ?;
 
--- name: DeleteSyncStateByType :exec
-delete from sync_state
-where source_name = ? and entity_type = ?;
-
 -- name: DeleteAPIThreadSkipsIfNoPending :exec
 delete from sync_state
 where sync_state.source_name = 'api-user'
@@ -251,17 +244,12 @@ select count(*)
 from sync_state
 where source_name = ? and entity_type = ?;
 
--- name: CountWorkspaces :one
-select count(*) from workspaces;
-
--- name: CountChannels :one
-select count(*) from channels;
-
--- name: CountUsers :one
-select count(*) from users;
-
--- name: CountMessages :one
-select count(*) from messages;
+-- name: ArchiveCounts :one
+select
+  (select count(*) from workspaces) as workspaces,
+  (select count(*) from channels) as channels,
+  (select count(*) from users) as users,
+  (select count(*) from messages) as messages;
 
 -- name: LastSyncAt :one
 select cast(coalesce(max(updated_at), '') as text) as updated_at
@@ -272,66 +260,6 @@ where source_name not in ('doctor', 'retention')
 
 -- name: ThreadCoverageState :one
 select value from sync_state where source_name = 'doctor' and entity_type = 'threads' and entity_id = 'coverage';
-
--- name: ListMessagesAll :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspace :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = sqlc.arg(channel_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and channel_id = sqlc.arg(channel_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = sqlc.arg(channel_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and channel_id = sqlc.arg(channel_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
 
 -- name: ListMentions :many
 select m.workspace_id, mm.channel_id, mm.ts, mm.mention_type, mm.target_id, coalesce(mm.display_text, '') as display_text

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -210,14 +209,14 @@ func TestApplyWriteBatchHonorsPerMessageRetention(t *testing.T) {
 }
 
 func TestWriteMessageFTSRequiresCanonicalMessageRow(t *testing.T) {
-	ctx := context.Background()
-	writer := &recordingFTSWriter{rows: 1}
-	require.NoError(t, writeMessageFTS(ctx, writer, "C1", "1.000001", "new"))
-	require.Equal(t, []string{upsertMessageFTSRowSQL}, writer.queries)
-	require.Equal(t, [][]any{{"new", "C1", "1.000001"}}, writer.args)
-
-	writer.rows = 0
-	require.ErrorContains(t, writeMessageFTS(ctx, writer, "C2", "2.000002", "missing"), "affected 0 rows")
+	st := openBatchTestStore(t)
+	ctx := t.Context()
+	msg := batchMessage("C1", "1.000001", "T1", "old", time.Now())
+	require.NoError(t, st.UpsertMessage(ctx, msg, nil))
+	require.NoError(t, writeMessageFTS(ctx, st.DB(), msg.ChannelID, msg.TS, "new"))
+	assertBatchFTSContent(t, st, "C1|1.000001", "new")
+	require.ErrorContains(t, writeMessageFTS(ctx, st.DB(), "C2", "2.000002", "missing"), "affected 0 rows")
+	requireMessageFTSParity(t, st)
 }
 
 func TestApplyWriteBatchFTSInsertAndUpdateParity(t *testing.T) {
@@ -358,23 +357,6 @@ end;
 	assertBatchFTSContent(t, st, "C1|2000.000001", "duplicate-second")
 	requireMessageFTSParity(t, st)
 }
-
-type recordingFTSWriter struct {
-	rows    int64
-	queries []string
-	args    [][]any
-}
-
-func (w *recordingFTSWriter) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
-	w.queries = append(w.queries, query)
-	w.args = append(w.args, args)
-	return recordingSQLResult(w.rows), nil
-}
-
-type recordingSQLResult int64
-
-func (r recordingSQLResult) LastInsertId() (int64, error) { return 0, nil }
-func (r recordingSQLResult) RowsAffected() (int64, error) { return int64(r), nil }
 
 func openBatchTestStore(t *testing.T) *Store {
 	t.Helper()

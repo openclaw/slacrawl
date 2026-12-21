@@ -1,4 +1,4 @@
--- Compile-time schema for sqlc. Runtime schema in internal/store/store.go remains authoritative.
+-- Compile-time schema for sqlc. Runtime schema in internal/store/schema.go remains authoritative.
 create table workspaces (
   id text primary key,
   name text not null,

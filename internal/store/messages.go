@@ -49,6 +49,29 @@ func (s *Store) upsertMessage(ctx context.Context, message Message, mentions []M
 	return written, nil
 }
 
+func messageParams(message Message) storedb.UpsertMessageParams {
+	return storedb.UpsertMessageParams{
+		ChannelID:      message.ChannelID,
+		Ts:             message.TS,
+		WorkspaceID:    message.WorkspaceID,
+		UserID:         dbText(message.UserID),
+		Subtype:        dbText(message.Subtype),
+		ClientMsgID:    dbText(message.ClientMsgID),
+		ThreadTs:       dbText(message.ThreadTS),
+		ParentUserID:   dbText(message.ParentUserID),
+		Text:           message.Text,
+		NormalizedText: message.NormalizedText,
+		ReplyCount:     int64(message.ReplyCount),
+		LatestReply:    dbText(message.LatestReply),
+		EditedTs:       dbText(message.EditedTS),
+		DeletedTs:      dbText(message.DeletedTS),
+		SourceRank:     int64(message.SourceRank),
+		SourceName:     message.SourceName,
+		RawJson:        message.RawJSON,
+		UpdatedAt:      formatDBTime(message.UpdatedAt),
+	}
+}
+
 func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *storedb.Queries, message Message, mentions []Mention, preserveHigherPriority, enforceRetention bool) (bool, error) {
 	key := messageKey(message.ChannelID, message.TS)
 	if enforceRetention {
@@ -60,14 +83,7 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 			return false, nil
 		}
 	}
-	params := storedb.UpsertMessageParams{
-		ChannelID: message.ChannelID, Ts: message.TS, WorkspaceID: message.WorkspaceID,
-		UserID: dbText(message.UserID), Subtype: dbText(message.Subtype), ClientMsgID: dbText(message.ClientMsgID),
-		ThreadTs: dbText(message.ThreadTS), ParentUserID: dbText(message.ParentUserID), Text: message.Text,
-		NormalizedText: message.NormalizedText, ReplyCount: int64(message.ReplyCount), LatestReply: dbText(message.LatestReply),
-		EditedTs: dbText(message.EditedTS), DeletedTs: dbText(message.DeletedTS), SourceRank: int64(message.SourceRank),
-		SourceName: message.SourceName, RawJson: message.RawJSON, UpdatedAt: formatDBTime(message.UpdatedAt),
-	}
+	params := messageParams(message)
 	var rows int64
 	var err error
 	if preserveHigherPriority {
@@ -151,11 +167,7 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 	return true, nil
 }
 
-type messageFTSWriter interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func writeMessageFTS(ctx context.Context, writer messageFTSWriter, channelID, ts, content string) error {
+func writeMessageFTS(ctx context.Context, writer storedb.DBTX, channelID, ts, content string) error {
 	result, err := writer.ExecContext(ctx, upsertMessageFTSRowSQL, content, channelID, ts)
 	if err != nil {
 		return err
@@ -267,54 +279,32 @@ func (s *Store) markMessageDeleted(ctx context.Context, message Message, mention
 	if err != nil {
 		return false, err
 	}
-	switch rows {
-	case 0:
-		rows, err := qtx.UpsertMessage(ctx, storedb.UpsertMessageParams{
-			ChannelID:      message.ChannelID,
-			Ts:             message.TS,
-			WorkspaceID:    message.WorkspaceID,
-			UserID:         dbText(message.UserID),
-			Subtype:        dbText(message.Subtype),
-			ClientMsgID:    dbText(message.ClientMsgID),
-			ThreadTs:       dbText(message.ThreadTS),
-			ParentUserID:   dbText(message.ParentUserID),
-			Text:           message.Text,
-			NormalizedText: message.NormalizedText,
-			ReplyCount:     int64(message.ReplyCount),
-			LatestReply:    dbText(message.LatestReply),
-			EditedTs:       dbText(message.EditedTS),
-			DeletedTs:      dbText(message.DeletedTS),
-			SourceRank:     int64(message.SourceRank),
-			SourceName:     message.SourceName,
-			RawJson:        message.RawJSON,
-			UpdatedAt:      updatedAt,
-		})
+	searchMessage := message
+	searchMessage.Files = nil
+	missing := rows == 0
+	if missing {
+		inserted, err := qtx.UpsertMessage(ctx, messageParams(message))
 		if err != nil {
 			return false, err
 		}
-		if rows == 0 {
+		if inserted == 0 {
 			if err := rejectMessageWorkspaceCollision(ctx, qtx, message); err != nil {
 				return false, err
 			}
 			return false, fmt.Errorf("message %q upsert affected no rows", key)
 		}
-		searchMessage := message
-		searchMessage.Files = nil
-		if err := writeMessageFTS(ctx, dbtx, message.ChannelID, message.TS, messageSearchContent(searchMessage)); err != nil {
-			return false, err
-		}
-		if err := replaceMessageMentions(ctx, qtx, message, mentions); err != nil {
-			return false, err
-		}
-	default:
+	} else {
 		normalizedText, err := qtx.GetMessageSearchText(ctx, storedb.GetMessageSearchTextParams{ChannelID: message.ChannelID, Ts: message.TS})
 		if err != nil {
 			return false, err
 		}
-		searchMessage := message
 		searchMessage.NormalizedText = normalizedText
-		searchMessage.Files = nil
-		if err := writeMessageFTS(ctx, dbtx, message.ChannelID, message.TS, messageSearchContent(searchMessage)); err != nil {
+	}
+	if err := writeMessageFTS(ctx, dbtx, message.ChannelID, message.TS, messageSearchContent(searchMessage)); err != nil {
+		return false, err
+	}
+	if missing {
+		if err := replaceMessageMentions(ctx, qtx, message, mentions); err != nil {
 			return false, err
 		}
 	}
@@ -645,15 +635,11 @@ func messageSearchContent(message Message) string {
 	for _, file := range message.Files {
 		parts = append(parts, file.Name, file.Title, file.PlainText, file.PreviewPlainText)
 	}
-	return strings.Join(filterNonEmpty(parts), " ")
-}
-
-func filterNonEmpty(parts []string) []string {
-	filtered := make([]string, 0, len(parts))
+	filtered := parts[:0]
 	for _, part := range parts {
-		if strings.TrimSpace(part) != "" {
-			filtered = append(filtered, strings.TrimSpace(part))
+		if value := strings.TrimSpace(part); value != "" {
+			filtered = append(filtered, value)
 		}
 	}
-	return filtered
+	return strings.Join(filtered, " ")
 }

@@ -188,16 +188,7 @@ order by m.ts
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var roots []ThreadRoot
-	for rows.Next() {
-		var root ThreadRoot
-		if err := rows.Scan(&root.ChannelID, &root.TS); err != nil {
-			return nil, err
-		}
-		roots = append(roots, root)
-	}
-	return roots, rows.Err()
+	return scanThreadRoots(rows)
 }
 
 // returnedThreadRoots restricts sliced-sync discovery to identities actually
@@ -224,6 +215,10 @@ order by m.ts`, string(keys), workspaceID, channelID, string(hints))
 	if err != nil {
 		return nil, err
 	}
+	return scanThreadRoots(rows)
+}
+
+func scanThreadRoots(rows *sql.Rows) ([]ThreadRoot, error) {
 	defer func() { _ = rows.Close() }()
 	var roots []ThreadRoot
 	for rows.Next() {
@@ -261,15 +256,11 @@ func (s *Store) SetChannelArchived(ctx context.Context, workspaceID, channelID s
 }
 
 func (s *Store) GetSyncState(ctx context.Context, source, entityType, entityID string) (string, error) {
-	value, err := s.q.GetSyncState(ctx, storedb.GetSyncStateParams{
+	return s.q.GetSyncState(ctx, storedb.GetSyncStateParams{
 		SourceName: source,
 		EntityType: entityType,
 		EntityID:   entityID,
 	})
-	if err != nil {
-		return "", err
-	}
-	return value, nil
 }
 
 func (s *Store) ListSyncState(ctx context.Context, source, entityType string, limit int) ([]SyncStateRow, error) {
