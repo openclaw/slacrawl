@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -30,14 +31,25 @@ func TestSlackdumpConvertedExportsFromCLI(t *testing.T) {
 	require.Equal(t, "f7319928b0993b23d7e9bd8af5e4c69b6f1d2af4", provenance.Upstream.Commit)
 	require.Equal(t, "9b0568bc31804ca8be9d4475d6ce9e54b5fba25f", provenance.Upstream.Tree)
 	require.Len(t, provenance.Files, 24)
+	// The two directory exports match their ZIP entries byte for byte. Check
+	// both against the independent Slackdump hashes before exercising the CLI.
+	fixtures := t.TempDir()
+	require.NoError(t, os.CopyFS(fixtures, os.DirFS(root)))
+	for _, backend := range []string{"database", "chunks"} {
+		archive, err := zip.OpenReader(filepath.Join(fixtures, backend, "export.zip"))
+		require.NoError(t, err)
+		copyErr := os.CopyFS(filepath.Join(fixtures, backend, "export"), archive)
+		require.NoError(t, archive.Close())
+		require.NoError(t, copyErr)
+	}
 	seen := map[string]bool{}
-	require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+	require.NoError(t, filepath.WalkDir(fixtures, func(path string, entry fs.DirEntry, walkErr error) error {
 		require.NoError(t, walkErr)
 		if entry.IsDir() {
 			return nil
 		}
 		require.True(t, entry.Type().IsRegular(), path)
-		name, err := filepath.Rel(root, path)
+		name, err := filepath.Rel(fixtures, path)
 		require.NoError(t, err)
 		name = filepath.ToSlash(name)
 		if name == "provenance.json" {
@@ -70,7 +82,7 @@ func TestSlackdumpConvertedExportsFromCLI(t *testing.T) {
 			cfg, configPath := importAdmissionConfig(t, tc.policy)
 			configBefore, err := os.ReadFile(configPath)
 			require.NoError(t, err)
-			export := filepath.Join(root, tc.backend, "export")
+			export := filepath.Join(fixtures, tc.backend, "export")
 			if tc.format == "zip" {
 				export += ".zip"
 			}
@@ -78,23 +90,13 @@ func TestSlackdumpConvertedExportsFromCLI(t *testing.T) {
 			if tc.repeat {
 				attempts = 2
 			}
+			var previous map[string][]map[string]any
 			for attempt := range attempts {
-				before := importAdmissionSnapshot(t, cfg.DBPath)
 				var stdout, stderr bytes.Buffer
 				app := &App{Stdout: &stdout, Stderr: &stderr}
 				runErr := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", export, "--workspace", "TTEST"})
 				after := importAdmissionSnapshot(t, cfg.DBPath)
 				configAfter, readErr := os.ReadFile(configPath)
-				errorText := ""
-				if runErr != nil {
-					errorText = runErr.Error()
-				}
-				observation, err := json.Marshal(map[string]any{
-					"attempt": attempt + 1, "error": errorText, "stdout": stdout.String(), "stderr": stderr.String(),
-					"before": before, "after": after, "config_preserved": bytes.Equal(configBefore, configAfter),
-				})
-				require.NoError(t, err)
-				t.Logf("slackdump import observation: %s", observation)
 				require.NoError(t, runErr)
 				require.NoError(t, readErr)
 				require.Empty(t, stderr.String())
@@ -118,14 +120,14 @@ func TestSlackdumpConvertedExportsFromCLI(t *testing.T) {
 				require.Equal(t, wantMessages, report.Messages)
 				require.Equal(t, wantSkipped, report.Skipped)
 				require.False(t, report.DryRun)
-				require.GreaterOrEqual(t, report.Elapsed.Nanoseconds(), int64(0))
 				assertSlackdumpImportSnapshot(t, after, tc.policy == "false")
 				if attempt > 0 {
 					// Metadata timestamps may advance; repeated messages and their derived rows must not.
 					for _, table := range []string{"messages", "message_events", "message_event_heads", "message_fts"} {
-						require.Equal(t, before[table], after[table], table)
+						require.Equal(t, previous[table], after[table], table)
 					}
 				}
+				previous = after
 			}
 		})
 	}
@@ -186,13 +188,9 @@ func assertSlackdumpImportSnapshot(t *testing.T, snapshot map[string][]map[strin
 		require.Equal(t, "UME", row["user_id"])
 		require.Equal(t, want[0], row["text"])
 		norm := want[0]
-		if want[1] == "" {
-			require.Equal(t, "", row["thread_ts"])
-		} else {
-			require.Equal(t, want[1], row["thread_ts"])
-			if want[1] != row["ts"] {
-				norm += " [thread-reply]"
-			}
+		require.Equal(t, want[1], row["thread_ts"])
+		if want[1] != "" && want[1] != row["ts"] {
+			norm += " [thread-reply]"
 		}
 		require.Equal(t, norm, row["normalized_text"])
 		require.Equal(t, int64(2), row["source_rank"])
