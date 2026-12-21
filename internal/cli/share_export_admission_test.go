@@ -109,13 +109,9 @@ func TestPublishRejectsDMExclusionBeforeSideEffects(t *testing.T) {
 				remoteRefsBefore := shareGitState(t, cfg.Share.Remote)
 				stateBefore := sharePublishTree(t, stateDir)
 				remoteBefore := sharePublishTree(t, cfg.Share.Remote)
-				for attempt := range 2 {
+				for range 2 {
 					output.Reset()
-					trace := filepath.Join(dir, fmt.Sprintf("publish-%d.jsonl", attempt))
-					t.Setenv("GIT_TRACE2_EVENT", trace)
-					err = app.Run(context.Background(), append([]string{"--config", configPath, "--json", "publish"}, mode.args...))
-					starts := shareGitStarts(t, trace)
-					t.Setenv("GIT_TRACE2_EVENT", "")
+					starts, err := runTracingGit(t, context.Background(), app, append([]string{"--config", configPath, "--json", "publish"}, mode.args...))
 					require.EqualError(t, err, "legacy Git share exports cannot enforce sync.include_dms=false; keep this archive local")
 					require.Zero(t, starts)
 					require.Empty(t, output.String())
@@ -218,11 +214,7 @@ func TestPublishDMPolicyPreservesArgumentAndHelpPrecedence(t *testing.T) {
 			}
 			var output bytes.Buffer
 			app := &App{Stdout: &output, Stderr: &output}
-			trace := filepath.Join(dir, "trace.jsonl")
-			t.Setenv("GIT_TRACE2_EVENT", trace)
-			err := app.Run(context.Background(), append([]string{"--config", configPath, "--json", "publish"}, tc.args...))
-			starts := shareGitStarts(t, trace)
-			t.Setenv("GIT_TRACE2_EVENT", "")
+			starts, err := runTracingGit(t, context.Background(), app, append([]string{"--config", configPath, "--json", "publish"}, tc.args...))
 			if tc.want == "" {
 				require.NoError(t, err)
 				require.Contains(t, output.String(), "Usage of publish:")

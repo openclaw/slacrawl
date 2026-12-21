@@ -8,8 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
+	"slices"
 	"testing"
 
 	"github.com/openclaw/slacrawl/internal/config"
@@ -72,7 +71,6 @@ func TestProviderDMPolicyFromCLIConfig(t *testing.T) {
 					wantRequest += `"checkpoint":"seed-old-cursor",`
 				}
 				wantRequest += "\"batch_size\":7}\n"
-				requestMatches := string(sent) == wantRequest
 				var report struct {
 					Summary struct {
 						Provider struct {
@@ -102,23 +100,21 @@ func TestProviderDMPolicyFromCLIConfig(t *testing.T) {
 						checkpoint = true
 					}
 				}
-				archivePreserved := true
-				for table, rows := range after {
-					if len(rows) != len(before[table]) || (len(rows) > 0 && !reflect.DeepEqual(rows, before[table])) {
-						archivePreserved = false
-					}
-				}
-				configPreserved := bytes.Equal(configBefore, configAfter)
-				diagnostics := output.String()
-				if runErr != nil {
-					diagnostics += runErr.Error()
-				}
-				outputLeak := strings.Contains(diagnostics, "provider-policy-")
-				policyError := runErr != nil && runErr.Error() == "sync workspace TPROVIDER: external provider v1 cannot enforce sync.include_dms=false; use API sync or a supported Slack workspace JSON export"
-				t.Logf("provider admission observation: error=%t launched=%t records=%d messages=%d provider_rows=%d dm_rows=%d unknown_channels=%d checkpoint=%t request=%t archive_preserved=%t config_preserved=%t output_leak=%t", runErr != nil, launched, report.Summary.Provider.Records, report.Summary.Provider.Messages, providerRows, dmRows, unknownChannels, checkpoint, requestMatches, archivePreserved, configPreserved, outputLeak)
+				require.Equal(t, configBefore, configAfter)
+				require.NotContains(t, output.String()+fmt.Sprint(runErr), "provider-policy-")
 				if policy == "false" {
-					if !policyError || launched || len(sent) != 0 || providerRows != 0 || dmRows != 0 || checkpoint || !archivePreserved || !configPreserved || outputLeak {
-						t.Fatalf("provider admission boundary: error=%t policy_error=%t launched=%t provider_rows=%d dm_rows=%d checkpoint=%t archive_preserved=%t config_preserved=%t output_leak=%t", runErr != nil, policyError, launched, providerRows, dmRows, checkpoint, archivePreserved, configPreserved, outputLeak)
+					require.EqualError(t, runErr, "sync workspace TPROVIDER: external provider v1 cannot enforce sync.include_dms=false; use API sync or a supported Slack workspace JSON export")
+					require.False(t, launched)
+					require.Empty(t, sent)
+					require.Zero(t, providerRows)
+					require.Zero(t, dmRows)
+					require.False(t, checkpoint)
+					for table, rows := range after {
+						if len(rows) == 0 {
+							require.Empty(t, before[table], table)
+						} else {
+							require.Equal(t, before[table], rows, table)
+						}
 					}
 					serialized, err := json.Marshal(after)
 					require.NoError(t, err)
@@ -138,8 +134,6 @@ func TestProviderDMPolicyFromCLIConfig(t *testing.T) {
 				require.Equal(t, 2, dmRows)
 				require.Equal(t, 1, unknownChannels)
 				require.True(t, checkpoint)
-				require.True(t, configPreserved)
-				require.False(t, outputLeak)
 				for _, channel := range providerPolicyChannels() {
 					var storedChannel, storedMessage map[string]any
 					for _, row := range after["channels"] {
@@ -195,13 +189,7 @@ func providerPolicyChannels() []struct{ id, kind string } {
 }
 
 func TestProviderDMPolicyHelper(t *testing.T) {
-	separator := -1
-	for i, arg := range os.Args {
-		if arg == "--" {
-			separator = i
-			break
-		}
-	}
+	separator := slices.Index(os.Args, "--")
 	if separator < 0 {
 		return
 	}

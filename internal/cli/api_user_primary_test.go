@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +21,6 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// Only existing parent APIs are used here. Bot-bearing Doctor cases live in a
-// separate candidate-only file: the parent Doctor ignores the App HTTP seam.
 func TestAPIUserPrimaryFromCLI(t *testing.T) {
 	cases := []struct {
 		name, source, bot, user, policy, wantError string
@@ -91,23 +88,11 @@ func TestAPIUserPrimaryFromCLI(t *testing.T) {
 			configAfter, err := os.ReadFile(configPath)
 			require.NoError(t, err)
 			calls, problems := fixture.snapshot()
-			gotError := userPrimaryError(runErr)
-			preserved := reflect.DeepEqual(before, after)
-			counts := userPrimaryCounts(after)
-			observation, err := json.Marshal(map[string]any{
-				"error": gotError, "requests": calls, "counts": counts,
-				"archive_preserved": preserved, "config_preserved": bytes.Equal(configBefore, configAfter),
-				"completion": stdout.Len() > 0,
-			})
-			require.NoError(t, err)
-			t.Logf("user primary observation: %s", observation)
 			require.Empty(t, problems, "synthetic transport contract")
-			if gotError != tc.wantError {
-				t.Fatalf("user primary boundary: error=%q expected=%q requests=%d messages=%d archive_preserved=%t", gotError, tc.wantError, len(calls), counts["messages"], preserved)
-			}
-			require.True(t, bytes.Equal(configBefore, configAfter))
+			require.Equal(t, tc.wantError, userPrimaryError(runErr))
+			require.Equal(t, configBefore, configAfter)
 			if tc.wantError != "" {
-				require.True(t, preserved)
+				require.Equal(t, before, after)
 				require.Empty(t, stdout.String())
 				wantRoles := []string{}
 				switch tc.name {
@@ -180,8 +165,8 @@ func TestAPIUserPrimaryFromCLI(t *testing.T) {
 			}
 		})
 	}
-	t.Run("doctor/user-app", userPrimaryDoctorBaseline)
-	t.Run("doctor/channel-skips", userPrimarySkipBaseline)
+	t.Run("doctor/user-app", testUserOnlyDoctor)
+	t.Run("doctor/channel-skips", testDoctorChannelSkips)
 }
 
 type userPrimaryCall struct {
@@ -345,14 +330,6 @@ func userPrimaryError(err error) string {
 	return err.Error()
 }
 
-func userPrimaryCounts(snapshot map[string][]map[string]any) map[string]int {
-	counts := map[string]int{}
-	for table, rows := range snapshot {
-		counts[table] = len(rows)
-	}
-	return counts
-}
-
 func userPrimaryAssertTeam(t *testing.T, path string, before, after map[string][]map[string]any, team, primary, role, replyRole string, dms bool, roleTeams map[string]string, calls []userPrimaryCall) {
 	t.Helper()
 	replies := replyRole != ""
@@ -513,7 +490,7 @@ func userPrimaryAssertTeam(t *testing.T, path string, before, after map[string][
 	}
 }
 
-func userPrimaryDoctorBaseline(t *testing.T) {
+func testUserOnlyDoctor(t *testing.T) {
 	cfg, configPath := userPrimaryConfig(t)
 	cfg.Sync.IncludeDMs = new(false)
 	t.Setenv(cfg.Slack.User.TokenEnv, "user")
@@ -529,13 +506,12 @@ func userPrimaryDoctorBaseline(t *testing.T) {
 	textErr := app.Run(context.Background(), []string{"--config", configPath, "doctor"})
 	calls, problems := fixture.snapshot()
 	diag, _ := report["slack_api"].(map[string]any)
-	missingBot := strings.Contains(output.String(), "bot token missing")
-	t.Logf("user primary doctor observation: error=%t text_error=%t requests=%d user_available=%t global=%v top=%v tail=%v missing_bot_reason=%t db_exists=%t", runErr != nil, textErr != nil, len(calls), diag["user_auth_available"] == true, diag["thread_coverage"], report["thread_coverage"], diag["app_tail_available"], missingBot, sharePathExists(t, cfg.DBPath))
 	require.Empty(t, problems)
-	if runErr != nil || textErr != nil || diag["user_auth_available"] != true || !missingBot {
-		t.Fatalf("user primary doctor boundary: error=%t requests=%d user_available=%t missing_bot_reason=%t", runErr != nil, len(calls), diag["user_auth_available"] == true, missingBot)
-	}
+	require.NoError(t, runErr)
 	require.NoError(t, decodeErr)
+	require.NoError(t, textErr)
+	require.Equal(t, true, diag["user_auth_available"])
+	require.Contains(t, output.String(), "bot token missing")
 	require.Equal(t, userPrimaryAuthCalls([]string{"user", "user"}), calls)
 	require.Equal(t, false, diag["bot_configured"])
 	require.Nil(t, diag["bot_auth_team_id"])
@@ -546,7 +522,7 @@ func userPrimaryDoctorBaseline(t *testing.T) {
 	require.False(t, sharePathExists(t, cfg.DBPath))
 }
 
-func userPrimarySkipBaseline(t *testing.T) {
+func testDoctorChannelSkips(t *testing.T) {
 	cfg, configPath := userPrimaryConfig(t)
 	require.NoError(t, cfg.Save(configPath))
 	st, err := store.Open(cfg.DBPath)
@@ -570,27 +546,21 @@ func userPrimarySkipBaseline(t *testing.T) {
 	for i := len(want) - 2; i >= 0; i -= 2 {
 		ordered = append(ordered, want[i], want[i+1])
 	}
-	want = ordered
-	want = want[:20]
+	want = ordered[:20]
 	fixture := &userPrimaryHTTP{}
 	var output bytes.Buffer
 	app := &App{Stdout: &output, Stderr: &output, apiURL: "https://fixture.invalid/", httpClient: &http.Client{Transport: fixture}}
 	runErr := app.Run(context.Background(), []string{"--config", configPath, "--json", "doctor"})
-	var report map[string]any
-	decodeErr := json.Unmarshal(output.Bytes(), &report)
-	got, _ := json.Marshal(report["api_channel_skips"])
-	wantJSON, err := json.Marshal(want)
-	require.NoError(t, err)
-	calls, problems := fixture.snapshot()
-	preserved := reflect.DeepEqual(before, shareArchiveSnapshot(t, cfg.DBPath))
-	t.Logf("user primary skip observation: error=%t requests=%d skips=%s archive_preserved=%t", runErr != nil, len(calls), got, preserved)
-	require.Empty(t, problems)
-	if runErr != nil || !bytes.Equal(wantJSON, got) {
-		t.Fatalf("user primary skip boundary: error=%t combined_order=%t archive_preserved=%t", runErr != nil, bytes.Equal(wantJSON, got), preserved)
+	require.NoError(t, runErr)
+	var report struct {
+		Skips []map[string]any `json:"api_channel_skips"`
 	}
-	require.NoError(t, decodeErr)
+	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+	require.Equal(t, want, report.Skips)
+	calls, problems := fixture.snapshot()
+	require.Empty(t, problems)
 	require.Empty(t, calls)
-	require.True(t, preserved)
+	require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 	// Keep the opened-but-empty array contract separate from the bounded rows.
 	empty := filepath.Join(filepath.Dir(cfg.DBPath), "empty.db")
 	st, err = store.Open(empty)
@@ -601,7 +571,7 @@ func userPrimarySkipBaseline(t *testing.T) {
 	output.Reset()
 	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "doctor"}))
 	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
-	require.Equal(t, []any{}, report["api_channel_skips"])
+	require.Equal(t, []map[string]any{}, report.Skips)
 }
 
 func TestNativeAuthFailureFromCLILeavesArchiveUnchanged(t *testing.T) {

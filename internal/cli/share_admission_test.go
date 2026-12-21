@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +76,15 @@ auto = 0
 	runGit(t, dir, "--version")
 	t.Setenv("GIT_TRACE2_EVENT", "")
 	require.Positive(t, shareGitStarts(t, calibration), "Git Trace2 must observe a real child process")
+}
+
+func runTracingGit(t *testing.T, ctx context.Context, app *App, args []string) (int, error) {
+	t.Helper()
+	trace := filepath.Join(t.TempDir(), "git.jsonl")
+	t.Setenv("GIT_TRACE2_EVENT", trace)
+	defer t.Setenv("GIT_TRACE2_EVENT", "")
+	err := app.Run(ctx, args)
+	return shareGitStarts(t, trace), err
 }
 
 func shareGitStarts(t *testing.T, path string) int {
@@ -235,14 +243,9 @@ func TestGitShareDMPolicyFromCLIConfig(t *testing.T) {
 			beforeDBExists, beforeRepoExists := sharePathExists(t, dbPath), sharePathExists(t, repoPath)
 			beforeArchive := shareArchiveSnapshot(t, dbPath)
 			beforeRepo := shareGitState(t, repoPath)
-			tracePath := filepath.Join(caseDir, "target-trace.jsonl")
 			var output bytes.Buffer
 			target := &App{Stdout: &output, Stderr: &output}
-			t.Setenv("GIT_TRACE2_EVENT", tracePath)
-			runErr := target.Run(ctx, append([]string{"--config", configPath, "--json"}, args...))
-			// Capture acquisition before any verification command can add a Git event.
-			starts := shareGitStarts(t, tracePath)
-			t.Setenv("GIT_TRACE2_EVENT", "")
+			starts, runErr := runTracingGit(t, ctx, target, append([]string{"--config", configPath, "--json"}, args...))
 			afterConfig, err := os.ReadFile(configPath)
 			require.NoError(t, err)
 			afterDBExists, afterRepoExists := sharePathExists(t, dbPath), sharePathExists(t, repoPath)
@@ -257,22 +260,16 @@ func TestGitShareDMPolicyFromCLIConfig(t *testing.T) {
 					currentRows++
 				}
 			}
-			configChanged := !bytes.Equal(beforeConfig, afterConfig)
-			archiveChanged := !reflect.DeepEqual(beforeArchive, afterArchive)
-			repoChanged := beforeRepo != afterRepo || beforeRepoExists != afterRepoExists
-			archiveChanged = archiveChanged || beforeDBExists != afterDBExists
-			diagnostics := output.String()
-			if runErr != nil {
-				diagnostics += runErr.Error()
-			}
-			outputLeak := strings.Contains(diagnostics, shareDMCanary)
-			active := tc.name != "no-import" && tc.name != "fresh-auto-search"
-			if tc.policy.name == "false" && active {
-				policyError := runErr != nil && strings.Contains(runErr.Error(), "sync.include_dms")
-				if !policyError || starts != 0 || configChanged || archiveChanged || repoChanged || dmRows != 0 || outputLeak {
-					t.Fatalf("share admission boundary: error=%t policy_error=%t git_starts=%d config_changed=%t archive_changed=%t repo_changed=%t dm_rows=%d output_leak=%t",
-						runErr != nil, policyError, starts, configChanged, archiveChanged, repoChanged, dmRows, outputLeak)
-				}
+			if tc.policy.name == "false" && tc.name != "no-import" && tc.name != "fresh-auto-search" {
+				require.ErrorContains(t, runErr, "sync.include_dms")
+				require.Zero(t, starts)
+				require.Equal(t, beforeConfig, afterConfig)
+				require.Equal(t, beforeDBExists, afterDBExists)
+				require.Equal(t, beforeArchive, afterArchive)
+				require.Equal(t, beforeRepoExists, afterRepoExists)
+				require.Equal(t, beforeRepo, afterRepo)
+				require.Zero(t, dmRows)
+				require.NotContains(t, output.String()+runErr.Error(), shareDMCanary)
 				return
 			}
 			require.NoError(t, runErr)
@@ -289,8 +286,9 @@ func TestGitShareDMPolicyFromCLIConfig(t *testing.T) {
 				require.False(t, *saved.Sync.IncludeDMs)
 			} else if tc.name == "fresh-auto-search" {
 				require.Zero(t, starts)
-				require.False(t, configChanged)
-				require.False(t, archiveChanged)
+				require.Equal(t, beforeConfig, afterConfig)
+				require.Equal(t, beforeDBExists, afterDBExists)
+				require.Equal(t, beforeArchive, afterArchive)
 				require.Empty(t, afterRepo)
 			} else {
 				require.Positive(t, starts)
