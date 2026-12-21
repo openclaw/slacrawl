@@ -1,12 +1,12 @@
 package slackdesktop
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,23 +17,9 @@ import (
 )
 
 func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts IngestOptions) (Source, error) {
-	source, err := Discover(sourcePath)
-	if err != nil {
-		return Source{}, err
-	}
-	if !source.Available {
-		return source, nil
-	}
-
-	snapshot, err := SnapshotPath(sourcePath)
-	if err != nil {
-		return Source{}, err
-	}
-	defer func() { _ = os.RemoveAll(filepath.Dir(snapshot.Root)) }()
-
-	extracted, err := Extract(ctx, snapshot.Root)
-	if err != nil {
-		return Source{}, err
+	source, extracted, err := readSnapshot(ctx, sourcePath)
+	if err != nil || !source.Available {
+		return source, err
 	}
 	if extracted.IndexedDB.NodeAvailable && extracted.IndexedDB.CandidateCount > 0 && extracted.IndexedDB.DecodedBlobCount == 0 {
 		return Source{}, fmt.Errorf(
@@ -47,7 +33,8 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		// Remove them before any derived state reaches the archive.
 		extracted.Drafts = nil
 	}
-	prepared, err := prepareDesktop(extracted, opts)
+	filter := newIngestFilter(opts)
+	prepared, err := prepareDesktop(extracted, filter, opts.DMPolicy)
 	if err != nil {
 		return Source{}, err
 	}
@@ -58,12 +45,10 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 	source.IndexedDB = extracted.IndexedDB
 
 	now := time.Now().UTC()
-	filter := newIngestFilter(opts)
-	filter.resolveKnownChannelIDs(desktopChannelIDs(extracted))
-	source.Summary.AppTeamsKeys = filter.workspaceIDs(source.Summary.AppTeamsKeys)
 	statusByWorkspaceUser := map[string][]CustomStatus{}
 	for _, status := range extracted.Statuses {
-		statusByWorkspaceUser[status.WorkspaceID+":"+status.UserID] = append(statusByWorkspaceUser[status.WorkspaceID+":"+status.UserID], status.Statuses...)
+		key := status.WorkspaceID + ":" + status.UserID
+		statusByWorkspaceUser[key] = append(statusByWorkspaceUser[key], status.Statuses...)
 	}
 	for teamID, team := range extracted.LocalConfig.Teams {
 		if !filter.allowWorkspace(teamID) {
@@ -77,7 +62,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		}
 		if err := st.UpsertWorkspace(ctx, store.Workspace{
 			ID:        teamID,
-			Name:      fallback(sanitized.Name, teamID),
+			Name:      cmp.Or(sanitized.Name, teamID),
 			Domain:    sanitized.Domain,
 			RawJSON:   store.MarshalRaw(sanitized),
 			UpdatedAt: now,
@@ -89,7 +74,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 				ID:          team.UserID,
 				WorkspaceID: teamID,
 				Name:        team.UserID,
-				DisplayName: fallback(team.Name, team.UserID),
+				DisplayName: cmp.Or(team.Name, team.UserID),
 				Title:       userTitle(statusByWorkspaceUser[teamID+":"+team.UserID]),
 				RawJSON:     store.MarshalRaw(userPayload),
 				UpdatedAt:   now,
@@ -137,35 +122,37 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		mergeChannelHint(channelHints, store.Channel{
 			ID:          channelID,
 			WorkspaceID: workspaceID,
-			Name:        inferredChannelName(channelID, draft),
+			Name:        channelID,
 			Kind:        "desktop_draft",
 			RawJSON:     store.MarshalRaw(map[string]any{"workspace_id": workspaceID, "channel_id": channelID, "source": "draft"}),
 			UpdatedAt:   now,
 		})
 
+		text := draftText(draft)
+		if text == "" {
+			continue
+		}
+		ts, legacyTS := draftTimestamps(draft)
 		message := store.Message{
 			ChannelID:      channelID,
-			TS:             draftTS(draft),
+			TS:             ts,
 			WorkspaceID:    workspaceID,
-			UserID:         fallback(draft.UserID, extracted.LocalConfig.Teams[workspaceID].UserID),
+			UserID:         cmp.Or(draft.UserID, extracted.LocalConfig.Teams[workspaceID].UserID),
 			Subtype:        "desktop_draft",
 			ClientMsgID:    draft.ClientDraftID,
 			ThreadTS:       draft.Destinations[0].ThreadTS,
-			Text:           draftText(draft),
-			NormalizedText: strings.TrimSpace(draftText(draft)),
+			Text:           text,
+			NormalizedText: text,
 			SourceRank:     3,
 			SourceName:     draftSourceName,
 			RawJSON:        store.MarshalRaw(draft),
 			UpdatedAt:      now,
 		}
-		if message.Text == "" {
-			continue
-		}
 		draftBatch.Messages = append(draftBatch.Messages, store.MessageWrite{
 			Message:                message,
 			SkipWorkspaceCollision: true,
 		})
-		if legacyTS := legacyDraftTS(draft); legacyTS != message.TS {
+		if legacyTS != ts {
 			legacyDraftDeletions = append(legacyDraftDeletions, legacyDraftDeletion{
 				workspaceID: workspaceID,
 				channelID:   channelID,
@@ -192,38 +179,24 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		return Source{}, err
 	}
 
-	if err := st.SetSyncState(ctx, sourceName, "root_state", "path", source.Path); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "root_state", "app_teams", strings.Join(source.Summary.AppTeamsKeys, ",")); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "draft_count", intString(source.Local.DraftCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "indexeddb", "object_stores", strings.Join(source.IndexedDB.ObjectStores, ",")); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "indexeddb", "decoded_state_count", intString(source.IndexedDB.DecodedStateCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "workspace_count", intString(source.Local.WorkspaceCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "activity_team_count", intString(source.Local.ActivityTeamCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "recent_channel_count", intString(source.Local.RecentChannelCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "read_marker_count", intString(source.Local.ReadMarkerCount)); err != nil {
-		return Source{}, err
-	}
-	if err := st.SetSyncState(ctx, sourceName, "local_storage", "custom_status_count", intString(source.Local.CustomStatusCount)); err != nil {
-		return Source{}, err
+	for _, entry := range []struct{ kind, key, value string }{
+		{"root_state", "path", source.Path},
+		{"root_state", "app_teams", strings.Join(source.Summary.AppTeamsKeys, ",")},
+		{"local_storage", "draft_count", strconv.Itoa(source.Local.DraftCount)},
+		{"indexeddb", "object_stores", strings.Join(source.IndexedDB.ObjectStores, ",")},
+		{"indexeddb", "decoded_state_count", strconv.Itoa(source.IndexedDB.DecodedStateCount)},
+		{"local_storage", "workspace_count", strconv.Itoa(source.Local.WorkspaceCount)},
+		{"local_storage", "activity_team_count", strconv.Itoa(source.Local.ActivityTeamCount)},
+		{"local_storage", "recent_channel_count", strconv.Itoa(source.Local.RecentChannelCount)},
+		{"local_storage", "read_marker_count", strconv.Itoa(source.Local.ReadMarkerCount)},
+		{"local_storage", "custom_status_count", strconv.Itoa(source.Local.CustomStatusCount)},
+	} {
+		if err := st.SetSyncState(ctx, sourceName, entry.kind, entry.key, entry.value); err != nil {
+			return Source{}, err
+		}
 	}
 	if opts.DMPolicy != admission.Exclude {
-		if err := st.SetSyncState(ctx, sourceName, "local_storage", "expandable_count", intString(source.Local.ExpandableCount)); err != nil {
+		if err := st.SetSyncState(ctx, sourceName, "local_storage", "expandable_count", strconv.Itoa(source.Local.ExpandableCount)); err != nil {
 			return Source{}, err
 		}
 	}
@@ -232,7 +205,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		if !filter.allowWorkspace(teamID) {
 			continue
 		}
-		if err := st.SetSyncState(ctx, sourceName, "downloads", teamID, intString(len(downloads))); err != nil {
+		if err := st.SetSyncState(ctx, sourceName, "downloads", teamID, strconv.Itoa(len(downloads))); err != nil {
 			return Source{}, err
 		}
 	}
@@ -249,7 +222,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		if !filter.allowWorkspace(expandable.WorkspaceID) {
 			continue
 		}
-		if err := st.SetSyncState(ctx, sourceName, "expandables", expandable.WorkspaceID+":"+expandable.UserID, intString(len(expandable.Keys))); err != nil {
+		if err := st.SetSyncState(ctx, sourceName, "expandables", expandable.WorkspaceID+":"+expandable.UserID, strconv.Itoa(len(expandable.Keys))); err != nil {
 			return Source{}, err
 		}
 	}
@@ -257,7 +230,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		if !filter.allowWorkspace(status.WorkspaceID) {
 			continue
 		}
-		if err := st.SetSyncState(ctx, sourceName, "custom_status", status.WorkspaceID+":"+status.UserID, intString(len(status.Statuses))); err != nil {
+		if err := st.SetSyncState(ctx, sourceName, "custom_status", status.WorkspaceID+":"+status.UserID, strconv.Itoa(len(status.Statuses))); err != nil {
 			return Source{}, err
 		}
 	}
@@ -267,10 +240,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 
 func upsertDesktopUser(ctx context.Context, st *store.Store, user store.User) error {
 	err := st.UpsertUser(ctx, user)
-	if err == nil {
-		return nil
-	}
-	if store.IsWorkspaceCollision(err, "user") {
+	if err != nil && store.IsWorkspaceCollision(err, "user") {
 		return nil
 	}
 	return err
@@ -315,68 +285,39 @@ func countExpandables(records []ExpandableRecord) int {
 func draftText(draft Draft) string {
 	var builder strings.Builder
 	for _, op := range draft.Ops {
-		switch value := op.Insert.(type) {
-		case string:
-			builder.WriteString(value)
-		default:
-			continue
+		if text, ok := op.Insert.(string); ok {
+			builder.WriteString(text)
 		}
 	}
 	return strings.TrimSpace(builder.String())
 }
 
-func draftTS(draft Draft) string {
-	id := draftID(draft)
-	if draft.LastUpdatedTS > 0 {
-		return "draft:" + trimFloat(draft.LastUpdatedTS) + ":" + id
+func draftTimestamps(draft Draft) (current, legacy string) {
+	id := cmp.Or(draft.ClientDraftID, draft.ID)
+	if draft.WorkspaceID != "" {
+		id = draft.WorkspaceID + ":" + id
 	}
-	if draft.LastUpdated > 0 {
-		return "draft:" + trimFloat(draft.LastUpdated) + ":" + id
+	updated := draft.LastUpdatedTS
+	if updated <= 0 {
+		updated = draft.LastUpdated
 	}
-	return "draft:" + id
-}
-
-func legacyDraftTS(draft Draft) string {
-	id := draftID(draft)
-	if draft.LastUpdatedTS > 0 {
-		return "draft:" + legacyTrimFloat(draft.LastUpdatedTS) + ":" + id
+	if updated <= 0 {
+		return "draft:" + id, "draft:" + id
 	}
-	if draft.LastUpdated > 0 {
-		return "draft:" + legacyTrimFloat(draft.LastUpdated) + ":" + id
-	}
-	return "draft:" + id
-}
-
-func draftID(draft Draft) string {
-	id := fallback(draft.ClientDraftID, draft.ID)
-	if draft.WorkspaceID == "" {
-		return id
-	}
-	return draft.WorkspaceID + ":" + id
-}
-
-func trimFloat(value float64) string {
-	return strconv.FormatFloat(value, 'f', -1, 64)
-}
-
-func legacyTrimFloat(value float64) string {
-	return strings.TrimRight(strings.TrimRight(trimFloat(value), "0"), ".")
+	ts := strconv.FormatFloat(updated, 'f', -1, 64)
+	// Older archives trimmed trailing zeroes even from whole seconds.
+	old := strings.TrimRight(strings.TrimRight(ts, "0"), ".")
+	return "draft:" + ts + ":" + id, "draft:" + old + ":" + id
 }
 
 func firstWorkspaceID(teams map[string]DesktopTeam) string {
-	ids := make([]string, 0, len(teams))
-	for id := range teams {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	if len(ids) == 0 {
+	if len(teams) == 0 {
 		return ""
 	}
-	return ids[0]
+	return slices.Min(slices.Collect(maps.Keys(teams)))
 }
 
-func workspaceForDraft(teams map[string]DesktopTeam, channelID string, draft Draft) string {
-	_ = channelID
+func workspaceForDraft(teams map[string]DesktopTeam, draft Draft) string {
 	for workspaceID, team := range teams {
 		if team.UserID != "" && hasDraftForWorkspace(workspaceID, draft) {
 			return workspaceID
@@ -387,19 +328,11 @@ func workspaceForDraft(teams map[string]DesktopTeam, channelID string, draft Dra
 
 func hasDraftForWorkspace(workspaceID string, draft Draft) bool {
 	for _, destination := range draft.Destinations {
-		if strings.HasPrefix(destination.ChannelID, "C") || strings.HasPrefix(destination.ChannelID, "D") || strings.HasPrefix(destination.ChannelID, "G") {
-			return true
-		}
-		if strings.Contains(destination.ChannelID, workspaceID) {
+		if isSlackConversationID(destination.ChannelID) || strings.Contains(destination.ChannelID, workspaceID) {
 			return true
 		}
 	}
 	return false
-}
-
-func inferredChannelName(channelID string, draft Draft) string {
-	_ = draft
-	return channelID
 }
 
 func persistContext(key string) (workspaceID string, userID string, ok bool) {
@@ -438,11 +371,7 @@ func activeStatus(statuses []CustomStatus) string {
 
 func mergeChannelHint(hints map[string]store.Channel, candidate store.Channel) {
 	current, ok := hints[candidate.ID]
-	if !ok {
-		hints[candidate.ID] = candidate
-		return
-	}
-	if channelHintPriority(candidate.Kind) < channelHintPriority(current.Kind) {
+	if !ok || channelHintPriority(candidate.Kind) < channelHintPriority(current.Kind) {
 		hints[candidate.ID] = candidate
 		return
 	}
@@ -470,16 +399,4 @@ func channelHintPriority(kind string) int {
 	default:
 		return 100
 	}
-}
-
-func fallback(value string, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
-}
-
-func intString(value int) string {
-	data, _ := json.Marshal(value)
-	return string(data)
 }

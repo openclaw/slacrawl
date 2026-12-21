@@ -1,6 +1,7 @@
 package slackdesktop
 
 import (
+	"cmp"
 	"errors"
 	"strings"
 
@@ -141,7 +142,18 @@ type desktopAdmission struct {
 }
 
 func newDesktopAdmission(states []ReduxDecodedState, filter ingestFilter, policy admission.DMPolicy, summary *AdmissionSummary) desktopAdmission {
-	a := desktopAdmission{filter: filter, policy: policy, names: channelNamesByWorkspaceID(states), candidates: channelWorkspaceCandidates(states), selected: map[string]kindObservations{}, observed: map[string]kindObservations{}, summary: summary}
+	a := desktopAdmission{
+		filter: filter, policy: policy, summary: summary,
+		candidates: channelWorkspaceCandidates(states),
+	}
+	if len(filter.excludeChannels) > 0 {
+		a.names = channelNamesByWorkspaceID(states)
+	}
+	if policy != admission.Exclude {
+		return a
+	}
+	a.selected = map[string]kindObservations{}
+	a.observed = map[string]kindObservations{}
 	for _, state := range states {
 		for _, channel := range state.Channels {
 			a.selected[channelNameKey(channelContextWorkspaceID(channel.ContextTeamID, state.WorkspaceID), channel.ID)] |= 1 << desktopConversationKind(channel)
@@ -206,10 +218,7 @@ func (a desktopAdmission) prepareRedux(states []ReduxDecodedState) ([]preparedRe
 		if state.WorkspaceID == "" {
 			continue
 		}
-		out := preparedReduxState{workspaceID: state.WorkspaceID, memberNames: map[string]string{}}
-		for _, member := range state.Members {
-			out.memberNames[member.ID] = firstNonEmpty(member.Profile.DisplayName, member.Profile.RealName, member.Name, member.Real, member.ID)
-		}
+		out := preparedReduxState{workspaceID: state.WorkspaceID, memberNames: state.memberNames()}
 		localOwners := map[string]string{}
 		referencedUsers := map[string]struct{}{}
 		for _, channel := range state.Channels {
@@ -279,7 +288,7 @@ func (a desktopAdmission) prepareRedux(states []ReduxDecodedState) ([]preparedRe
 		}
 		for _, member := range state.Members {
 			_, referenced := referencedUsers[member.ID]
-			if a.filter.allowWorkspace(fallback(member.TeamID, state.WorkspaceID)) || referenced {
+			if a.filter.allowWorkspace(cmp.Or(member.TeamID, state.WorkspaceID)) || referenced {
 				out.members = append(out.members, member)
 			}
 		}
@@ -288,12 +297,11 @@ func (a desktopAdmission) prepareRedux(states []ReduxDecodedState) ([]preparedRe
 	return prepared, nil
 }
 
-func prepareDesktop(extracted ExtractedData, opts IngestOptions) (preparedDesktop, error) {
+func prepareDesktop(extracted ExtractedData, filter ingestFilter, policy admission.DMPolicy) (preparedDesktop, error) {
 	p := preparedDesktop{data: extracted}
-	filter := newIngestFilter(opts)
 	// Freeze names and workspace candidates before removing any records. Otherwise
 	// filtering could turn an ambiguous channel into a different, unique owner.
-	a := newDesktopAdmission(extracted.ReduxStates, filter, opts.DMPolicy, &p.summary)
+	a := newDesktopAdmission(extracted.ReduxStates, filter, policy, &p.summary)
 	var err error
 	p.redux, err = a.prepareRedux(extracted.ReduxStates)
 	if err != nil {
@@ -326,9 +334,9 @@ func prepareDesktop(extracted ExtractedData, opts IngestOptions) (preparedDeskto
 		}
 		channelID := draft.Destinations[0].ChannelID
 		workspaceID := draft.WorkspaceID
-		if opts.DMPolicy != admission.Exclude {
+		if policy != admission.Exclude {
 			if workspaceID == "" {
-				workspaceID = workspaceForDraft(extracted.LocalConfig.Teams, channelID, draft)
+				workspaceID = workspaceForDraft(extracted.LocalConfig.Teams, draft)
 			}
 			if workspaceID == "" {
 				if resolved, ok := resolveChannelWorkspace(channelID, "", a.candidates); ok {
@@ -342,7 +350,7 @@ func prepareDesktop(extracted ExtractedData, opts IngestOptions) (preparedDeskto
 		if !ok {
 			continue
 		}
-		if opts.DMPolicy == admission.Exclude {
+		if policy == admission.Exclude {
 			for _, destination := range draft.Destinations[1:] {
 				other, admitted := a.resolve(destination.ChannelID, draft.WorkspaceID)
 				if !admitted {
@@ -363,7 +371,7 @@ func prepareDesktop(extracted ExtractedData, opts IngestOptions) (preparedDeskto
 		p.data.Drafts = append(p.data.Drafts, draft)
 	}
 	p.data.RootState.Summary.AppTeamsKeys = filter.workspaceIDs(extracted.RootState.Summary.AppTeamsKeys)
-	if opts.DMPolicy == admission.Exclude {
+	if policy == admission.Exclude {
 		p.summary.UnattributedMetadata = extracted.RootState.Summary.DownloadItemCount + countExpandables(extracted.Expandables)
 		p.data.RootState.Downloads = nil
 		p.data.RootState.Summary.DownloadItemCount = 0
