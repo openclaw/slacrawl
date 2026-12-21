@@ -2,9 +2,7 @@ package remotedelivery
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -104,40 +102,12 @@ func (o *Outbox) StageSeed(ctx context.Context, seed store.NativeSeed, limits St
 	if err != nil {
 		return "", err
 	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(random[:])
+	id := newCaptureID()
 	parts, hold, err := encodeSeedParts(state, id, through, changes, limits)
 	if err != nil {
 		return "", err
 	}
-	err = o.write(ctx, func(conn *sql.Conn) error {
-		current, err := readOutboxState(ctx, conn)
-		if err != nil {
-			return err
-		}
-		if current.PendingCaptureID != "" {
-			return ErrPendingCapture
-		}
-		if current.BaselineState != BaselineUnqualified || current.Registration != state.Registration {
-			return ErrOutboxBaseline
-		}
-		if _, err := conn.ExecContext(ctx, `insert into captures(capture_id,native_from,native_through,initial_expected_cursor,part_count,kind,baseline_hold) values(?,null,?,'',?,'seed',?)`, id, through, len(parts), hold); err != nil {
-			return err
-		}
-		for i, body := range parts {
-			if _, err := conn.ExecContext(ctx, `insert into parts(capture_id,part_index,body,payload_sha256) values(?,?,?,?)`, id, i, body, bodySHA256(body)); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return id, nil
+	return o.persistCapture(ctx, state, id, nil, through, hold, parts)
 }
 
 func outboxBatchID(kind, id string, index, count int) string {

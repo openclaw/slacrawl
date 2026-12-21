@@ -25,12 +25,20 @@ func outboxFixture(t *testing.T) (*store.Store, string, store.NativeCaptureReque
 	st, source, request, _ := projectionFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
+	path, o := registeredOutbox(t, ctx, request.Baseline, "http://127.0.0.1:8123")
+	return st, source, request, ctx, path, o
+}
+
+func registeredOutbox(t *testing.T, ctx context.Context, baseline store.NativeCaptureBaseline, origin string) (string, *remotedelivery.Outbox) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "delivery.db")
-	registration := remotedelivery.Registration{BindingID: "fixture-binding", Origin: "http://127.0.0.1:8123", App: "slacrawl", Archive: "fixture", Profile: remotedelivery.PrivateArchiveProfile, Baseline: request.Baseline, ServerCursor: "seed:fixture"}
-	o, err := remotedelivery.InitOutbox(ctx, path, registration)
+	o, err := remotedelivery.InitOutbox(ctx, path, remotedelivery.Registration{
+		BindingID: "fixture-binding", Origin: origin, App: "slacrawl", Archive: "fixture",
+		Profile: remotedelivery.PrivateArchiveProfile, Baseline: baseline, ServerCursor: "seed:fixture",
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
-	return st, source, request, ctx, path, o
+	return path, o
 }
 
 func writeCaptureMessages(t *testing.T, st *store.Store, ctx context.Context, count int) {

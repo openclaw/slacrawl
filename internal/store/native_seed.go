@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-
-	crawlstore "github.com/openclaw/crawlkit/store"
 )
 
 type NativeSeedLimits struct {
@@ -55,48 +53,19 @@ func CaptureNativeSeed(ctx context.Context, path string, request NativeSeedReque
 	if request.Limits.MaxRows <= 0 || request.Limits.MaxBytes <= 0 {
 		return NativeSeed{}, ErrNativeLimit
 	}
-	identity, err := NativeArchiveFileIdentity(path)
-	if err != nil || identity != request.File {
-		return NativeSeed{}, ErrNativeBaseline
-	}
-	source, err := crawlstore.OpenReadOnly(ctx, path)
-	if err != nil {
-		return NativeSeed{}, errors.New("cannot open native seed source read-only")
-	}
-	defer source.Close()
-	tx, err := source.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return NativeSeed{}, err
-	}
-	defer tx.Rollback()
-	seed, err := readNativeSeed(ctx, tx, request)
-	if err != nil {
-		return NativeSeed{}, err
-	}
-	after, err := NativeArchiveFileIdentity(path)
-	if err != nil || after != identity {
-		return NativeSeed{}, ErrNativeBaseline
-	}
-	if err := tx.Commit(); err != nil {
-		return NativeSeed{}, err
-	}
-	if err := source.Close(); err != nil {
-		return NativeSeed{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return NativeSeed{}, err
-	}
-	seed.File = identity
-	return seed, nil
+	return readNativeSnapshot(ctx, path, request.File, "seed", func(tx *sql.Tx) (NativeSeed, error) {
+		seed, err := readNativeSeed(ctx, tx, request)
+		seed.File = request.File
+		return seed, err
+	})
 }
 
 type nativeSeedPlan struct {
-	table   nativeChangeTable
-	row     nativeCaptureRowPlan
-	suffix  string
-	args    []any
-	count   int64
-	columns int64
+	table  nativeChangeTable
+	row    nativeCaptureRowPlan
+	suffix string
+	args   []any
+	count  int64
 }
 
 func readNativeSeed(ctx context.Context, tx *sql.Tx, request NativeSeedRequest) (NativeSeed, error) {
@@ -107,7 +76,7 @@ func readNativeSeed(ctx context.Context, tx *sql.Tx, request NativeSeedRequest) 
 	if version != schemaVersion {
 		return NativeSeed{}, ErrNativeBaseline
 	}
-	status, err := readNativeChangeStatus(ctx, tx)
+	status, err := validatedNativeChangeStatus(ctx, tx)
 	if err != nil {
 		return NativeSeed{}, ErrNativeBaseline
 	}
@@ -130,9 +99,6 @@ func readNativeSeed(ctx context.Context, tx *sql.Tx, request NativeSeedRequest) 
 		if err != nil {
 			return NativeSeed{}, err
 		}
-		for _, column := range plan.row.columns {
-			plan.columns += int64(len(column))
-		}
 		plan.suffix, plan.args = nativeSeedSelection(table, request.Scope)
 		var bytes int64
 		if err := tx.QueryRowContext(ctx, "select count(*),coalesce(sum("+plan.row.sizeSQL+"),0)"+plan.suffix, plan.args...).Scan(&plan.count, &bytes); err != nil {
@@ -142,7 +108,7 @@ func readNativeSeed(ctx context.Context, tx *sql.Tx, request NativeSeedRequest) 
 			return NativeSeed{}, ErrNativeLimit
 		}
 		remainingRows -= plan.count
-		if err := estimate.take(plan.columns); err != nil {
+		if err := estimate.take(plan.row.columnBytes); err != nil {
 			return NativeSeed{}, err
 		}
 		if err := estimate.take(bytes); err != nil {
@@ -152,7 +118,7 @@ func readNativeSeed(ctx context.Context, tx *sql.Tx, request NativeSeedRequest) 
 	}
 	remainingRows = request.Limits.MaxRows
 	for _, plan := range plans {
-		if err := budget.take(plan.columns); err != nil {
+		if err := budget.take(plan.row.columnBytes); err != nil {
 			return NativeSeed{}, err
 		}
 		table, err := loadNativeSeedTable(ctx, tx, plan, &budget, &remainingRows)
@@ -181,7 +147,7 @@ func nativeSeedSelection(table nativeChangeTable, scope NativeCaptureScope) (str
 		}
 		selected := column + " in (" + strings.TrimSuffix(strings.Repeat("?,", len(scope.Channels)), ",") + ")"
 		if table.name == string(NativeMessageMentions) {
-			where = `not exists (select 1 from messages m where m.channel_id = message_mentions.channel_id and m.ts = message_mentions.ts and m.workspace_id <> ?)`
+			where = nativeMentionOwnership
 		}
 		where += " and " + selected
 		for _, channel := range scope.Channels {

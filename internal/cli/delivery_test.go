@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,12 +54,67 @@ func deliveryCLIFixture(t *testing.T) (string, string, string, *App, *bytes.Buff
 	app := &App{Stdout: &output, Stderr: &output, configPath: "untouched-config-canary"}
 	return db, scope, outbox, app, &output
 }
+
+func deliveryOutboxState(t *testing.T, ctx context.Context, path string) remotedelivery.OutboxState {
+	t.Helper()
+	o, err := remotedelivery.OpenCurrentOutbox(ctx, path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, o.Close()) }()
+	state, err := o.State(ctx)
+	require.NoError(t, err)
+	return state
+}
+
+func deliveryPartBodies(t *testing.T, ctx context.Context, outbox, captureID string) [][]byte {
+	t.Helper()
+	ro, err := crawlstore.OpenReadOnly(ctx, outbox)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ro.Close()) }()
+	rows, err := ro.DB().Query(`select body from parts where ?='' or capture_id=? order by part_index`, captureID, captureID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rows.Close()) }()
+	var bodies [][]byte
+	for rows.Next() {
+		var body []byte
+		require.NoError(t, rows.Scan(&body))
+		bodies = append(bodies, body)
+	}
+	require.NoError(t, rows.Err())
+	require.NotEmpty(t, bodies)
+	return bodies
+}
+
+func expectedSeedRequest(seedID string, index, count int) (string, string) {
+	const base = "/v1/apps/slacrawl/archives/fixture/seeds"
+	prefix := "seed1:" + seedID + ":"
+	switch index {
+	case 0:
+		return base, prefix + "begin"
+	case count - 1:
+		return base + "/" + seedID + "/complete", prefix + "complete"
+	default:
+		chunk := strconv.Itoa(index - 1)
+		return base + "/" + seedID + "/chunks/" + chunk, prefix + chunk
+	}
+}
+
+func deliveryReceipt(id string, sequence int, body []byte) remote.ChangeReceipt {
+	return remote.ChangeReceipt{App: "slacrawl", Archive: "fixture", BindingID: "fixture-binding", BatchID: id, Cursor: id, Sequence: strconv.Itoa(sequence), PayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+}
+
 func deliveryInitArgs(db, scope, outbox, origin string) []string {
 	return []string{"--json", "delivery", "init", "--db", db, "--scope", scope, "--outbox", outbox, "--origin", origin, "--archive", "fixture", "--binding", "fixture-binding"}
 }
-func deliveryStageArgs(db, scope, outbox string) []string {
-	return []string{"delivery", "stage-seed", "--json", "--db", db, "--scope", scope, "--outbox", outbox, "--max-rows", "100", "--max-native-bytes", "1048576", "--max-encoded-bytes", "1048576", "--timeout", "10s"}
+
+func deliveryStageArgs(command, db, scope, outbox string, limit int) []string {
+	countFlag := "--max-events"
+	if command == "stage-seed" {
+		countFlag = "--max-rows"
+	}
+	return []string{"delivery", command, "--json", "--db", db, "--scope", scope, "--outbox", outbox,
+		countFlag, strconv.Itoa(limit), "--max-native-bytes", "1048576", "--max-encoded-bytes", "1048576", "--timeout", "10s"}
 }
+
 func deliveryArgs(outbox string, parts int) []string {
 	return []string{"delivery", "deliver", "--json", "--outbox", outbox, "--max-parts", strconv.Itoa(parts), "--timeout", "10s"}
 }
@@ -87,26 +143,16 @@ func TestDeliveryCLIStagesExactBytesAndResumesWithoutSource(t *testing.T) {
 		index--
 		require.Less(t, index, len(bodies))
 		require.Equal(t, bodies[index], body)
-		suffix := strconv.Itoa(index - 1)
-		path := "/v1/apps/slacrawl/archives/fixture/seeds/" + seedID + "/chunks/" + suffix
-		if index == 0 {
-			suffix = "begin"
-			path = "/v1/apps/slacrawl/archives/fixture/seeds"
-		}
-		if index == len(bodies)-1 {
-			suffix = "complete"
-			path = "/v1/apps/slacrawl/archives/fixture/seeds/" + seedID + "/complete"
-		}
+		path, id := expectedSeedRequest(seedID, index, len(bodies))
 		require.Equal(t, path, r.URL.Path)
-		id := "seed1:" + seedID + ":" + suffix
-		require.NoError(t, json.NewEncoder(w).Encode(remote.ChangeReceipt{App: "slacrawl", Archive: "fixture", BindingID: "fixture-binding", BatchID: id, Cursor: id, Sequence: strconv.Itoa(index + 1), PayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(body))}))
+		require.NoError(t, json.NewEncoder(w).Encode(deliveryReceipt(id, index+1, body)))
 	}))
 	defer server.Close()
 	app.httpClient = server.Client()
 	require.NoError(t, app.Run(context.Background(), deliveryInitArgs(db, scope, outbox, server.URL)))
 	require.Contains(t, output.String(), `"baseline_state": "unqualified"`)
 	output.Reset()
-	require.NoError(t, app.Run(context.Background(), deliveryStageArgs(db, scope, outbox)))
+	require.NoError(t, app.Run(context.Background(), deliveryStageArgs("stage-seed", db, scope, outbox, 100)))
 	var staged deliveryOutput
 	require.NoError(t, json.Unmarshal(output.Bytes(), &staged))
 	require.Equal(t, "staged", staged.Status)
@@ -119,18 +165,7 @@ func TestDeliveryCLIStagesExactBytesAndResumesWithoutSource(t *testing.T) {
 	require.Equal(t, before, after)
 	// Inspect the durable fixture through the read-only owner, independently of
 	// the sender. HTTP must receive these exact bytes, not a newly captured seed.
-	ro, err := crawlstore.OpenReadOnly(context.Background(), outbox)
-	require.NoError(t, err)
-	rows, err := ro.DB().Query(`select body from parts order by part_index`)
-	require.NoError(t, err)
-	for rows.Next() {
-		var body []byte
-		require.NoError(t, rows.Scan(&body))
-		bodies = append(bodies, body)
-	}
-	require.NoError(t, rows.Err())
-	require.NoError(t, rows.Close())
-	require.NoError(t, ro.Close())
+	bodies = deliveryPartBodies(t, t.Context(), outbox, "")
 	plan, err := remote.DecodeSlackSeedManifest(bodies[0])
 	require.NoError(t, err)
 	seedID = plan.Manifest().SeedID
@@ -184,37 +219,25 @@ func TestDeliveryCLIAdmissionFailuresDoNotCreateOrStage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before, unchanged)
 	for _, change := range []struct{ flag, value string }{{"--max-rows", "0"}, {"--max-native-bytes", "0"}, {"--max-encoded-bytes", "0"}, {"--timeout", "0s"}} {
-		args := deliveryStageArgs(db, scope, outbox)
-		for i := range args {
-			if args[i] == change.flag {
-				args[i+1] = change.value
-			}
-		}
+		args := deliveryStageArgs("stage-seed", db, scope, outbox, 100)
+		index := slices.Index(args, change.flag)
+		require.GreaterOrEqual(t, index, 0)
+		args[index+1] = change.value
 		require.Error(t, app.Run(ctx, args))
 	}
-	// A bounded capture refusal and a different physical file cannot stage.
-	args := deliveryStageArgs(db, scope, outbox)
-	for i := range args {
-		if args[i] == "--max-rows" {
-			args[i+1] = "1"
-		}
-	}
+	args := deliveryStageArgs("stage-seed", db, scope, outbox, 1)
 	require.ErrorIs(t, app.Run(ctx, args), store.ErrNativeLimit)
 	copied := filepath.Join(t.TempDir(), "copy.db")
 	require.NoError(t, os.WriteFile(copied, original, 0o600))
-	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs(copied, scope, outbox)), store.ErrNativeBaseline)
+	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-seed", copied, scope, outbox, 100)), store.ErrNativeBaseline)
 	scopeBytes, err := os.ReadFile(scope)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(scope, bytes.ReplaceAll(scopeBytes, []byte(`"T1"`), []byte(`"T2"`)), 0o600))
-	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs(db, scope, outbox)), remotedelivery.ErrOutboxBaseline)
+	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-seed", db, scope, outbox, 100)), remotedelivery.ErrOutboxBaseline)
 	require.NoError(t, os.WriteFile(scope, scopeBytes, 0o600))
-	o, err := remotedelivery.OpenCurrentOutbox(ctx, outbox)
-	require.NoError(t, err)
-	state, err := o.State(ctx)
-	require.NoError(t, err)
+	state := deliveryOutboxState(t, ctx, outbox)
 	require.Empty(t, state.PendingCaptureID)
 	require.Equal(t, "unqualified", state.BaselineState)
-	require.NoError(t, o.Close())
 	after, err := os.ReadFile(db)
 	require.NoError(t, err)
 	require.Equal(t, original, after)
@@ -226,11 +249,26 @@ func TestDeliveryCLIAdmissionFailuresDoNotCreateOrStage(t *testing.T) {
 	require.NoError(t, st.Close())
 	legacy, err := os.ReadFile(db)
 	require.NoError(t, err)
-	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs(db, scope, outbox)), store.ErrNativeBaseline)
+	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-seed", db, scope, outbox, 100)), store.ErrNativeBaseline)
 	after, err = os.ReadFile(db)
 	require.NoError(t, err)
 	require.Equal(t, legacy, after)
 	require.NotContains(t, output.String(), "canary")
+}
+
+func TestDeliveryScopeBindsStateKeys(t *testing.T) {
+	_, path, _, _, _ := deliveryCLIFixture(t)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	key := `{"source_name":"api-bot","entity_type":"workspace","entity_id":"T1"}`
+	body := bytes.Replace(raw, []byte(`"sync_state_keys":[]`), []byte(`"sync_state_keys": [ `+key+` ]`), 1)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	scope, digest, err := readDeliveryScope(t.Context(), path)
+	require.NoError(t, err)
+	require.Equal(t, []store.NativeSyncStateKey{{SourceName: "api-bot", EntityType: "workspace", EntityID: "T1"}}, scope.SyncStateKeys)
+	want, err := store.NativeCaptureScopeSHA256(scope)
+	require.NoError(t, err)
+	require.Equal(t, want, digest)
 }
 
 func TestDeliveryCLIScopeIsExplicitBoundedAndStrict(t *testing.T) {
@@ -288,24 +326,11 @@ func TestDeliveryCLIStagedHoldIsVisibleAndNotQualified(t *testing.T) {
 	require.NoError(t, os.WriteFile(scope, body, 0o600))
 	require.NoError(t, app.Run(context.Background(), deliveryInitArgs(db, scope, outbox, "http://127.0.0.1:1")))
 	output.Reset()
-	require.ErrorIs(t, app.Run(context.Background(), deliveryStageArgs(db, scope, outbox)), remotedelivery.ErrSeedBaselineHeld)
+	require.ErrorIs(t, app.Run(context.Background(), deliveryStageArgs("stage-seed", db, scope, outbox, 100)), remotedelivery.ErrSeedBaselineHeld)
 	require.Contains(t, output.String(), `"baseline_state": "unqualified"`)
 	require.Contains(t, output.String(), `"baseline_hold": "ambiguous_keys"`)
 	require.Contains(t, output.String(), `"native_anchor"`)
-	require.ErrorIs(t, app.Run(context.Background(), deliveryStageArgs(db, scope, outbox)), remotedelivery.ErrPendingCapture)
-}
-
-func deliveryChangesArgs(db, scope, outbox string) []string {
-	args := deliveryStageArgs(db, scope, outbox)
-	for i, arg := range args {
-		if arg == "stage-seed" {
-			args[i] = "stage-changes"
-		}
-		if arg == "--max-rows" {
-			args[i] = "--max-events"
-		}
-	}
-	return args
+	require.ErrorIs(t, app.Run(context.Background(), deliveryStageArgs("stage-seed", db, scope, outbox, 100)), remotedelivery.ErrPendingCapture)
 }
 
 func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
@@ -339,30 +364,11 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 	defer server.Close()
 	app.httpClient = server.Client()
 	t.Setenv(remote.DefaultTokenEnv, "changes-token-canary")
-	readState := func() remotedelivery.OutboxState {
-		o, err := remotedelivery.OpenCurrentOutbox(ctx, outbox)
-		require.NoError(t, err)
-		state, err := o.State(ctx)
-		require.NoError(t, err)
-		require.NoError(t, o.Close())
-		return state
-	}
+	readState := func() remotedelivery.OutboxState { return deliveryOutboxState(t, ctx, outbox) }
 	var serviceSequence int
 	queuePending := func() [][]byte {
 		state := readState()
-		ro, err := crawlstore.OpenReadOnly(ctx, outbox)
-		require.NoError(t, err)
-		rows, err := ro.DB().Query(`select body from parts where capture_id=? order by part_index`, state.PendingCaptureID)
-		require.NoError(t, err)
-		var bodies [][]byte
-		for rows.Next() {
-			var body []byte
-			require.NoError(t, rows.Scan(&body))
-			bodies = append(bodies, body)
-		}
-		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
-		require.NoError(t, ro.Close())
+		bodies := deliveryPartBodies(t, ctx, outbox, state.PendingCaptureID)
 		mu.Lock()
 		defer mu.Unlock()
 		require.Empty(t, queue)
@@ -370,20 +376,10 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 			path := "/v1/apps/slacrawl/archives/fixture/changes"
 			id := (remote.ChangeBatch{CaptureID: state.PendingCaptureID, PartIndex: i}).BatchID()
 			if state.PendingKind == "seed" {
-				suffix := strconv.Itoa(i - 1)
-				path = "/v1/apps/slacrawl/archives/fixture/seeds/" + state.PendingCaptureID + "/chunks/" + suffix
-				if i == 0 {
-					suffix = "begin"
-					path = "/v1/apps/slacrawl/archives/fixture/seeds"
-				}
-				if i == len(bodies)-1 {
-					suffix = "complete"
-					path = "/v1/apps/slacrawl/archives/fixture/seeds/" + state.PendingCaptureID + "/complete"
-				}
-				id = "seed1:" + state.PendingCaptureID + ":" + suffix
+				path, id = expectedSeedRequest(state.PendingCaptureID, i, len(bodies))
 			}
 			serviceSequence++
-			queue = append(queue, request{body, path, remote.ChangeReceipt{App: "slacrawl", Archive: "fixture", BindingID: "fixture-binding", BatchID: id, Cursor: id, Sequence: strconv.Itoa(serviceSequence), PayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(body))}})
+			queue = append(queue, request{body, path, deliveryReceipt(id, serviceSequence, body)})
 		}
 		return bodies
 	}
@@ -391,20 +387,18 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 		return "slacrawl-native-v1:" + cursor.GenerationID + ":" + strconv.FormatInt(cursor.Sequence, 10) + ":" + cursor.EntryID
 	}
 	require.NoError(t, app.Run(ctx, deliveryInitArgs(db, scope, outbox, server.URL)))
-	require.ErrorIs(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)), remotedelivery.ErrOutboxBaseline)
-	require.NoError(t, app.Run(ctx, deliveryStageArgs(db, scope, outbox)))
+	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)), remotedelivery.ErrOutboxBaseline)
+	require.NoError(t, app.Run(ctx, deliveryStageArgs("stage-seed", db, scope, outbox, 100)))
 	queuePending()
 	require.NoError(t, app.Run(ctx, deliveryArgs(outbox, 64)))
 	seeded := readState()
 	require.Equal(t, remotedelivery.BaselineQualified, seeded.BaselineState)
 	saved := seeded
 	for _, bound := range []struct{ flag, value string }{{"--max-events", "0"}, {"--max-encoded-bytes", "268435457"}} {
-		args := deliveryChangesArgs(db, scope, outbox)
-		for i := range args {
-			if args[i] == bound.flag {
-				args[i+1] = bound.value
-			}
-		}
+		args := deliveryStageArgs("stage-changes", db, scope, outbox, 100)
+		index := slices.Index(args, bound.flag)
+		require.GreaterOrEqual(t, index, 0)
+		args[index+1] = bound.value
 		require.ErrorContains(t, app.Run(ctx, args), "bounds")
 		require.Empty(t, readState().PendingCaptureID)
 	}
@@ -417,7 +411,7 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 		require.NoError(t, err)
 		callsBefore := calls.Load()
 		output.Reset()
-		require.NoError(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)))
+		require.NoError(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)))
 		require.Equal(t, callsBefore, calls.Load())
 		nativeAfter, err := os.ReadFile(db)
 		require.NoError(t, err)
@@ -430,7 +424,7 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 		pending := readState()
 		require.Equal(t, saved.Baseline, pending.Baseline)
 		require.Equal(t, saved.ServerCursor, pending.ServerCursor)
-		require.ErrorIs(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)), remotedelivery.ErrPendingCapture)
+		require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)), remotedelivery.ErrPendingCapture)
 		bodies := queuePending()
 		require.Len(t, bodies, 1)
 		batch, err := remote.DecodeChangeBatch(bodies[0])
@@ -448,7 +442,7 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 	require.NoError(t, err)
 	callsBefore := calls.Load()
 	output.Reset()
-	require.NoError(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)))
+	require.NoError(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)))
 	require.Contains(t, output.String(), `"status": "no_native_progress"`)
 	require.NotContains(t, output.String(), `"capture_id"`)
 	after, err := os.ReadFile(outbox)
@@ -461,7 +455,7 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U1", WorkspaceID: "T1", Name: "private-user-canary", RawJSON: "{}", UpdatedAt: time.Unix(1710000010, 0).UTC()}))
 	require.NoError(t, st.Close())
-	require.NoError(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)))
+	require.NoError(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)))
 	bodies := queuePending()
 	require.Len(t, bodies, 1)
 	empty, err := remote.DecodeChangeBatch(bodies[0])
@@ -483,7 +477,7 @@ func TestDeliveryCLIChangesUseLatestCompletedBaseline(t *testing.T) {
 	require.NoError(t, st.Close())
 	before, err = os.ReadFile(outbox)
 	require.NoError(t, err)
-	require.ErrorIs(t, app.Run(ctx, deliveryChangesArgs(db, scope, outbox)), store.ErrNativeBaseline)
+	require.ErrorIs(t, app.Run(ctx, deliveryStageArgs("stage-changes", db, scope, outbox, 100)), store.ErrNativeBaseline)
 	after, err = os.ReadFile(outbox)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
