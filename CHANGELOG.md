@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update the OS keyring, terminal and date formatting dependencies, container images, and CI tools, including the CodeQL security fix. Thanks @dependabot (#360–#364).
+
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.
 - Refresh Crawlkit, terminal and Go support dependencies, security tools, and CI actions; build with Go 1.27.5 while retaining the Go 1.27.0 minimum and dependency cooldown. Thanks @dependabot (#353).
 
