@@ -71,16 +71,10 @@ func (r rejectingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 func TestAPIIncrementalCLIRequiresCoverageAndResumesPendingRange(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	cfg := config.Default()
-	cfg.DBPath, cfg.CacheDir, cfg.LogDir = filepath.Join(dir, "archive.db"), filepath.Join(dir, "cache"), filepath.Join(dir, "logs")
-	cfg.Share.RepoPath = filepath.Join(dir, "share")
-	cfg.Share.Remote, cfg.Share.AutoUpdate = "", false
-	cfg.Slack.Desktop.Enabled, cfg.Slack.User.Enabled, cfg.Slack.App.Enabled = false, false, false
-	cfg.Slack.Bot.TokenEnv = "SLACRAWL_INCREMENTAL_BOT"
-	cfg.Sync.IncludeDMs, cfg.Sync.FileMedia = new(false), new(false)
+	cfg, configPath := userPrimaryConfig(t)
+	cfg.Slack.User.Enabled, cfg.Slack.App.Enabled = false, false
+	cfg.Sync.IncludeDMs = new(false)
 	t.Setenv(cfg.Slack.Bot.TokenEnv, "fixture-bot")
-	configPath := filepath.Join(dir, "config.toml")
 	require.NoError(t, cfg.Save(configPath))
 	st, err := store.Open(cfg.DBPath)
 	require.NoError(t, err)
@@ -164,12 +158,13 @@ func TestAPIIncrementalCLIRequiresCoverageAndResumesPendingRange(t *testing.T) {
 
 	empty = true
 	require.NoError(t, run())
-	require.Nil(t, read().Pending)
-	require.NotEqual(t, completed.Latest, read().Latest, "empty history must advance its requested horizon")
+	afterEmpty := read()
+	require.Nil(t, afterEmpty.Pending)
+	require.NotEqual(t, completed.Latest, afterEmpty.Latest, "empty history must advance its requested horizon")
 
 	st, err = store.Open(cfg.DBPath)
 	require.NoError(t, err)
-	unbounded := read()
+	unbounded := afterEmpty
 	unbounded.Pending = new("")
 	unbounded.Generation = "retained-full-attempt"
 	unbounded.PendingLatest = unbounded.Latest
