@@ -30,3 +30,38 @@ func slackTSLowerBound(t time.Time) string {
 	}
 	return slackTSBoundary(t)
 }
+
+func reportTime(now time.Time) time.Time {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.UTC()
+}
+
+func lookback(d, fallback time.Duration) time.Duration {
+	if d == 0 {
+		return fallback
+	}
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+// All message summaries accept a channel ID or its workspace-local name.
+func messageWindow(since, until time.Time, workspaceID, channel string) (string, []any) {
+	clause := `
+from messages m
+left join channels c on c.id = m.channel_id and c.workspace_id = m.workspace_id
+where ` + messageWindowSQL
+	args := []any{slackTSLowerBound(since), slackTSBoundary(until)}
+	if workspaceID != "" {
+		clause += " and m.workspace_id = ?"
+		args = append(args, workspaceID)
+	}
+	if channel != "" {
+		clause += " and (m.channel_id = ? or c.name = ?)"
+		args = append(args, channel, channel)
+	}
+	return clause, args
+}

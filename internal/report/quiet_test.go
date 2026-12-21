@@ -2,7 +2,6 @@ package report
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,10 +11,7 @@ import (
 )
 
 func TestBuildQuiet(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "quiet.db")
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
