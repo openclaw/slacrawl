@@ -340,16 +340,24 @@ func (o *Outbox) Stage(ctx context.Context, capture store.NativeCapture, limits 
 	if err != nil {
 		return "", err
 	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return "", err
-	}
-	id := hex.EncodeToString(random[:])
+	id := newCaptureID()
 	parts, err := encodeOutboxParts(state, id, from, through, changes, limits)
 	if err != nil {
 		return "", err
 	}
-	err = o.write(ctx, func(conn *sql.Conn) error {
+	return o.persistCapture(ctx, state, id, &from, through, "", parts)
+}
+
+func newCaptureID() string {
+	var random [16]byte
+	rand.Read(random[:])
+	return hex.EncodeToString(random[:])
+}
+
+// Recheck ownership under the writer lock before saving any part. A seed has no
+// starting cursor and may be held indefinitely while its keys are ambiguous.
+func (o *Outbox) persistCapture(ctx context.Context, state OutboxState, id string, from *string, through, hold string, parts [][]byte) (string, error) {
+	err := o.write(ctx, func(conn *sql.Conn) error {
 		current, err := readOutboxState(ctx, conn)
 		if err != nil {
 			return err
@@ -357,10 +365,14 @@ func (o *Outbox) Stage(ctx context.Context, capture store.NativeCapture, limits 
 		if current.PendingCaptureID != "" {
 			return ErrPendingCapture
 		}
-		if current.Registration != state.Registration || current.Baseline != state.Baseline || current.ServerCursor != state.ServerCursor {
+		if current.BaselineState != state.BaselineState || current.Registration != state.Registration || current.Baseline != state.Baseline || current.ServerCursor != state.ServerCursor {
 			return ErrOutboxBaseline
 		}
-		if _, err := conn.ExecContext(ctx, `insert into captures(capture_id,native_from,native_through,initial_expected_cursor,part_count) values(?,?,?,?,?)`, id, from, through, state.ServerCursor, len(parts)); err != nil {
+		kind := "changes"
+		if from == nil {
+			kind = "seed"
+		}
+		if _, err := conn.ExecContext(ctx, `insert into captures(capture_id,native_from,native_through,initial_expected_cursor,part_count,kind,baseline_hold) values(?,?,?,?,?,?,?)`, id, from, through, state.ServerCursor, len(parts), kind, hold); err != nil {
 			return err
 		}
 		for i, body := range parts {

@@ -80,34 +80,41 @@ func (t nativeChangeTable) appendSQL(alias, operation, condition string) string 
  select '%s', '%s', %s, %s where %s;`, t.name, operation, t.key(alias), t.scope(alias), condition)
 }
 
+func (t nativeChangeTable) columns(ctx context.Context, q storedb.DBTX) ([]string, error) {
+	rows, err := q.QueryContext(ctx, "pragma table_info("+t.name+")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var def any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
+			return nil, err
+		}
+		columns = append(columns, name)
+	}
+	return columns, rows.Err()
+}
+
 // The source schema owns the column list. Include every native column (including
 // timestamps) so an admitted update cannot disappear from the journal.
 func nativeChangeTriggers(ctx context.Context, q storedb.DBTX) (map[string]string, error) {
 	triggers := make(map[string]string)
 	for _, table := range nativeChangeTables {
-		rows, err := q.QueryContext(ctx, "pragma table_info("+table.name+")")
+		columns, err := table.columns(ctx, q)
 		if err != nil {
 			return nil, err
 		}
-		var changed []string
-		for rows.Next() {
-			var cid, notNull, pk int
-			var name, typ string
-			var def any
-			if err := rows.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			quoted := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
-			changed = append(changed, "old."+quoted+" is not new."+quoted)
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		if len(changed) == 0 {
+		if len(columns) == 0 {
 			return nil, fmt.Errorf("native journal source table missing: %s", table.name)
+		}
+		changed := make([]string, len(columns))
+		for i, column := range columns {
+			quoted := nativeSQLIdentifier(column)
+			changed[i] = "old." + quoted + " is not new." + quoted
 		}
 		var moved []string
 		for _, key := range table.keys {
@@ -226,7 +233,7 @@ func ensureNativeChanges(ctx context.Context, q storedb.DBTX) error {
 		return err
 	}
 	for _, name := range names {
-		if _, err := q.ExecContext(ctx, `drop trigger "`+strings.ReplaceAll(name, `"`, `""`)+`"`); err != nil {
+		if _, err := q.ExecContext(ctx, "drop trigger "+nativeSQLIdentifier(name)); err != nil {
 			return err
 		}
 	}
@@ -277,6 +284,10 @@ func readNativeChangeStatus(ctx context.Context, q storedb.DBTX) (*NativeChangeS
 	if version < 9 {
 		return nil, nil
 	}
+	return validatedNativeChangeStatus(ctx, q)
+}
+
+func validatedNativeChangeStatus(ctx context.Context, q storedb.DBTX) (*NativeChangeStatus, error) {
 	if err := validateNativeChanges(ctx, q); err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -135,39 +136,48 @@ func CaptureNativeChanges(ctx context.Context, path string, request NativeCaptur
 	if request.ScopeSHA256 != nativeDigest(canonical) || request.Baseline.ScopeSHA256 != request.ScopeSHA256 {
 		return NativeCapture{}, ErrNativeScope
 	}
+	return readNativeSnapshot(ctx, path, request.Baseline.File, "capture", func(tx *sql.Tx) (NativeCapture, error) {
+		capture, err := readNativeCapture(ctx, tx, request)
+		capture.File = request.Baseline.File
+		return capture, err
+	})
+}
+
+// Only expose a snapshot after the original archive identity, commit and close
+// have all been confirmed. Both readers must discard partial results on error.
+func readNativeSnapshot[T any](ctx context.Context, path string, expected NativeFileIdentity, kind string, read func(*sql.Tx) (T, error)) (value T, err error) {
+	var zero T
 	identity, err := NativeArchiveFileIdentity(path)
-	if err != nil || identity != request.Baseline.File {
-		return NativeCapture{}, ErrNativeBaseline
+	if err != nil || identity != expected {
+		return zero, ErrNativeBaseline
 	}
 	source, err := crawlstore.OpenReadOnly(ctx, path)
 	if err != nil {
-		return NativeCapture{}, errors.New("cannot open native capture source read-only")
+		return zero, fmt.Errorf("cannot open native %s source read-only", kind)
 	}
-	defer source.Close()
+	defer func() {
+		err = cmp.Or(err, source.Close(), ctx.Err())
+		if err != nil {
+			value = zero
+		}
+	}()
 	tx, err := source.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return NativeCapture{}, err
+		return zero, err
 	}
 	defer tx.Rollback()
-	captured, err := readNativeCapture(ctx, tx, request)
+	value, err = read(tx)
 	if err != nil {
-		return NativeCapture{}, err
+		return zero, err
 	}
 	after, err := NativeArchiveFileIdentity(path)
 	if err != nil || after != identity {
-		return NativeCapture{}, ErrNativeBaseline
+		return zero, ErrNativeBaseline
 	}
 	if err := tx.Commit(); err != nil {
-		return NativeCapture{}, err
+		return zero, err
 	}
-	if err := source.Close(); err != nil {
-		return NativeCapture{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return NativeCapture{}, err
-	}
-	captured.File = identity
-	return captured, nil
+	return value, nil
 }
 
 type nativeCaptureBudget struct{ remaining int64 }
@@ -196,7 +206,7 @@ func readNativeCapture(ctx context.Context, tx *sql.Tx, request NativeCaptureReq
 	if version != schemaVersion {
 		return NativeCapture{}, ErrNativeBaseline
 	}
-	status, err := readNativeChangeStatus(ctx, tx)
+	status, err := validatedNativeChangeStatus(ctx, tx)
 	if err != nil {
 		return NativeCapture{}, fmt.Errorf("%w: journal validation failed", ErrNativeBaseline)
 	}
@@ -422,37 +432,28 @@ func nativeSQLIdentifier(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }
 
+const nativeMentionOwnership = `not exists (select 1 from messages m where m.channel_id = message_mentions.channel_id and m.ts = message_mentions.ts and m.workspace_id <> ?)`
+
 type nativeCaptureRowPlan struct {
-	columns []string
-	sizeSQL string
+	columns     []string
+	columnBytes int64
+	sizeSQL     string
 }
 
 func prepareNativeCaptureRow(ctx context.Context, tx *sql.Tx, table nativeChangeTable) (nativeCaptureRowPlan, error) {
-	info, err := tx.QueryContext(ctx, "pragma table_info("+table.name+")")
+	columns, err := table.columns(ctx, tx)
 	if err != nil {
 		return nativeCaptureRowPlan{}, err
 	}
-	plan := nativeCaptureRowPlan{}
-	var sizes []string
-	for info.Next() {
-		var cid, notNull, pk int
-		var name, typ string
-		var def any
-		if err := info.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
-			_ = info.Close()
-			return nativeCaptureRowPlan{}, err
-		}
-		plan.columns = append(plan.columns, name)
-		quoted := nativeSQLIdentifier(name)
-		sizes = append(sizes, "case typeof("+quoted+") when 'null' then 1 when 'integer' then 9 else 1+length(cast("+quoted+" as blob)) end")
-	}
-	err = info.Err()
-	_ = info.Close()
-	if err != nil {
-		return nativeCaptureRowPlan{}, err
-	}
-	if len(sizes) == 0 {
+	if len(columns) == 0 {
 		return nativeCaptureRowPlan{}, ErrNativeData
+	}
+	plan := nativeCaptureRowPlan{columns: columns}
+	sizes := make([]string, len(columns))
+	for i, column := range columns {
+		plan.columnBytes += int64(len(column))
+		quoted := nativeSQLIdentifier(column)
+		sizes[i] = "case typeof(" + quoted + ") when 'null' then 1 when 'integer' then 9 else 1+length(cast(" + quoted + " as blob)) end"
 	}
 	plan.sizeSQL = strings.Join(sizes, " + ")
 	return plan, nil
@@ -477,7 +478,7 @@ func readNativeCaptureRow(ctx context.Context, tx *sql.Tx, table nativeChangeTab
 		args = append(args, scope.WorkspaceID)
 	}
 	if table.name == "message_mentions" {
-		where = append(where, `not exists (select 1 from messages m where m.channel_id = message_mentions.channel_id and m.ts = message_mentions.ts and m.workspace_id <> ?)`)
+		where = append(where, nativeMentionOwnership)
 		args = append(args, scope.WorkspaceID)
 	}
 	suffix := " from " + nativeSQLIdentifier(table.name) + " where " + strings.Join(where, " and ")
@@ -489,10 +490,7 @@ func readNativeCaptureRow(ctx context.Context, tx *sql.Tx, table nativeChangeTab
 	if err != nil {
 		return NativeCaptureRow{}, false, err
 	}
-	for _, name := range row.Columns {
-		size += int64(len(name))
-	}
-	if err := budget.take(size); err != nil {
+	if err := budget.take(size + plan.columnBytes); err != nil {
 		return NativeCaptureRow{}, false, err
 	}
 	values := make([]any, len(row.Columns))

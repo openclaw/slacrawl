@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,8 +17,7 @@ import (
 
 const deliveryScopeMaxBytes = 1 << 20
 
-// This operator document is local admission, not a service payload. Explicit
-// spelling/order follows the existing export selection input contract.
+// Field order is part of the operator input contract.
 type deliveryScopeDocument struct {
 	Version               int                        `json:"version"`
 	WorkspaceID           string                     `json:"workspace_id"`
@@ -72,6 +70,7 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 	var maxRows, maxNativeBytes, maxEncodedBytes int64
 	var maxParts, maxEvents int
 	staging := command == "stage-seed" || command == "stage-changes" || command == "cycle"
+	delivering := command == "deliver" || command == "cycle"
 	var timeout time.Duration
 	if command != "deliver" {
 		fs.StringVar(&db, "db", "", "absolute existing native archive (required)")
@@ -91,7 +90,7 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 		fs.Int64Var(&maxNativeBytes, "max-native-bytes", 0, "positive native scalar/metadata byte limit, not RSS (required)")
 		fs.Int64Var(&maxEncodedBytes, "max-encoded-bytes", 0, "positive total encoded request byte limit (required)")
 	}
-	if command == "deliver" || command == "cycle" {
+	if delivering {
 		fs.IntVar(&maxParts, "max-parts", 0, "request limit, 1..64 (required)")
 		fs.StringVar(&tokenEnv, "token-env", remote.DefaultTokenEnv, "environment variable holding the service token")
 	}
@@ -113,14 +112,17 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 	if command != "init" && timeout <= 0 {
 		return errors.New("delivery requires a positive --timeout")
 	}
-	maxPartsForStage := remote.MaxChangeParts
-	if command == "stage-seed" {
-		maxPartsForStage = remote.MaxSeedChunks + 2
+	if staging {
+		maxPartsForStage, count := remote.MaxChangeParts, int64(maxEvents)
+		if command == "stage-seed" {
+			maxPartsForStage, count = remote.MaxSeedChunks+2, maxRows
+		}
+		maxEncoded := int64(remote.MaxChangeBytes) * int64(maxPartsForStage)
+		if count <= 0 || maxNativeBytes <= 0 || maxEncodedBytes <= 0 || maxEncodedBytes > maxEncoded {
+			return errors.New("staging requires positive event/row, native-byte and encoded-byte bounds within the documented per-command maximum")
+		}
 	}
-	if staging && (maxNativeBytes <= 0 || maxEncodedBytes <= 0 || maxEncodedBytes > int64(remote.MaxChangeBytes)*int64(maxPartsForStage) || (command == "stage-seed" && maxRows <= 0) || ((command == "stage-changes" || command == "cycle") && maxEvents <= 0)) {
-		return errors.New("staging requires positive event/row, native-byte and encoded-byte bounds within the documented per-command maximum")
-	}
-	if (command == "deliver" || command == "cycle") && (maxParts < 1 || maxParts > remote.MaxChangeParts || strings.TrimSpace(tokenEnv) == "") {
+	if delivering && (maxParts < 1 || maxParts > remote.MaxChangeParts || strings.TrimSpace(tokenEnv) == "") {
 		return errors.New("deliver requires --max-parts 1..64 and a nonempty token environment variable name")
 	}
 	format, err := resolveOutputFormat(*formatFlag, *jsonOut)
@@ -130,13 +132,8 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if command != "init" {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
 	if command == "init" {
-		scope, err := readDeliveryScope(ctx, scopePath)
+		scope, _, err := readDeliveryScope(ctx, scopePath)
 		if err != nil {
 			return deliveryCommandError("read scope", err)
 		}
@@ -153,6 +150,8 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 		}
 		return a.writeOutput("Delivery", deliveryOutput{Status: "initialized", BaselineState: remotedelivery.BaselineUnqualified}, format, false)
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	request := deliveryRequest{
 		outbox: *outboxPath, db: db, scopePath: scopePath, tokenEnv: tokenEnv,
 		seed:     store.NativeSeedLimits{MaxRows: maxRows, MaxBytes: maxNativeBytes},
@@ -169,20 +168,20 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 		}
 		return err
 	}
-	for _, phase := range []string{"resume", "capture", "deliver"} {
-		operation := "deliver"
-		if phase == "capture" {
-			operation = "stage-changes"
-		}
+	for _, step := range []struct{ phase, command string }{
+		{"resume", "deliver"},
+		{"capture", "stage-changes"},
+		{"deliver", "deliver"},
+	} {
 		var output deliveryOutput
 		err := ctx.Err()
 		if err == nil {
-			output, err = a.executeDelivery(ctx, operation, request)
+			output, err = a.executeDelivery(ctx, step.command, request)
 		}
 		if output.Status == "" {
 			output.Status = "failed"
 		}
-		output.Phase = phase
+		output.Phase = step.phase
 		if writeErr := a.writeOutput("Delivery", output, format, false); writeErr != nil {
 			return writeErr
 		}
@@ -208,9 +207,10 @@ type deliveryRequest struct {
 func (a *App) executeDelivery(ctx context.Context, command string, request deliveryRequest) (deliveryOutput, error) {
 	staging := command == "stage-seed" || command == "stage-changes"
 	var scope store.NativeCaptureScope
+	var digest string
 	if staging {
 		var err error
-		scope, err = readDeliveryScope(ctx, request.scopePath)
+		scope, digest, err = readDeliveryScope(ctx, request.scopePath)
 		if err != nil {
 			return deliveryOutput{}, deliveryCommandError("read scope", err)
 		}
@@ -228,10 +228,6 @@ func (a *App) executeDelivery(ctx context.Context, command string, request deliv
 	if staging {
 		if state.PendingCaptureID != "" {
 			return deliveryOutput{}, remotedelivery.ErrPendingCapture
-		}
-		digest, err := store.NativeCaptureScopeSHA256(scope)
-		if err != nil {
-			return deliveryOutput{}, deliveryCommandError("validate scope", err)
 		}
 		requiredBaseline := remotedelivery.BaselineUnqualified
 		if command == "stage-changes" {
@@ -289,31 +285,27 @@ func (a *App) executeDelivery(ctx context.Context, command string, request deliv
 	return output, nil
 }
 
-func readDeliveryScope(ctx context.Context, path string) (store.NativeCaptureScope, error) {
+func readDeliveryScope(ctx context.Context, path string) (store.NativeCaptureScope, string, error) {
 	body, err := readPrivateInput(ctx, path, deliveryScopeMaxBytes)
 	if err != nil {
-		return store.NativeCaptureScope{}, err
+		return store.NativeCaptureScope{}, "", err
 	}
 	var doc deliveryScopeDocument
-	if json.Unmarshal(body, &doc) != nil {
-		return store.NativeCaptureScope{}, store.ErrNativeScope
-	}
-	canonical, err := json.Marshal(doc)
-	var compact bytes.Buffer
-	if err != nil || json.Compact(&compact, body) != nil || !bytes.Equal(compact.Bytes(), canonical) || doc.Version != 1 || doc.Channels == nil || doc.SyncStateKeys == nil {
-		return store.NativeCaptureScope{}, store.ErrNativeScope
+	if json.Unmarshal(body, &doc) != nil || doc.Version != 1 || doc.Channels == nil || doc.SyncStateKeys == nil || !matchesCompactJSON(body, doc) {
+		return store.NativeCaptureScope{}, "", store.ErrNativeScope
 	}
 	scope := store.NativeCaptureScope{WorkspaceID: doc.WorkspaceID, IncludeWorkspaceUsers: doc.IncludeWorkspaceUsers}
 	for _, channel := range doc.Channels {
 		scope.Channels = append(scope.Channels, store.NativeChannelAdmission{ChannelID: channel.ChannelID, SHA256: channel.AdmissionSHA256})
 	}
 	for _, key := range doc.SyncStateKeys {
-		scope.SyncStateKeys = append(scope.SyncStateKeys, store.NativeSyncStateKey{SourceName: key.SourceName, EntityType: key.EntityType, EntityID: key.EntityID})
+		scope.SyncStateKeys = append(scope.SyncStateKeys, store.NativeSyncStateKey(key))
 	}
-	if _, err := store.NativeCaptureScopeSHA256(scope); err != nil {
-		return store.NativeCaptureScope{}, err
+	digest, err := store.NativeCaptureScopeSHA256(scope)
+	if err != nil {
+		return store.NativeCaptureScope{}, "", err
 	}
-	return scope, nil
+	return scope, digest, nil
 }
 
 // Source/SQLite/network errors can carry private rows, paths or credentials.

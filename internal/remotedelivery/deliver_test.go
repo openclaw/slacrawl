@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -99,10 +98,7 @@ func driverFixture(t *testing.T, origin string, count int) (*remotedelivery.Outb
 	st, source, request, _ := projectionFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	path := filepath.Join(t.TempDir(), "delivery.db")
-	o, err := remotedelivery.InitOutbox(ctx, path, remotedelivery.Registration{BindingID: "fixture-binding", Origin: origin, App: "slacrawl", Archive: "fixture", Profile: remotedelivery.PrivateArchiveProfile, Baseline: request.Baseline, ServerCursor: "seed:fixture"})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, o.Close()) })
+	path, o := registeredOutbox(t, ctx, request.Baseline, origin)
 	if count == 0 {
 		return o, path, store.NativeCapture{}, ctx
 	}
@@ -209,13 +205,7 @@ func TestDeliverPendingLostReplyResendsExactBytes(t *testing.T) {
 func TestDeliverPendingDoesNotFollowConcurrentSuccessor(t *testing.T) {
 	p, server := newDeliveryPeer(t)
 	st, source, request, ctx := projectionFixture(t)
-	path := filepath.Join(t.TempDir(), "delivery.db")
-	o, err := remotedelivery.InitOutbox(ctx, path, remotedelivery.Registration{
-		BindingID: "fixture-binding", Origin: server.URL, App: "slacrawl", Archive: "fixture",
-		Profile: remotedelivery.PrivateArchiveProfile, Baseline: request.Baseline, ServerCursor: "seed:fixture",
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, o.Close()) })
+	path, o := registeredOutbox(t, ctx, request.Baseline, server.URL)
 	writeCaptureMessages(t, st, ctx, 1)
 	first, err := store.CaptureNativeChanges(ctx, source, request)
 	require.NoError(t, err)

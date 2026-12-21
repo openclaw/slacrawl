@@ -45,11 +45,11 @@ type ProjectionManifest struct {
 // ProjectionReceipt describes bytes observed during verification, not their
 // future contents, producer authenticity or permission to publish them.
 type ProjectionReceipt struct {
-	ManifestSHA256 string
-	MessagesSHA256 string
-	ManifestBytes  int64
-	MessagesBytes  int64
-	Rows           int
+	ManifestSHA256 string `json:"manifest_sha256"`
+	MessagesSHA256 string `json:"messages_sha256"`
+	ManifestBytes  int64  `json:"manifest_bytes"`
+	MessagesBytes  int64  `json:"messages_bytes"`
+	Rows           int    `json:"rows"`
 }
 
 // CapturedProjection retains the exact verified artifact bytes without keeping
@@ -373,8 +373,12 @@ func verifyProjection(ctx context.Context, dir string, expected ExportProjection
 	return receipt, nil
 }
 
+func ValidProducerRevision(revision string) bool {
+	return len(revision) == 40 && strings.Trim(revision, "0123456789abcdef") == ""
+}
+
 func validateProjectionExpected(expected ExportProjection, revision string) ([]string, error) {
-	if len(revision) != 40 || strings.Trim(revision, "0123456789abcdef") != "" {
+	if !ValidProducerRevision(revision) {
 		return nil, errors.New("projection producer revision must be lowercase 40-hex")
 	}
 	if strings.TrimSpace(expected.WorkspaceID) == "" || !utf8.ValidString(expected.WorkspaceID) || !utf8.ValidString(expected.WorkspaceLabel) || len(expected.Channels) == 0 || len(expected.Messages) == 0 {
