@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry transient SQLite lock conflicts when concurrent delivery outbox opens switch the journal to WAL.
+
 - Update the OS keyring, terminal and date formatting dependencies, container images, and CI tools, including the CodeQL security fix. Thanks @dependabot (#360–#364).
 
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.

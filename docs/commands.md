@@ -104,6 +104,11 @@ must review selection, labels and kept/replacement text. See
 | `acquire` | Collect channel messages directly into a [prepared PostgreSQL source](../README.md#collect-directly-into-postgresql). |
 | `delivery` | [Stage and deliver](../SPEC.md#operator-delivery-commands) a private seed or changes from an existing archive. |
 
+Delivery commands require a current outbox and never upgrade an older schema.
+When another process is switching a recognized outbox to WAL, the writable
+open retries transient SQLite lock conflicts within the normal busy timeout.
+This does not retry a delivery request or replace the external scheduling lock.
+
 `sync` is incremental by default. `--full` deliberately removes the local history cursor; `--latest-only` skips channels that do not already have local history.
 
 `sync --source api` and its `bot` alias use the configured bot, otherwise the
