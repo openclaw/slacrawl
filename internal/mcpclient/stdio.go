@@ -7,22 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/openclaw/slacrawl/internal/config"
 )
 
 type StdioOptions struct {
 	Command         string
 	Args            []string
-	Env             []string
 	EnvAllowlist    []string
 	ProtocolVersion string
-	ClientName      string
-	ClientVersion   string
 }
 
 type stdioResult struct {
@@ -31,16 +29,16 @@ type stdioResult struct {
 }
 
 type StdioClient struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	identity  clientIdentity
-	nextID    atomic.Int64
-	writeMu   sync.Mutex
-	pendingMu sync.Mutex
-	pending   map[int64]chan stdioResult
-	waitCh    chan error
-	closeOnce sync.Once
-	waitErr   error
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	protocolVersion string
+	nextID          atomic.Int64
+	writeMu         sync.Mutex
+	pendingMu       sync.Mutex
+	pending         map[int64]chan stdioResult
+	waitCh          chan error
+	closeOnce       sync.Once
+	waitErr         error
 }
 
 func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
@@ -51,7 +49,7 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, opts.Command, opts.Args...)
-	cmd.Env = stdioEnvironment(opts)
+	cmd.Env = config.ChildEnvironment(opts.EnvAllowlist)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open MCP stdio input: %w", err)
@@ -72,20 +70,13 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 	}
 	client := &StdioClient{
 		cmd: cmd, stdin: stdin,
-		identity: clientIdentity{opts.ProtocolVersion, opts.ClientName, opts.ClientVersion},
-		pending:  make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
+		protocolVersion: opts.ProtocolVersion,
+		pending:         make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
 	}
 	go func() { _, _ = io.Copy(io.Discard, stderr) }()
-	readDone := make(chan struct{})
 	go func() {
-		defer close(readDone)
+		// Wait closes stdout. Drain the child's final response first.
 		client.readLoop(stdout)
-	}()
-	go func() {
-		// cmd.Wait closes the stdout pipe, so let the read loop drain it
-		// first: a server that writes its final response and exits at once
-		// would otherwise have that response turned into a decode error.
-		<-readDone
 		err := cmd.Wait()
 		processErr := errors.New("MCP stdio process exited")
 		if err != nil {
@@ -97,57 +88,8 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 	return client, nil
 }
 
-func stdioEnvironment(opts StdioOptions) []string {
-	keys := append([]string{
-		"COMSPEC",
-		"HOME",
-		"LOGNAME",
-		"PATH",
-		"PATHEXT",
-		"SHELL",
-		"SYSTEMROOT",
-		"TEMP",
-		"TMP",
-		"TMPDIR",
-		"USER",
-		"USERNAME",
-		"WINDIR",
-	}, opts.EnvAllowlist...)
-	seen := make(map[string]int, len(keys))
-	env := make([]string, 0, len(keys)+len(opts.Env))
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		value, ok := os.LookupEnv(key)
-		if !ok {
-			continue
-		}
-		seen[key] = len(env)
-		env = append(env, key+"="+value)
-	}
-	for _, item := range opts.Env {
-		key, _, ok := strings.Cut(item, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
-			continue
-		}
-		if idx, ok := seen[key]; ok {
-			env[idx] = item
-			continue
-		}
-		seen[key] = len(env)
-		env = append(env, item)
-	}
-	return env
-}
-
 func (c *StdioClient) Initialize(ctx context.Context) error {
-	return c.identity.initialize(ctx, c.call, c.notify)
+	return initialize(ctx, c.protocolVersion, c.call, c.notify)
 }
 
 func (c *StdioClient) ListTools(ctx context.Context) ([]Tool, error) {
@@ -165,12 +107,12 @@ func (c *StdioClient) call(ctx context.Context, method string, params any, out a
 	c.pending[id] = resultCh
 	c.pendingMu.Unlock()
 	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
-		c.removePending(id)
+		c.takePending(id)
 		return err
 	}
 	select {
 	case <-ctx.Done():
-		c.removePending(id)
+		c.takePending(id)
 		return ctx.Err()
 	case result := <-resultCh:
 		if result.err != nil {
@@ -233,20 +175,18 @@ func (c *StdioClient) readLoop(stdout io.Reader) {
 		if len(response.ID) == 0 || json.Unmarshal(response.ID, &id) != nil {
 			continue
 		}
-		c.pendingMu.Lock()
-		resultCh := c.pending[id]
-		delete(c.pending, id)
-		c.pendingMu.Unlock()
-		if resultCh != nil {
+		if resultCh := c.takePending(id); resultCh != nil {
 			resultCh <- stdioResult{response: response}
 		}
 	}
 }
 
-func (c *StdioClient) removePending(id int64) {
+func (c *StdioClient) takePending(id int64) chan stdioResult {
 	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	ch := c.pending[id]
 	delete(c.pending, id)
-	c.pendingMu.Unlock()
+	return ch
 }
 
 func (c *StdioClient) failPending(err error) {

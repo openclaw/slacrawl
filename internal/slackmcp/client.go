@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
 	"strings"
 
 	"github.com/openclaw/slacrawl/internal/config"
@@ -98,8 +97,6 @@ func New(ctx context.Context, cfg config.MCPConfig, httpClient *http.Client) (*C
 			AccessToken:        auth.AccessToken,
 			AccountID:          auth.AccountID,
 			ProtocolVersion:    cfg.ProtocolVersion,
-			ClientName:         "slacrawl",
-			ClientVersion:      "dev",
 			HTTPClient:         httpClient,
 			RestrictAuthOrigin: auth.Automatic,
 		})
@@ -109,8 +106,6 @@ func New(ctx context.Context, cfg config.MCPConfig, httpClient *http.Client) (*C
 			Args:            cfg.Args,
 			EnvAllowlist:    stdioEnvAllowlist(cfg),
 			ProtocolVersion: cfg.ProtocolVersion,
-			ClientName:      "slacrawl",
-			ClientVersion:   "dev",
 		})
 	default:
 		return nil, fmt.Errorf("unsupported MCP transport %q", cfg.Transport)
@@ -144,18 +139,7 @@ func stdioEnvAllowlist(cfg config.MCPConfig) []string {
 		cfg.TokenEnv,
 		cfg.AccountIDEnv,
 	}
-	keys = append(keys, cfg.EnvAllowlist...)
-	out := make([]string, 0, len(keys))
-	seen := map[string]bool{}
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, key)
-	}
-	return out
+	return append(keys, cfg.EnvAllowlist...)
 }
 
 func (c *Client) Close() error { return c.mcp.Close() }
@@ -292,7 +276,6 @@ func (c *Client) channelMessages(ctx context.Context, tools toolset, workspaceID
 			result.ChannelName = next.ChannelName
 		}
 		result.Messages = append(result.Messages, next.Messages...)
-		result.NextCursor = next.NextCursor
 		return next.NextCursor, nil
 	})
 	return result, err
@@ -332,7 +315,6 @@ func (c *Client) threadMessages(ctx context.Context, tools toolset, workspaceID,
 			result.Parent = next.Parent
 		}
 		result.Replies = append(result.Replies, next.Replies...)
-		result.NextCursor = next.NextCursor
 		return next.NextCursor, nil
 	})
 	return result, err
@@ -479,29 +461,24 @@ func resolveAuth(cfg config.MCPConfig) (authInfo, error) {
 }
 
 func filterSlackTools(tools []mcpclient.Tool, connectorID string) ([]mcpclient.Tool, error) {
-	if connectorID != "" {
-		exact := make([]mcpclient.Tool, 0, len(tools))
-		for _, tool := range tools {
-			if tool.Meta != nil && strings.TrimSpace(tool.Meta.ConnectorID) == connectorID {
-				exact = append(exact, tool)
-			}
-		}
-		if len(exact) > 0 {
-			return exact, nil
-		}
-		return nil, fmt.Errorf("configured Slack MCP connector %q was not found", connectorID)
-	}
-
 	filtered := make([]mcpclient.Tool, 0, len(tools))
 	for _, tool := range tools {
-		if strings.Contains(toolIdentity(tool), "slack") {
-			filtered = append(filtered, tool)
+		if connectorID != "" {
+			if tool.Meta == nil || strings.TrimSpace(tool.Meta.ConnectorID) != connectorID {
+				continue
+			}
+		} else if !strings.Contains(toolIdentity(tool), "slack") {
+			continue
 		}
+		filtered = append(filtered, tool)
 	}
-	if len(filtered) == 0 {
-		return nil, fmt.Errorf("Slack MCP connector was not found; tools/list returned %d tools but none matched Slack", len(tools))
+	if len(filtered) != 0 {
+		return filtered, nil
 	}
-	return filtered, nil
+	if connectorID != "" {
+		return nil, fmt.Errorf("configured Slack MCP connector %q was not found", connectorID)
+	}
+	return nil, fmt.Errorf("Slack MCP connector was not found; tools/list returned %d tools but none matched Slack", len(tools))
 }
 
 func matchTool(tools []mcpclient.Tool, required, forbidden []string) (string, error) {
@@ -512,35 +489,25 @@ func matchTool(tools []mcpclient.Tool, required, forbidden []string) (string, er
 }
 
 func matchToolOptional(tools []mcpclient.Tool, required, forbidden []string) string {
-	type candidate struct {
-		name  string
-		score int
-	}
-	var candidates []candidate
+	joined := strings.Join(required, "_")
+	best, bestScore := "", -1
 	for _, tool := range tools {
 		identity := toolIdentity(tool)
 		if !containsAll(identity, required) || containsAny(identity, forbidden) {
 			continue
 		}
-		score := len(required) * 10
-		if strings.Contains(strings.ToLower(tool.Name), strings.Join(required, "_")) {
-			score += 100
+		score := 0
+		if strings.Contains(strings.ToLower(tool.Name), joined) {
+			score += 2
 		}
 		if strings.Contains(identity, "slack") {
 			score++
 		}
-		candidates = append(candidates, candidate{name: tool.Name, score: score})
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score == candidates[j].score {
-			return candidates[i].name < candidates[j].name
+		if score > bestScore || score == bestScore && tool.Name < best {
+			best, bestScore = tool.Name, score
 		}
-		return candidates[i].score > candidates[j].score
-	})
-	if len(candidates) == 0 {
-		return ""
 	}
-	return candidates[0].name
+	return best
 }
 
 func toolIdentity(tool mcpclient.Tool) string {

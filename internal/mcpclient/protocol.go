@@ -11,20 +11,16 @@ import (
 
 type rpcCall func(context.Context, string, any, any) error
 
-type clientIdentity struct {
-	protocolVersion, name, version string
-}
-
-func (id clientIdentity) initialize(ctx context.Context, call rpcCall, notify func(context.Context, string, any) error) error {
+func initialize(ctx context.Context, protocolVersion string, call rpcCall, notify func(context.Context, string, any) error) error {
 	var result struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
 	if err := call(ctx, "initialize", map[string]any{
-		"protocolVersion": cmp.Or(id.protocolVersion, DefaultProtocolVersion),
+		"protocolVersion": cmp.Or(protocolVersion, DefaultProtocolVersion),
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    cmp.Or(id.name, "slacrawl"),
-			"version": cmp.Or(id.version, "dev"),
+			"name":    "slacrawl",
+			"version": "dev",
 		},
 	}, &result); err != nil {
 		return err
@@ -103,9 +99,8 @@ func callToolText(ctx context.Context, call rpcCall, name string, arguments map[
 			parts = append(parts, item.Text)
 		}
 	}
-	text := strings.Join(parts, "\n")
-	if strings.TrimSpace(text) == "" {
+	if len(parts) == 0 {
 		return "", errors.New("MCP tools/call returned no text content")
 	}
-	return text, nil
+	return strings.Join(parts, "\n"), nil
 }

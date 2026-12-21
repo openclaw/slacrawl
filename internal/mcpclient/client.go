@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,19 +58,17 @@ type Options struct {
 	AccessToken        string
 	AccountID          string
 	ProtocolVersion    string
-	ClientName         string
-	ClientVersion      string
 	HTTPClient         *http.Client
 	RestrictAuthOrigin bool
 }
 
 type Client struct {
-	endpoint    string
-	accessToken string
-	accountID   string
-	identity    clientIdentity
-	httpClient  *http.Client
-	nextID      atomic.Int64
+	endpoint        string
+	accessToken     string
+	accountID       string
+	protocolVersion string
+	httpClient      *http.Client
+	nextID          atomic.Int64
 }
 
 type Session interface {
@@ -127,29 +126,23 @@ func New(opts Options) (*Client, error) {
 		opts.HTTPClient = &client
 	}
 	return &Client{
-		endpoint:    opts.Endpoint,
-		accessToken: strings.TrimSpace(opts.AccessToken),
-		accountID:   strings.TrimSpace(opts.AccountID),
-		identity:    clientIdentity{opts.ProtocolVersion, opts.ClientName, opts.ClientVersion},
-		httpClient:  opts.HTTPClient,
+		endpoint:        opts.Endpoint,
+		accessToken:     strings.TrimSpace(opts.AccessToken),
+		accountID:       strings.TrimSpace(opts.AccountID),
+		protocolVersion: opts.ProtocolVersion,
+		httpClient:      opts.HTTPClient,
 	}, nil
 }
 
 func sameHTTPSOrigin(a, b *url.URL) bool {
-	port := func(u *url.URL) string {
-		if u.Port() == "" {
-			return "443"
-		}
-		return u.Port()
-	}
 	return a.Scheme == "https" && b.Scheme == "https" &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+		strings.EqualFold(a.Hostname(), b.Hostname()) && cmp.Or(a.Port(), "443") == cmp.Or(b.Port(), "443")
 }
 
 func (c *Client) Close() error { return nil }
 
 func (c *Client) Initialize(ctx context.Context) error {
-	return c.identity.initialize(ctx, c.call, c.notify)
+	return initialize(ctx, c.protocolVersion, c.call, c.notify)
 }
 
 func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {

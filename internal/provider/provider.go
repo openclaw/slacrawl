@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -10,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -40,26 +40,30 @@ type Options struct {
 }
 
 type Summary struct {
-	Name                     string `json:"name"`
-	Provider                 string `json:"provider,omitempty"`
-	WorkspaceID              string `json:"workspace_id"`
-	Records                  int64  `json:"records"`
-	Workspaces               int64  `json:"workspaces"`
-	Channels                 int64  `json:"channels"`
-	Users                    int64  `json:"users"`
-	Messages                 int64  `json:"messages"`
-	MessagesWritten          int64  `json:"messages_written"`
-	Checkpoints              int64  `json:"checkpoints"`
-	SkippedUsers             int64  `json:"skipped_users,omitempty"`
-	SkippedChannels          int64  `json:"skipped_channels,omitempty"`
-	SkippedBadMessageID      int64  `json:"skipped_bad_message_id,omitempty"`
-	SkippedDuplicateIdentity int64  `json:"skipped_duplicate_identity,omitempty"`
-	SkippedMissingChannel    int64  `json:"skipped_missing_channel,omitempty"`
-	SkippedMissingSortKey    int64  `json:"skipped_missing_timestamp_sort_key,omitempty"`
-	RoundedThreadMessages    int64  `json:"rounded_thread_messages,omitempty"`
-	RoundedThreads           int64  `json:"rounded_threads,omitempty"`
-	UnresolvedThreadMessages int64  `json:"unresolved_thread_messages,omitempty"`
-	UnresolvedThreads        int64  `json:"unresolved_threads,omitempty"`
+	Name            string `json:"name"`
+	Provider        string `json:"provider,omitempty"`
+	WorkspaceID     string `json:"workspace_id"`
+	Records         int64  `json:"records"`
+	Workspaces      int64  `json:"workspaces"`
+	Channels        int64  `json:"channels"`
+	Users           int64  `json:"users"`
+	Messages        int64  `json:"messages"`
+	MessagesWritten int64  `json:"messages_written"`
+	Checkpoints     int64  `json:"checkpoints"`
+	completionCounts
+}
+
+type completionCounts struct {
+	SkippedUsers             int64 `json:"skipped_users,omitempty"`
+	SkippedChannels          int64 `json:"skipped_channels,omitempty"`
+	SkippedBadMessageID      int64 `json:"skipped_bad_message_id,omitempty"`
+	SkippedDuplicateIdentity int64 `json:"skipped_duplicate_identity,omitempty"`
+	SkippedMissingChannel    int64 `json:"skipped_missing_channel,omitempty"`
+	SkippedMissingSortKey    int64 `json:"skipped_missing_timestamp_sort_key,omitempty"`
+	RoundedThreadMessages    int64 `json:"rounded_thread_messages,omitempty"`
+	RoundedThreads           int64 `json:"rounded_threads,omitempty"`
+	UnresolvedThreadMessages int64 `json:"unresolved_thread_messages,omitempty"`
+	UnresolvedThreads        int64 `json:"unresolved_threads,omitempty"`
 }
 
 type request struct {
@@ -108,20 +112,7 @@ type record struct {
 	Value        string          `json:"value"`
 	Records      int64           `json:"records"`
 
-	SkippedUsers             int64 `json:"skipped_users"`
-	SkippedChannels          int64 `json:"skipped_channels"`
-	SkippedBadMessageID      int64 `json:"skipped_bad_message_id"`
-	SkippedDuplicateIdentity int64 `json:"skipped_duplicate_identity"`
-	SkippedMissingChannel    int64 `json:"skipped_missing_channel"`
-	SkippedMissingSortKey    int64 `json:"skipped_missing_timestamp_sort_key"`
-	RoundedThreadMessages    int64 `json:"rounded_thread_messages"`
-	RoundedThreads           int64 `json:"rounded_threads"`
-	UnresolvedThreadMessages int64 `json:"unresolved_thread_messages"`
-	UnresolvedThreads        int64 `json:"unresolved_threads"`
-}
-
-func SourceName(name string) string {
-	return "provider:" + strings.ToLower(strings.TrimSpace(name))
+	completionCounts
 }
 
 func Sync(ctx context.Context, st *store.Store, providerConfig config.Provider, opts Options) (Summary, error) {
@@ -140,7 +131,7 @@ func Sync(ctx context.Context, st *store.Store, providerConfig config.Provider, 
 	if providerConfig.SourceRank <= 2 {
 		return Summary{}, errors.New("provider source rank must be greater than 2")
 	}
-	sourceName := SourceName(providerConfig.Name)
+	sourceName := "provider:" + strings.ToLower(strings.TrimSpace(providerConfig.Name))
 	checkpointKey := stateKey(workspaceID, opts)
 	checkpoint, err := st.GetSyncState(ctx, sourceName, checkpointKey.entityType, checkpointKey.entityID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -168,7 +159,7 @@ func Sync(ctx context.Context, st *store.Store, providerConfig config.Provider, 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, providerConfig.Command, providerConfig.Args...)
-	cmd.Env = providerEnvironment(providerConfig.EnvAllowlist)
+	cmd.Env = config.ChildEnvironment(providerConfig.EnvAllowlist)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return Summary{}, fmt.Errorf("open provider stdin: %w", err)
@@ -179,16 +170,12 @@ func Sync(ctx context.Context, st *store.Store, providerConfig config.Provider, 
 		return Summary{}, fmt.Errorf("open provider stdout: %w", err)
 	}
 	var stderr cappedBuffer
-	stderr.limit = 64 << 10
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		return Summary{}, fmt.Errorf("start provider %q: %w", providerConfig.Name, err)
 	}
-	// Write the request from a goroutine so a provider that emits more than a
-	// pipe buffer of output before draining stdin cannot deadlock against a
-	// request larger than a pipe buffer — the consumer below reads while the
-	// request is still being written.
+	// Drain stdout while writing the request. Either pipe can fill first.
 	writeErrCh := make(chan error, 1)
 	go func() {
 		err := json.NewEncoder(stdin).Encode(providerRequest)
@@ -234,10 +221,7 @@ func Sync(ctx context.Context, st *store.Store, providerConfig config.Provider, 
 	if !consumer.done {
 		return consumer.summary, withStderr(fmt.Errorf("provider %q ended without done record", providerConfig.Name), stderr.String())
 	}
-	if err := consumer.promoteCompletedFullCheckpoint(ctx); err != nil {
-		return consumer.summary, err
-	}
-	return consumer.summary, nil
+	return consumer.summary, consumer.promoteCompletedFullCheckpoint(ctx)
 }
 
 type consumer struct {
@@ -285,34 +269,22 @@ func (c *consumer) consume(ctx context.Context, input io.Reader) error {
 			}
 			c.hello = true
 			c.summary.Provider = item.Provider
+			continue
 		case "workspace":
 			if item.ID != c.workspaceID {
 				return fmt.Errorf("provider workspace record %q does not match requested workspace %q", item.ID, c.workspaceID)
 			}
-			name := strings.TrimSpace(item.Name)
-			if name == "" {
-				name = item.ID
-			}
+			name := cmp.Or(strings.TrimSpace(item.Name), item.ID)
 			c.batch.Workspaces = append(c.batch.Workspaces, store.Workspace{
 				ID: item.ID, Name: name, Domain: item.Domain, EnterpriseID: item.EnterpriseID,
 				RawJSON: rawJSON(item.RawJSON), UpdatedAt: c.now,
 			})
-			c.counted++
-			if err := c.flushIfFull(ctx); err != nil {
-				return err
-			}
 		case "channel":
 			if err := c.validateWorkspace(item.WorkspaceID, "channel", item.ID); err != nil {
 				return err
 			}
-			name := strings.TrimSpace(item.Name)
-			if name == "" {
-				name = item.ID
-			}
-			kind := strings.TrimSpace(item.Kind)
-			if kind == "" {
-				kind = "provider_channel"
-			}
+			name := cmp.Or(strings.TrimSpace(item.Name), item.ID)
+			kind := cmp.Or(strings.TrimSpace(item.Kind), "provider_channel")
 			c.batch.Channels = append(c.batch.Channels, store.Channel{
 				ID: item.ID, WorkspaceID: item.WorkspaceID, Name: name, Kind: kind,
 				Topic: item.Topic, Purpose: item.Purpose, IsPrivate: item.IsPrivate,
@@ -320,28 +292,17 @@ func (c *consumer) consume(ctx context.Context, input io.Reader) error {
 				RawJSON: rawJSON(item.RawJSON), UpdatedAt: c.now,
 			})
 			c.validChannels[item.ID] = struct{}{}
-			c.counted++
-			if err := c.flushIfFull(ctx); err != nil {
-				return err
-			}
 		case "user":
 			if err := c.validateWorkspace(item.WorkspaceID, "user", item.ID); err != nil {
 				return err
 			}
-			name := strings.TrimSpace(item.Name)
-			if name == "" {
-				name = item.ID
-			}
+			name := cmp.Or(strings.TrimSpace(item.Name), item.ID)
 			c.batch.Users = append(c.batch.Users, store.User{
 				ID: item.ID, WorkspaceID: item.WorkspaceID, Name: name, RealName: item.RealName,
 				DisplayName: item.DisplayName, Title: item.Title, IsBot: item.IsBot,
 				IsDeleted: item.IsDeleted, RawJSON: rawJSON(item.RawJSON), UpdatedAt: c.now,
 			})
 			c.validUsers[item.ID] = struct{}{}
-			c.counted++
-			if err := c.flushIfFull(ctx); err != nil {
-				return err
-			}
 		case "message":
 			if c.opts.Limit > 0 && c.seenMessages >= int64(c.opts.Limit) {
 				if err := c.flush(ctx); err != nil {
@@ -353,13 +314,6 @@ func (c *consumer) consume(ctx context.Context, input io.Reader) error {
 				return err
 			}
 			c.seenMessages++
-			c.counted++
-			if err := c.flushIfFull(ctx); err != nil {
-				return err
-			}
-			if c.opts.Logger != nil && c.seenMessages%100_000 == 0 {
-				c.opts.Logger.Info("provider sync progress", "provider", c.config.Name, "messages", c.seenMessages)
-			}
 		case "checkpoint":
 			if item.EntityType != "workspace" || item.EntityID != c.workspaceID {
 				return fmt.Errorf("provider checkpoint must target workspace %q", c.workspaceID)
@@ -374,6 +328,7 @@ func (c *consumer) consume(ctx context.Context, input io.Reader) error {
 			if err := c.flush(ctx); err != nil {
 				return fmt.Errorf("apply provider checkpoint: %w", err)
 			}
+			continue
 		case "done":
 			if item.Records != c.counted {
 				return fmt.Errorf("provider record count mismatch: done reported %d, consumed %d", item.Records, c.counted)
@@ -382,19 +337,20 @@ func (c *consumer) consume(ctx context.Context, input io.Reader) error {
 				return fmt.Errorf("flush provider records: %w", err)
 			}
 			c.summary.Records = item.Records
-			c.summary.SkippedUsers = item.SkippedUsers
-			c.summary.SkippedChannels = item.SkippedChannels
-			c.summary.SkippedBadMessageID = item.SkippedBadMessageID
-			c.summary.SkippedDuplicateIdentity = item.SkippedDuplicateIdentity
-			c.summary.SkippedMissingChannel = item.SkippedMissingChannel
-			c.summary.SkippedMissingSortKey = item.SkippedMissingSortKey
-			c.summary.RoundedThreadMessages = item.RoundedThreadMessages
-			c.summary.RoundedThreads = item.RoundedThreads
-			c.summary.UnresolvedThreadMessages = item.UnresolvedThreadMessages
-			c.summary.UnresolvedThreads = item.UnresolvedThreads
+			c.summary.completionCounts = item.completionCounts
 			c.done = true
+			continue
 		default:
 			return fmt.Errorf("unsupported provider record type %q", item.Type)
+		}
+		c.counted++
+		if c.pendingRecords() >= maxStoreBatchRecords {
+			if err := c.flush(ctx); err != nil {
+				return err
+			}
+		}
+		if item.Type == "message" && c.opts.Logger != nil && c.seenMessages%100_000 == 0 {
+			c.opts.Logger.Info("provider sync progress", "provider", c.config.Name, "messages", c.seenMessages)
 		}
 	}
 }
@@ -493,7 +449,6 @@ func (c *consumer) applyMessage(ctx context.Context, item record) error {
 		UserID: item.UserID, ThreadTS: threadTS, Text: item.Text,
 		NormalizedText: search.NormalizeMessage(slackMessage), SourceRank: c.config.SourceRank,
 		SourceName: c.sourceName, RawJSON: rawJSON(item.RawJSON), UpdatedAt: c.now,
-		Files: nil,
 	}
 	enforceRetention, err := c.enforceRetention(ctx, item.ChannelID)
 	if err != nil {
@@ -571,38 +526,22 @@ func (c *consumer) pendingRecords() int {
 	return len(c.batch.Workspaces) + len(c.batch.Channels) + len(c.batch.Users) + len(c.batch.Messages)
 }
 
-func (c *consumer) flushIfFull(ctx context.Context) error {
-	if c.pendingRecords() < maxStoreBatchRecords {
-		return nil
-	}
-	return c.flush(ctx)
-}
-
 func (c *consumer) flush(ctx context.Context) error {
 	if c.pendingRecords() == 0 && len(c.batch.SyncStates) == 0 {
 		return nil
-	}
-	workspaces := len(c.batch.Workspaces)
-	channels := len(c.batch.Channels)
-	users := len(c.batch.Users)
-	messages := len(c.batch.Messages)
-	checkpoints := len(c.batch.SyncStates)
-	lastCheckpoint := ""
-	if checkpoints > 0 {
-		lastCheckpoint = c.batch.SyncStates[checkpoints-1].Value
 	}
 	result, err := c.store.ApplyWriteBatch(ctx, c.batch)
 	if err != nil {
 		return err
 	}
-	c.summary.Workspaces += int64(workspaces)
-	c.summary.Channels += int64(channels)
-	c.summary.Users += int64(users)
-	c.summary.Messages += int64(messages)
+	c.summary.Workspaces += int64(len(c.batch.Workspaces))
+	c.summary.Channels += int64(len(c.batch.Channels))
+	c.summary.Users += int64(len(c.batch.Users))
+	c.summary.Messages += int64(len(c.batch.Messages))
 	c.summary.MessagesWritten += int64(result.MessagesWritten)
-	c.summary.Checkpoints += int64(checkpoints)
-	if lastCheckpoint != "" {
-		c.lastCheckpoint = lastCheckpoint
+	if n := len(c.batch.SyncStates); n != 0 {
+		c.summary.Checkpoints += int64(n)
+		c.lastCheckpoint = c.batch.SyncStates[n-1].Value
 	}
 	c.batch = store.WriteBatch{}
 	return nil
@@ -616,52 +555,21 @@ func rawJSON(value json.RawMessage) string {
 	return string(trimmed)
 }
 
-func providerEnvironment(allowlist []string) []string {
-	keys := append([]string{
-		"COMSPEC", "HOME", "LOGNAME", "PATH", "PATHEXT", "SHELL", "SYSTEMROOT",
-		"TEMP", "TMP", "TMPDIR", "USER", "USERNAME", "WINDIR",
-	}, allowlist...)
-	seen := make(map[string]struct{}, len(keys))
-	env := make([]string, 0, len(keys))
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		if value, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env
-}
-
 type cappedBuffer struct {
 	bytes.Buffer
-	limit int
 }
 
 func (b *cappedBuffer) Write(value []byte) (int, error) {
-	original := len(value)
-	if b.limit <= 0 {
-		return original, nil
-	}
-	if len(value) >= b.limit {
+	const limit = 64 << 10
+	n := len(value)
+	if n >= limit {
 		b.Buffer.Reset()
-		_, _ = b.Buffer.Write(value[len(value)-b.limit:])
-		return original, nil
-	}
-	if b.Buffer.Len()+len(value) > b.limit {
-		current := b.Buffer.Bytes()
-		keep := b.limit - len(value)
-		copy(current, current[len(current)-keep:])
-		b.Buffer.Truncate(keep)
+		value = value[n-limit:]
+	} else if overflow := b.Buffer.Len() + n - limit; overflow > 0 {
+		b.Buffer.Next(overflow)
 	}
 	_, _ = b.Buffer.Write(value)
-	return original, nil
+	return n, nil
 }
 
 func withStderr(err error, stderr string) error {

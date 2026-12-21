@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,7 +35,6 @@ type Options struct {
 	Since           string
 	Full            bool
 	LatestOnly      bool
-	Logger          *slog.Logger
 	HTTPClient      *http.Client
 	Config          config.MCPConfig
 }
@@ -89,7 +87,6 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 		return Summary{}, err
 	}
 
-	userCount := 0
 	if len(opts.Channels) == 0 {
 		users, err := client.users(ctx, tools)
 		if err != nil {
@@ -100,10 +97,9 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 				return Summary{}, persistenceError(err)
 			}
 		}
-		userCount = len(users)
+		summary.Users = len(users)
 	}
 
-	summary.Users = userCount
 	var coverage messageCoverage
 	for _, channel := range channels {
 		history, selected, err := st.BeginMCPHistory(ctx, store.MCPHistoryScope{
@@ -163,8 +159,7 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 				pendingThreads[item.TS] = item
 			}
 		}
-		threadRoots := map[string]struct{}{}
-		var returnedTS []string
+		var returnedTS, hintedTS []string
 		batch := store.WriteBatch{MCPHistoryGuard: &history, Messages: make([]store.MessageWrite, 0, min(len(channelResult.Messages), maxMessageBatchSize))}
 		if ordinaryThreads {
 			// Keep admitted child evidence with its history batch even if a later
@@ -185,14 +180,13 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 			return nil
 		}
 		for _, message := range channelResult.Messages {
-			if !ordinaryThreads && tools.readThread != "" {
-				returnedTS = append(returnedTS, message.TS)
-			}
 			batch.Messages = append(batch.Messages, toMessageWrite(workspaceID, message, enforceRetention, now))
-			if message.ReplyCount > 0 {
-				threadRoots[message.TS] = struct{}{}
-				if ordinaryThreads {
-					batch.PendingThreads = append(batch.PendingThreads, store.ThreadWork{SourceName: SourceName, WorkspaceID: workspaceID, ChannelID: channel.ID, TS: message.TS})
+			if ordinaryThreads && message.ReplyCount > 0 {
+				batch.PendingThreads = append(batch.PendingThreads, store.ThreadWork{SourceName: SourceName, WorkspaceID: workspaceID, ChannelID: channel.ID, TS: message.TS})
+			} else if !ordinaryThreads && tools.readThread != "" {
+				returnedTS = append(returnedTS, message.TS)
+				if message.ReplyCount > 0 {
+					hintedTS = append(hintedTS, message.TS)
 				}
 			}
 			if len(batch.Messages) == maxMessageBatchSize {
@@ -245,11 +239,7 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 				}
 			}
 		} else {
-			hints := make([]string, 0, len(threadRoots))
-			for ts := range threadRoots {
-				hints = append(hints, ts)
-			}
-			work, err := st.PrepareMCPReturnedThreadWork(ctx, history, returnedTS, hints)
+			work, err := st.PrepareMCPReturnedThreadWork(ctx, history, returnedTS, hintedTS)
 			if err != nil {
 				return summary, persistenceError(err)
 			}
@@ -257,12 +247,7 @@ func Sync(ctx context.Context, st *store.Store, opts Options) (Summary, error) {
 				pendingThreads[item.TS] = item
 			}
 		}
-		orderedRoots := make([]string, 0, len(pendingThreads))
-		for threadTS := range pendingThreads {
-			orderedRoots = append(orderedRoots, threadTS)
-		}
-		sort.Strings(orderedRoots)
-		for _, threadTS := range orderedRoots {
+		for _, threadTS := range slices.Sorted(maps.Keys(pendingThreads)) {
 			work := pendingThreads[threadTS]
 			result, err := syncThread(ctx, st, client, tools, work, enforceRetention, now)
 			if err != nil {
@@ -317,10 +302,7 @@ func syncThread(ctx context.Context, st *store.Store, client *Client, tools tool
 	if checkErr != nil {
 		return threadSyncResult{}, checkErr
 	}
-	if !ok {
-		return threadSyncResult{revoked: true}, nil
-	}
-	if thread.revoked {
+	if !ok || thread.revoked {
 		return threadSyncResult{revoked: true}, nil
 	}
 	if err != nil {
@@ -356,9 +338,11 @@ func syncThread(ctx context.Context, st *store.Store, client *Client, tools tool
 }
 
 func toStoreChannel(workspaceID string, channel ChannelRecord, now time.Time) store.Channel {
-	raw := store.MarshalRaw(channel)
+	var raw string
 	if channel.native != nil {
 		raw = string(channel.native.raw)
+	} else {
+		raw = store.MarshalRaw(channel)
 	}
 	return store.Channel{
 		ID:          channel.ID,
@@ -394,13 +378,7 @@ func toMessageWrite(workspaceID string, message MessageRecord, enforceRetention 
 		threadTS = ""
 	}
 	slackMessage := slack.Message{Msg: slack.Msg{
-		Channel:         message.ChannelID,
-		Timestamp:       message.TS,
-		ThreadTimestamp: threadTS,
-		User:            message.AuthorID,
-		Text:            message.Text,
-		ReplyCount:      message.ReplyCount,
-		LatestReply:     normalizeTimestamp(message.LatestReply),
+		Timestamp: message.TS, ThreadTimestamp: threadTS, Text: message.Text,
 	}}
 	stored := store.Message{
 		ChannelID:      message.ChannelID,
@@ -416,7 +394,6 @@ func toMessageWrite(workspaceID string, message MessageRecord, enforceRetention 
 		SourceName:     SourceName,
 		RawJSON:        store.MarshalRaw(message),
 		UpdatedAt:      now,
-		Files:          nil,
 	}
 	return store.MessageWrite{
 		Message:                stored,
@@ -438,10 +415,7 @@ func latestReplyTS(current string, replies []MessageRecord) string {
 
 func normalizeTimestamp(value string) string {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	if _, err := strconv.ParseFloat(value, 64); err == nil {
+	if !strings.Contains(value, "T") {
 		return value
 	}
 	if parsed, err := time.Parse(time.RFC3339, value); err == nil {

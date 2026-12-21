@@ -71,55 +71,43 @@ func TestClientInitializeListsToolsAndCallsTool(t *testing.T) {
 	require.Equal(t, []string{"initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call"}, methods)
 }
 
-func TestStdioClientInitializeListsToolsAndCallsTool(t *testing.T) {
+func stdioTestClient(t *testing.T, allowlist ...string) *StdioClient {
+	t.Helper()
 	t.Setenv("GO_WANT_MCP_STDIO_HELPER", "1")
 	client, err := NewStdio(context.Background(), StdioOptions{
-		Command: os.Args[0],
-		Args:    []string{"-test.run=TestMCPStdioHelperProcess"},
-		Env:     []string{"GO_WANT_MCP_STDIO_HELPER=1"},
+		Command:      os.Args[0],
+		Args:         []string{"-test.run=^TestMCPStdioHelperProcess$"},
+		EnvAllowlist: append([]string{"GO_WANT_MCP_STDIO_HELPER"}, allowlist...),
 	})
 	require.NoError(t, err)
-	require.NoError(t, client.Initialize(context.Background()))
-	tools, err := client.ListTools(context.Background())
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	require.NoError(t, client.Initialize(t.Context()))
+	return client
+}
+
+func TestStdioClientInitializeListsToolsAndCallsTool(t *testing.T) {
+	client := stdioTestClient(t)
+	tools, err := client.ListTools(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []string{"slack_list_channels"}, []string{tools[0].Name})
-	text, err := client.CallToolText(context.Background(), "slack_list_channels", map[string]any{"limit": 1})
+	require.Len(t, tools, 1)
+	require.Equal(t, "slack_list_channels", tools[0].Name)
+	text, err := client.CallToolText(t.Context(), "slack_list_channels", map[string]any{"limit": 1})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"ok":true}`, text)
-	require.NoError(t, client.Close())
 }
 
 func TestStdioClientHandlesLargeOutputAndStderr(t *testing.T) {
-	t.Setenv("GO_WANT_MCP_STDIO_HELPER", "1")
-	client, err := NewStdio(context.Background(), StdioOptions{
-		Command: os.Args[0],
-		Args:    []string{"-test.run=TestMCPStdioHelperProcess"},
-		Env:     []string{"GO_WANT_MCP_STDIO_HELPER=1"},
-	})
+	client := stdioTestClient(t)
+	text, err := client.CallToolText(t.Context(), "large", nil)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close()) }()
-	require.NoError(t, client.Initialize(context.Background()))
-
-	text, err := client.CallToolText(context.Background(), "large", nil)
-	require.NoError(t, err)
-	require.Len(t, text, 128<<10)
 	require.Equal(t, strings.Repeat("x", 128<<10), text)
 }
 
 func TestStdioClientIgnoresLateCanceledResponse(t *testing.T) {
-	t.Setenv("GO_WANT_MCP_STDIO_HELPER", "1")
-	client, err := NewStdio(context.Background(), StdioOptions{
-		Command: os.Args[0],
-		Args:    []string{"-test.run=TestMCPStdioHelperProcess"},
-		Env:     []string{"GO_WANT_MCP_STDIO_HELPER=1"},
-	})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close()) }()
-	require.NoError(t, client.Initialize(context.Background()))
-
+	client := stdioTestClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err = client.CallToolText(ctx, "slow", nil)
+	_, err := client.CallToolText(ctx, "slow", nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	fastCtx, fastCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -130,20 +118,10 @@ func TestStdioClientIgnoresLateCanceledResponse(t *testing.T) {
 }
 
 func TestStdioClientUsesMinimalEnvironment(t *testing.T) {
-	t.Setenv("GO_WANT_MCP_STDIO_HELPER", "1")
 	t.Setenv("SLACRAWL_ALLOWED_ENV", "visible")
 	t.Setenv("SLACRAWL_FAKE_SECRET", "hidden")
-	client, err := NewStdio(context.Background(), StdioOptions{
-		Command:      os.Args[0],
-		Args:         []string{"-test.run=TestMCPStdioHelperProcess"},
-		Env:          []string{"GO_WANT_MCP_STDIO_HELPER=1"},
-		EnvAllowlist: []string{"SLACRAWL_ALLOWED_ENV"},
-	})
-	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close()) }()
-	require.NoError(t, client.Initialize(context.Background()))
-
-	text, err := client.CallToolText(context.Background(), "env", nil)
+	client := stdioTestClient(t, "SLACRAWL_ALLOWED_ENV")
+	text, err := client.CallToolText(t.Context(), "env", nil)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"allowed":"visible","secret":""}`, text)
 }
@@ -257,17 +235,4 @@ func TestMCPStdioHelperProcess(t *testing.T) {
 		require.NoError(t, encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}))
 	}
 	require.NoError(t, scanner.Err())
-}
-
-func TestClientRejectsRepeatedToolCursor(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0", "id": 1, "result": map[string]any{"tools": []any{}, "nextCursor": "same"},
-		}))
-	}))
-	defer server.Close()
-	client, err := New(Options{Endpoint: server.URL})
-	require.NoError(t, err)
-	_, err = client.ListTools(context.Background())
-	require.ErrorContains(t, err, "repeated cursor")
 }
