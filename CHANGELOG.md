@@ -2,13 +2,14 @@
 
 ## Unreleased
 
+## 0.12.1 - 2026-12-21
+
+**Highlights:** Fix intermittent SQLite lock errors when multiple processes open the same delivery outbox. Apply a CodeQL security update in CI.
+
 - Retry transient SQLite lock conflicts when concurrent delivery outbox opens switch the journal to WAL.
-
 - Update the OS keyring, terminal and date formatting dependencies, container images, and CI tools, including the CodeQL security fix. Thanks @dependabot (#360–#364).
-
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.
 - Refresh Crawlkit, terminal and Go support dependencies, security tools, and CI actions; build with Go 1.27.5 while retaining the Go 1.27.0 minimum and dependency cooldown. Thanks @dependabot (#353).
-
 - Refresh Crawlkit, SQLite, terminal dependencies, and CodeQL; keep the TruffleHog action and scanner aligned at 3.100.1. Thanks @dependabot!
 
 ## 0.12.0 - 2026-11-26
