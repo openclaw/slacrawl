@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +26,7 @@ func TestSlackExportDMPolicyFromCLIConfig(t *testing.T) {
 						if existing {
 							seedImportArchive(t, cfg.DBPath)
 						}
-						before := importAdmissionSnapshot(t, cfg.DBPath)
+						before := shareArchiveSnapshot(t, cfg.DBPath)
 						configBefore, err := os.ReadFile(configPath)
 						require.NoError(t, err)
 						export := importAdmissionExport(t, format, importAdmissionFiles())
@@ -38,37 +37,28 @@ func TestSlackExportDMPolicyFromCLIConfig(t *testing.T) {
 							args = append(args, "--dry-run")
 						}
 						runErr := app.Run(ctx, args)
-						after := importAdmissionSnapshot(t, cfg.DBPath)
+						after := shareArchiveSnapshot(t, cfg.DBPath)
 						configAfter, err := os.ReadFile(configPath)
 						require.NoError(t, err)
-						var report struct {
-							Messages, DMs, MPIMs, Channels int
-							DryRun                         bool `json:"dry_run"`
-						}
-						decodeErr := json.Unmarshal(output.Bytes(), &report)
+						require.NoError(t, runErr)
+						var report ImportReport
+						require.NoError(t, json.Unmarshal(output.Bytes(), &report))
 						dmRows := importAdmissionCount(after["messages"], "CDIRECT") + importAdmissionCount(after["messages"], "CMULTI")
-						pathsCreated := importAdmissionExists(t, cfg.CacheDir) || importAdmissionExists(t, cfg.LogDir) || (!existing && importAdmissionExists(t, cfg.DBPath))
+						pathsCreated := sharePathExists(t, cfg.CacheDir) || sharePathExists(t, cfg.LogDir) || (!existing && sharePathExists(t, cfg.DBPath))
 						wantMessages, wantDM := 4, 1
 						if policy == "false" {
 							wantMessages, wantDM = 2, 0
 						}
-						safeOutput := output.String()
-						if runErr != nil {
-							safeOutput += runErr.Error()
-						}
-						leaked := strings.Contains(safeOutput, "export-dm-canary") || strings.Contains(safeOutput, "export-mpim-canary")
-						t.Logf("import observation: error=%t messages=%d dms=%d mpims=%d dm_rows=%d paths_created=%t dry=%t existing=%t", runErr != nil, report.Messages, report.DMs, report.MPIMs, dmRows, pathsCreated, dry, existing)
-						boundaryOK := runErr == nil && decodeErr == nil && report.Messages == wantMessages && report.DMs == wantDM && report.MPIMs == wantDM && !leaked
-						if dry {
-							boundaryOK = boundaryOK && !pathsCreated
-						}
-						if !boundaryOK {
-							t.Fatalf("import boundary: error=%t messages=%d dms=%d mpims=%d dm_rows=%d paths_created=%t output_leak=%t", runErr != nil, report.Messages, report.DMs, report.MPIMs, dmRows, pathsCreated, leaked)
-						}
+						require.NotContains(t, output.String(), "export-dm-canary")
+						require.NotContains(t, output.String(), "export-mpim-canary")
+						require.Equal(t, wantMessages, report.Messages)
+						require.Equal(t, wantDM, report.DMs)
+						require.Equal(t, wantDM, report.MPIMs)
 						require.Equal(t, 2, report.Channels)
 						require.Equal(t, dry, report.DryRun)
 						require.Equal(t, configBefore, configAfter)
 						if dry {
+							require.False(t, pathsCreated)
 							require.Equal(t, before, after)
 							return
 						}
@@ -169,37 +159,6 @@ func seedImportArchive(t *testing.T, dbPath string) {
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "CPRIOR", WorkspaceID: "TPRIOR", Name: "prior", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{ChannelID: "CPRIOR", TS: "0.000001", WorkspaceID: "TPRIOR", Text: "prior", NormalizedText: "prior", SourceName: "api-user", SourceRank: 1, RawJSON: "{}", UpdatedAt: now}, nil))
 	require.NoError(t, st.Close())
-}
-
-func importAdmissionExists(t *testing.T, name string) bool {
-	t.Helper()
-	_, err := os.Stat(name)
-	if os.IsNotExist(err) {
-		return false
-	}
-	require.NoError(t, err)
-	return true
-}
-
-func importAdmissionSnapshot(t *testing.T, dbPath string) map[string][]map[string]any {
-	t.Helper()
-	result := map[string][]map[string]any{}
-	if !importAdmissionExists(t, dbPath) {
-		return result
-	}
-	st, err := store.OpenReadOnly(dbPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
-	for _, table := range []string{"workspaces", "channels", "users", "messages", "message_files", "message_mentions", "message_events", "message_event_heads", "message_fts", "sync_state", "embedding_jobs"} {
-		order := "rowid"
-		if table == "message_event_heads" {
-			order = "channel_id,ts,event_type,source_name"
-		}
-		rows, err := st.QueryReadOnly(context.Background(), "select * from "+table+" order by "+order)
-		require.NoError(t, err, table)
-		result[table] = rows
-	}
-	return result
 }
 
 func importAdmissionCount(rows []map[string]any, channel string) int {

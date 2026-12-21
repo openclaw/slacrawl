@@ -44,7 +44,6 @@ type ImportReport struct {
 }
 
 type importChannelProgress struct {
-	ID       string
 	Name     string
 	Kind     string
 	Messages int
@@ -61,16 +60,11 @@ func (a *App) runImport(ctx context.Context, args []string) error {
 		configPath = path
 	}
 
-	defaultFormat := a.outputFormat
-	if defaultFormat == "" {
-		defaultFormat = FormatText
-	}
-
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	workspace := fs.String("workspace", "", "workspace id")
 	dryRun := fs.Bool("dry-run", false, "walk and count without writing")
 	force := fs.Bool("force", false, "overwrite existing slack-export rows at the same rank")
-	formatValue := fs.String("format", string(defaultFormat), "output format: text|json|log")
+	formatValue := fs.String("format", string(a.outputFormat), "output format: text|json|log")
 	parseArgs := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		parseArgs = append([]string{}, args[1:]...)
@@ -177,7 +171,7 @@ func runImportExecution(ctx context.Context, st *store.Store, plan *importer.Pre
 	}
 	progress := make([]importChannelProgress, 0, len(channels))
 	for index, channel := range channels {
-		row := importChannelProgress{ID: channel.ID, Name: channel.Name, Kind: channel.Kind}
+		row := importChannelProgress{Name: channel.Name, Kind: channel.Kind}
 		batch := store.WriteBatch{Messages: make([]store.MessageWrite, 0, importMessageBatchSize)}
 		for env, iterErr := range plan.Messages(index) {
 			if iterErr != nil {
@@ -190,7 +184,7 @@ func runImportExecution(ctx context.Context, st *store.Store, plan *importer.Pre
 			skip := !ok
 			if ok {
 				var err error
-				skip, err = shouldSkipMessage(ctx, st, message.WorkspaceID, message.ChannelID, message.TS, force)
+				skip, err = shouldSkipMessage(ctx, st, &message, force)
 				if err != nil {
 					return ImportReport{}, nil, err
 				}
@@ -283,125 +277,59 @@ func validateImportMessageKeys(ctx context.Context, st *store.Store, plan *impor
 	if err != nil {
 		return err
 	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return nil
+	return flush()
 }
+
+var errImportCollision = errors.New("import message already exists in another workspace; cross-workspace channel/timestamp collisions are not supported")
 
 func rejectCrossWorkspaceMessageCollisions(ctx context.Context, st *store.Store, workspaceID, channelID string, timestamps []string) error {
-	if st == nil {
+	if st == nil || len(timestamps) == 0 {
 		return nil
 	}
-	for start := 0; start < len(timestamps); start += importCollisionLookupChunk {
-		end := min(start+importCollisionLookupChunk, len(timestamps))
-		chunk := timestamps[start:end]
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, channelID)
-		for _, ts := range chunk {
-			args = append(args, ts)
-		}
-		query := `
-select ts, workspace_id
-from messages
-where channel_id = ? and ts in (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)
-`
-		rows, err := st.DB().QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		existing := make(map[string]string, len(chunk))
-		for rows.Next() {
-			var ts, existingWorkspaceID string
-			if err := rows.Scan(&ts, &existingWorkspaceID); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			existing[ts] = existingWorkspaceID
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, ts := range chunk {
-			if existingWorkspaceID, ok := existing[ts]; ok && existingWorkspaceID != workspaceID {
-				return errors.New("import message already exists in another workspace; cross-workspace channel/timestamp collisions are not supported")
-			}
-		}
+	args := make([]any, 0, len(timestamps)+2)
+	args = append(args, channelID, workspaceID)
+	for _, ts := range timestamps {
+		args = append(args, ts)
+	}
+	var collision bool
+	query := `select exists (
+		select 1 from messages
+		where channel_id = ? and workspace_id <> ? and ts in (` + strings.TrimSuffix(strings.Repeat("?,", len(timestamps)), ",") + `)
+	)`
+	if err := st.DB().QueryRowContext(ctx, query, args...).Scan(&collision); err != nil {
+		return err
+	}
+	if collision {
+		return errImportCollision
 	}
 	return nil
 }
 
-func shouldSkipMessage(ctx context.Context, st *store.Store, workspaceID, channelID, ts string, force bool) (bool, error) {
+func shouldSkipMessage(ctx context.Context, st *store.Store, message *store.Message, force bool) (bool, error) {
 	if st == nil {
 		return false, nil
 	}
-	rank, source, exists, err := existingMessageSource(ctx, st, workspaceID, channelID, ts)
+	// (channel_id, ts) is the primary key. Recheck ownership and priority
+	// together in case another writer changed the archive since preflight.
+	var owner, source string
+	var rank int
+	err := st.DB().QueryRowContext(ctx, `
+select workspace_id, source_rank, source_name
+from messages where channel_id = ? and ts = ?
+`, message.ChannelID, message.TS).Scan(&owner, &rank, &source)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if !exists {
-		if err := rejectCrossWorkspaceMessageCollision(ctx, st, workspaceID, channelID, ts); err != nil {
-			return false, err
-		}
-		return false, nil
+	if owner != message.WorkspaceID {
+		return false, errImportCollision
 	}
-	if rank < slackExportSourceRank {
-		return true, nil
+	if rank != slackExportSourceRank {
+		return rank < slackExportSourceRank, nil
 	}
-	if rank > slackExportSourceRank {
-		return false, nil
-	}
-	if source == slackExportSourceName && force {
-		return false, nil
-	}
-	return true, nil
-}
-
-func rejectCrossWorkspaceMessageCollision(ctx context.Context, st *store.Store, workspaceID, channelID, ts string) error {
-	otherWorkspace, collision, err := existingMessageWorkspace(ctx, st, channelID, ts)
-	if err != nil {
-		return err
-	}
-	if collision && otherWorkspace != workspaceID {
-		return errors.New("import message already exists in another workspace; cross-workspace channel/timestamp collisions are not supported")
-	}
-	return nil
-}
-
-func existingMessageWorkspace(ctx context.Context, st *store.Store, channelID, ts string) (string, bool, error) {
-	var workspaceID string
-	err := st.DB().QueryRowContext(ctx, `
-select workspace_id
-from messages
-where channel_id = ? and ts = ?
-`, channelID, ts).Scan(&workspaceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return workspaceID, true, nil
-}
-
-func existingMessageSource(ctx context.Context, st *store.Store, workspaceID, channelID, ts string) (int, string, bool, error) {
-	var rank int
-	var source string
-	err := st.DB().QueryRowContext(ctx, `
-select source_rank, source_name
-from messages
-where workspace_id = ? and channel_id = ? and ts = ?
-`, workspaceID, channelID, ts).Scan(&rank, &source)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", false, nil
-	}
-	if err != nil {
-		return 0, "", false, err
-	}
-	return rank, source, true, nil
+	return !force || source != slackExportSourceName, nil
 }
 
 func toStoreChannel(workspaceID string, channel importer.ChannelInfo, now time.Time) store.Channel {
@@ -432,18 +360,20 @@ func toStoreMessage(workspaceID, channelID string, raw map[string]any, now time.
 	if ts == "" {
 		return store.Message{}, nil, false
 	}
-	text := rawStringValue(raw["text"])
+	text, _ := raw["text"].(string)
 	subtype := stringValue(raw["subtype"])
 	if subtype == "" {
 		if messageType := stringValue(raw["type"]); messageType != "" && messageType != "message" {
 			subtype = messageType
 		}
 	}
-	editedTS := editedTimestamp(raw["edited"])
+	edited, _ := raw["edited"].(map[string]any)
+	editedTS := stringValue(edited["ts"])
+	body := store.MarshalRaw(raw)
+	// Keep blocks the SDK recognized before an unknown element. The raw
+	// payload below supplies visible text the SDK could not decode.
 	var message slack.Message
-	if body, err := json.Marshal(raw); err == nil {
-		_ = json.Unmarshal(body, &message)
-	}
+	_ = json.Unmarshal([]byte(body), &message)
 	message.Channel = channelID
 	message.Timestamp = ts
 	message.User = stringValue(raw["user"])
@@ -455,39 +385,16 @@ func toStoreMessage(workspaceID, channelID string, raw map[string]any, now time.
 	message.ReplyCount = intValue(raw["reply_count"])
 	message.LatestReply = stringValue(raw["latest_reply"])
 	message.DeletedTimestamp = stringValue(raw["deleted_ts"])
-	if message.Type == "" {
-		message.Type = stringValue(raw["type"])
-	}
-	if message.Type == "" {
-		message.Type = "message"
-	}
 	if editedTS != "" {
 		message.Edited = &slack.Edited{Timestamp: editedTS}
 	}
 	message.Files = slackFilesFromRaw(raw["files"])
-	normalizedText := search.NormalizeMessageWithRawPayload(message, []any{raw["blocks"], raw["attachments"]})
-
-	return store.Message{
-		ChannelID:      channelID,
-		TS:             ts,
-		WorkspaceID:    workspaceID,
-		UserID:         message.User,
-		Subtype:        message.SubType,
-		ClientMsgID:    message.ClientMsgID,
-		ThreadTS:       message.ThreadTimestamp,
-		ParentUserID:   message.ParentUserId,
-		Text:           text,
-		NormalizedText: normalizedText,
-		ReplyCount:     message.ReplyCount,
-		LatestReply:    message.LatestReply,
-		EditedTS:       editedTS,
-		DeletedTS:      message.DeletedTimestamp,
-		SourceRank:     slackExportSourceRank,
-		SourceName:     slackExportSourceName,
-		RawJSON:        store.MarshalRaw(raw),
-		UpdatedAt:      now,
-		Files:          slackapi.ToStoreFiles(workspaceID, message, now),
-	}, search.ExtractMentions(text), true
+	record := slackapi.MessageFields(workspaceID, message, []any{raw["blocks"], raw["attachments"]}, now)
+	record.SourceRank = slackExportSourceRank
+	record.SourceName = slackExportSourceName
+	record.RawJSON = body
+	record.EditedTS = editedTS
+	return record, search.ExtractMentions(text), true
 }
 
 func slackFilesFromRaw(value any) []slack.File {
@@ -505,28 +412,9 @@ func slackFilesFromRaw(value any) []slack.File {
 	return files
 }
 
-func editedTimestamp(value any) string {
-	edited, ok := value.(map[string]any)
-	if !ok {
-		return ""
-	}
-	return stringValue(edited["ts"])
-}
-
 func stringValue(value any) string {
-	s, ok := value.(string)
-	if !ok {
-		return ""
-	}
+	s, _ := value.(string)
 	return strings.TrimSpace(s)
-}
-
-func rawStringValue(value any) string {
-	s, ok := value.(string)
-	if !ok {
-		return ""
-	}
-	return s
 }
 
 func intValue(value any) int {

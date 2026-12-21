@@ -17,6 +17,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func runFixtureImport(t *testing.T, configPath, source string, flags ...string) (*bytes.Buffer, error) {
+	t.Helper()
+	var output bytes.Buffer
+	app := &App{Stdout: &output, Stderr: &output}
+	args := []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"}
+	err := app.Run(t.Context(), append(args, flags...))
+	return &output, err
+}
+
 func TestImportExcludedBodiesAndAllExcluded(t *testing.T) {
 	for _, format := range []string{"zip", "directory"} {
 		for _, existing := range []bool{false, true} {
@@ -26,7 +35,7 @@ func TestImportExcludedBodiesAndAllExcluded(t *testing.T) {
 					if existing {
 						seedImportArchive(t, cfg.DBPath)
 					}
-					before := importAdmissionSnapshot(t, cfg.DBPath)
+					before := shareArchiveSnapshot(t, cfg.DBPath)
 					files := importAdmissionFiles()
 					files["direct/2026-01-01.json"] = "malformed excluded DM body canary"
 					files["multi/2026-01-01.json"] = "malformed excluded MPIM body canary"
@@ -35,25 +44,22 @@ func TestImportExcludedBodiesAndAllExcluded(t *testing.T) {
 						delete(files, "groups.json")
 					}
 					source := importAdmissionExport(t, format, files)
-					var output bytes.Buffer
-					app := &App{Stdout: &output, Stderr: &output}
 					for range 2 {
-						output.Reset()
-						require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT", "--force"}))
+						output, err := runFixtureImport(t, configPath, source, "--force")
+						require.NoError(t, err)
 						require.NotContains(t, output.String(), "canary")
 						if allExcluded {
-							require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
-							require.False(t, importAdmissionExists(t, cfg.CacheDir))
-							require.False(t, importAdmissionExists(t, cfg.LogDir))
+							require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
+							require.False(t, sharePathExists(t, cfg.CacheDir))
+							require.False(t, sharePathExists(t, cfg.LogDir))
 							if !existing {
-								require.False(t, importAdmissionExists(t, cfg.DBPath))
+								require.False(t, sharePathExists(t, cfg.DBPath))
 							}
 						}
 					}
 					cfg.Sync.IncludeDMs = new(true)
 					require.NoError(t, cfg.Save(configPath))
-					output.Reset()
-					err := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+					_, err := runFixtureImport(t, configPath, source)
 					require.Error(t, err)
 					require.NotContains(t, err.Error(), "canary")
 				})
@@ -85,14 +91,12 @@ func TestImportCatalogAndLocatorErrorsBeforeStore(t *testing.T) {
 					files["channels.json"] = `[{"id":"C1","name":"room","latest":{"channel":"CFORBIDDEN"}}]`
 				}
 				source := importAdmissionExport(t, format, files)
-				var output bytes.Buffer
-				app := &App{Stdout: &output, Stderr: &output}
-				err := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+				_, err := runFixtureImport(t, configPath, source)
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "CFORBIDDEN")
-				require.False(t, importAdmissionExists(t, cfg.DBPath))
-				require.False(t, importAdmissionExists(t, cfg.CacheDir))
-				require.False(t, importAdmissionExists(t, cfg.LogDir))
+				require.False(t, sharePathExists(t, cfg.DBPath))
+				require.False(t, sharePathExists(t, cfg.CacheDir))
+				require.False(t, sharePathExists(t, cfg.LogDir))
 			})
 		}
 	}
@@ -106,11 +110,10 @@ func TestImportNativeCatalogTypesFromCLI(t *testing.T) {
 				files := importAdmissionFiles()
 				files["channels.json"] = `[{"id":"CPUBLIC","name":"public","is_channel":true,"is_private":true},{"id":"CDIRECT","name":"direct","is_channel":true},{"id":"CMULTI","name":"multi","is_mpim":true}]`
 				files["groups.json"] = `[{"id":"CPRIVATE","name":"private","is_channel":true,"is_private":false}]`
-				var output bytes.Buffer
 				source := importAdmissionExport(t, format, files)
-				app := &App{Stdout: &output, Stderr: &output}
-				require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"}))
-				rows := importAdmissionSnapshot(t, cfg.DBPath)
+				_, err := runFixtureImport(t, configPath, source)
+				require.NoError(t, err)
+				rows := shareArchiveSnapshot(t, cfg.DBPath)
 				wantDM := 2
 				if policy == "false" {
 					wantDM = 0
@@ -151,7 +154,7 @@ func TestImportIdentityPreflightIncludesSkippedRows(t *testing.T) {
 				_, err = st.ApplyWriteBatch(context.Background(), store.WriteBatch{Messages: []store.MessageWrite{{Message: msg, Mentions: mentions}}})
 				require.NoError(t, err)
 				require.NoError(t, st.Close())
-				before := importAdmissionSnapshot(t, cfg.DBPath)
+				before := shareArchiveSnapshot(t, cfg.DBPath)
 				bad := `{"ts":"2","channel":"CFORBIDDEN","text":"bad-identity-canary"}`
 				if mode == "blank-ts" {
 					bad = `{"channel":"CFORBIDDEN","text":"bad-identity-canary"}`
@@ -160,15 +163,13 @@ func TestImportIdentityPreflightIncludesSkippedRows(t *testing.T) {
 					bad = `{"ts":"2","text":"collision"}`
 				}
 				source := importAdmissionExport(t, "zip", map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": `[{"ts":"1","text":"would-write"},` + bad + "]"})
-				args := []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"}
+				var args []string
 				if mode == "dry-collision" {
 					args = append(args, "--dry-run")
 				}
-				var output bytes.Buffer
-				app := &App{Stdout: &output, Stderr: &output}
-				err = app.Run(context.Background(), args)
+				output, err := runFixtureImport(t, configPath, source, args...)
 				require.Error(t, err)
-				require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
+				require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 				require.NotContains(t, output.String()+err.Error(), "CFORBIDDEN")
 				require.NotContains(t, output.String()+err.Error(), "bad-identity-canary")
 			})
@@ -195,13 +196,12 @@ func TestImportExcludedArchiveRowsRemainUnchanged(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, st.Close())
-	before := importAdmissionSnapshot(t, cfg.DBPath)
+	before := shareArchiveSnapshot(t, cfg.DBPath)
 	source := importAdmissionExport(t, "zip", importAdmissionFiles())
-	var output bytes.Buffer
-	app := &App{Stdout: &output, Stderr: &output}
 	for range 2 {
-		require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT", "--force"}))
-		after := importAdmissionSnapshot(t, cfg.DBPath)
+		_, err := runFixtureImport(t, configPath, source, "--force")
+		require.NoError(t, err)
+		after := shareArchiveSnapshot(t, cfg.DBPath)
 		for _, table := range []string{"channels", "messages", "message_files", "message_mentions", "message_events", "message_event_heads", "message_fts", "sync_state", "embedding_jobs"} {
 			require.Equal(t, importExcludedRows(before[table]), importExcludedRows(after[table]), table)
 		}
@@ -243,15 +243,14 @@ func TestImportPriorityAndForce(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.NoError(t, st.Close())
-			before := importAdmissionSnapshot(t, cfg.DBPath)
+			before := shareArchiveSnapshot(t, cfg.DBPath)
 			export := importAdmissionExport(t, "zip", map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": "[" + strings.Join(bodies, ",") + "]"})
-			var output bytes.Buffer
-			app := &App{Stdout: &output, Stderr: &output}
-			args := []string{"--config", configPath, "--json", "import", export, "--workspace", "TEXPORT"}
+			var args []string
 			if force {
 				args = append(args, "--force")
 			}
-			require.NoError(t, app.Run(context.Background(), args))
+			output, err := runFixtureImport(t, configPath, export, args...)
+			require.NoError(t, err)
 			var report ImportReport
 			require.NoError(t, json.Unmarshal(output.Bytes(), &report))
 			want := 1
@@ -260,7 +259,7 @@ func TestImportPriorityAndForce(t *testing.T) {
 			}
 			require.Equal(t, want, report.Messages)
 			require.Equal(t, 4-want, report.Skipped)
-			after := importAdmissionSnapshot(t, cfg.DBPath)
+			after := shareArchiveSnapshot(t, cfg.DBPath)
 			updated := []string{"4.000001"}
 			if force {
 				updated = append(updated, "3.000001")
@@ -301,10 +300,8 @@ func TestImportDryRunDoesNotRepairPendingIndex(t *testing.T) {
 	require.NoError(t, st.SetSyncState(context.Background(), "store", "search_index", "rowid_rebuild_pending", "1"))
 	_, err = st.DB().Exec("delete from message_fts")
 	require.NoError(t, err)
-	var output bytes.Buffer
-	app := &App{Stdout: &output, Stderr: &output}
 	source := importAdmissionExport(t, "zip", importAdmissionFiles())
-	err = app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT", "--dry-run"})
+	_, err = runFixtureImport(t, configPath, source, "--dry-run")
 	require.ErrorContains(t, err, "search index rebuild is pending")
 	var count int
 	require.NoError(t, st.DB().QueryRow("select count(*) from message_fts").Scan(&count))
@@ -312,8 +309,8 @@ func TestImportDryRunDoesNotRepairPendingIndex(t *testing.T) {
 	require.NoError(t, st.DB().QueryRow("select count(*) from sync_state where entity_id='rowid_rebuild_pending'").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, st.Close())
-	require.False(t, importAdmissionExists(t, cfg.CacheDir))
-	require.False(t, importAdmissionExists(t, cfg.LogDir))
+	require.False(t, sharePathExists(t, cfg.CacheDir))
+	require.False(t, sharePathExists(t, cfg.LogDir))
 }
 
 func TestImportPreparedFilesKeepCommittedBatchesOnLateFailure(t *testing.T) {
@@ -387,9 +384,7 @@ func TestImportDryRunLeavesOlderSchemaUnrepaired(t *testing.T) {
 	_, err = st.DB().Exec("pragma user_version = 1")
 	require.NoError(t, err)
 	source := importAdmissionExport(t, "zip", importAdmissionFiles())
-	var output bytes.Buffer
-	app := &App{Stdout: &output, Stderr: &output}
-	err = app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT", "--dry-run"})
+	_, err = runFixtureImport(t, configPath, source, "--dry-run")
 	require.Error(t, err)
 	var version int
 	require.NoError(t, st.DB().QueryRow("pragma user_version").Scan(&version))
@@ -398,8 +393,8 @@ func TestImportDryRunLeavesOlderSchemaUnrepaired(t *testing.T) {
 	require.NoError(t, st.DB().QueryRow("select count(*) from sqlite_schema where type='table' and name='messages'").Scan(&messages))
 	require.Zero(t, messages)
 	require.NoError(t, st.Close())
-	require.False(t, importAdmissionExists(t, cfg.CacheDir))
-	require.False(t, importAdmissionExists(t, cfg.LogDir))
+	require.False(t, sharePathExists(t, cfg.CacheDir))
+	require.False(t, sharePathExists(t, cfg.LogDir))
 }
 
 func TestImportPresentEmptyCatalogAndHumanOmissions(t *testing.T) {
@@ -412,8 +407,8 @@ func TestImportPresentEmptyCatalogAndHumanOmissions(t *testing.T) {
 		if files["dms.json"] != "" {
 			require.Contains(t, output.String(), "Completed with omissions: 1 DM conversations excluded.")
 		}
-		require.False(t, importAdmissionExists(t, cfg.DBPath))
-		require.False(t, importAdmissionExists(t, cfg.CacheDir))
+		require.False(t, sharePathExists(t, cfg.DBPath))
+		require.False(t, sharePathExists(t, cfg.CacheDir))
 	}
 }
 
@@ -430,7 +425,7 @@ func TestImportPreflightFinishesBeforeArchiveWrites(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.NoError(t, st.Close())
-			before := importAdmissionSnapshot(t, cfg.DBPath)
+			before := shareArchiveSnapshot(t, cfg.DBPath)
 			bodies := make([]string, 501)
 			for i := range bodies {
 				bodies[i] = importAdmissionMessage(fmt.Sprintf("%d.000001", i+1), "preflight-kept")
@@ -447,11 +442,9 @@ func TestImportPreflightFinishesBeforeArchiveWrites(t *testing.T) {
 			}
 			files["first/1.json"] = "[" + strings.Join(bodies, ",") + "]"
 			source := importAdmissionExport(t, "zip", files)
-			var output bytes.Buffer
-			app := &App{Stdout: &output, Stderr: &output}
-			err = app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+			output, err := runFixtureImport(t, configPath, source)
 			require.ErrorContains(t, err, wantError)
-			require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
+			require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 			require.NotContains(t, output.String()+err.Error(), "CFORBIDDEN")
 			require.NotContains(t, output.String()+err.Error(), "late-identity-canary")
 		})
@@ -486,7 +479,7 @@ func TestImportDuplicateJSONKeys(t *testing.T) {
 			t.Run(tc.name+"/"+policy, func(t *testing.T) {
 				cfg, configPath := importAdmissionConfig(t, policy)
 				seedImportArchive(t, cfg.DBPath)
-				before := importAdmissionSnapshot(t, cfg.DBPath)
+				before := shareArchiveSnapshot(t, cfg.DBPath)
 				catalog, body := tc.catalog, tc.body
 				if catalog == "" {
 					catalog = `{"id":"C1","name":"room"}`
@@ -495,24 +488,22 @@ func TestImportDuplicateJSONKeys(t *testing.T) {
 					body = `[{"ts":"1","text":"kept"}]`
 				}
 				source := importAdmissionExport(t, "zip", map[string]string{"channels.json": "[" + catalog + "]", "room/1.json": body})
-				var output bytes.Buffer
-				app := &App{Stdout: &output, Stderr: &output}
-				err := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+				output, err := runFixtureImport(t, configPath, source)
 				if (policy == "false" && !tc.clean) || tc.legacyError {
 					require.Error(t, err)
 					if policy == "false" {
 						require.ErrorContains(t, err, "requires unique keys")
 					}
-					require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
+					require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 					require.NotContains(t, output.String()+err.Error(), "CFORBIDDEN")
 					if policy == "false" && tc.catalog != "" {
-						require.False(t, importAdmissionExists(t, cfg.CacheDir))
-						require.False(t, importAdmissionExists(t, cfg.LogDir))
+						require.False(t, sharePathExists(t, cfg.CacheDir))
+						require.False(t, sharePathExists(t, cfg.LogDir))
 					}
 					return
 				}
 				require.NoError(t, err)
-				after := importAdmissionSnapshot(t, cfg.DBPath)
+				after := shareArchiveSnapshot(t, cfg.DBPath)
 				ids := []string{}
 				for _, row := range after["channels"] {
 					ids = append(ids, row["id"].(string))
@@ -530,7 +521,7 @@ func TestImportCatalogIDCompatibility(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/whitespace=%t", policy, whitespace), func(t *testing.T) {
 				cfg, configPath := importAdmissionConfig(t, policy)
 				seedImportArchive(t, cfg.DBPath)
-				before := importAdmissionSnapshot(t, cfg.DBPath)
+				before := shareArchiveSnapshot(t, cfg.DBPath)
 				catalog := `[{"id":""},{"name":"ignored"},{"id":"C1","name":"room"}]`
 				id := "C1"
 				if whitespace {
@@ -538,14 +529,12 @@ func TestImportCatalogIDCompatibility(t *testing.T) {
 					id = " "
 				}
 				source := importAdmissionExport(t, "zip", map[string]string{"channels.json": catalog, "room/1.json": `[{"ts":"1","text":"kept"}]`})
-				var output bytes.Buffer
-				app := &App{Stdout: &output, Stderr: &output}
-				err := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+				output, err := runFixtureImport(t, configPath, source)
 				if policy == "false" {
 					require.ErrorContains(t, err, "missing identity")
-					require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
-					require.False(t, importAdmissionExists(t, cfg.CacheDir))
-					require.False(t, importAdmissionExists(t, cfg.LogDir))
+					require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
+					require.False(t, sharePathExists(t, cfg.CacheDir))
+					require.False(t, sharePathExists(t, cfg.LogDir))
 					return
 				}
 				require.NoError(t, err)
@@ -553,7 +542,7 @@ func TestImportCatalogIDCompatibility(t *testing.T) {
 				require.NoError(t, json.Unmarshal(output.Bytes(), &report))
 				require.Equal(t, 1, report.Messages)
 				require.Equal(t, 1, report.Channels)
-				require.Equal(t, 1, importAdmissionCount(importAdmissionSnapshot(t, cfg.DBPath)["messages"], id))
+				require.Equal(t, 1, importAdmissionCount(shareArchiveSnapshot(t, cfg.DBPath)["messages"], id))
 			})
 		}
 	}
@@ -566,7 +555,7 @@ func TestImportCaseInsensitiveIdentityOccurrences(t *testing.T) {
 				t.Run(policy+"/"+target+"/"+mode, func(t *testing.T) {
 					cfg, configPath := importAdmissionConfig(t, policy)
 					seedImportArchive(t, cfg.DBPath)
-					before := importAdmissionSnapshot(t, cfg.DBPath)
+					before := shareArchiveSnapshot(t, cfg.DBPath)
 					foreign, local := `"CFORBIDDEN"`, `"C1"`
 					if mode == "clean" {
 						foreign = local
@@ -589,17 +578,15 @@ func TestImportCaseInsensitiveIdentityOccurrences(t *testing.T) {
 						body = strings.TrimSuffix(body, "}") + "," + members + "}"
 					}
 					source := importAdmissionExport(t, "zip", map[string]string{"channels.json": "[" + catalog + "]", "room/1.json": "[" + body + "]"})
-					var output bytes.Buffer
-					app := &App{Stdout: &output, Stderr: &output}
-					err := app.Run(context.Background(), []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"})
+					output, err := runFixtureImport(t, configPath, source)
 					if mode != "clean" {
 						require.ErrorContains(t, err, "identity")
-						require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
+						require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 						require.NotContains(t, output.String()+err.Error(), "CFORBIDDEN")
 						return
 					}
 					require.NoError(t, err)
-					require.Equal(t, 1, importAdmissionCount(importAdmissionSnapshot(t, cfg.DBPath)["messages"], "C1"))
+					require.Equal(t, 1, importAdmissionCount(shareArchiveSnapshot(t, cfg.DBPath)["messages"], "C1"))
 				})
 			}
 		}
@@ -635,7 +622,7 @@ func TestImportCatalogOwnershipBeforeWrites(t *testing.T) {
 				require.NoError(t, st.UpsertUser(context.Background(), store.User{ID: tc.userID, WorkspaceID: "TFOREIGN", Name: "prior", RawJSON: "{}", UpdatedAt: now}))
 			}
 			require.NoError(t, st.Close())
-			before := importAdmissionSnapshot(t, cfg.DBPath)
+			before := shareArchiveSnapshot(t, cfg.DBPath)
 			require.Empty(t, before["messages"])
 			users, err := json.Marshal([]map[string]string{{"id": "UNEW", "name": "would write first"}, {"id": tc.userID, "name": "incoming"}})
 			require.NoError(t, err)
@@ -644,18 +631,16 @@ func TestImportCatalogOwnershipBeforeWrites(t *testing.T) {
 				"users.json":    string(users),
 				"new/1.json":    `[{"ts":"1","text":"would write"}]`,
 			})
-			args := []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"}
+			var args []string
 			if tc.dry {
 				args = append(args, "--dry-run")
 			} else if tc.policy == "false" && tc.entity == "channel" {
 				args = append(args, "--force")
 			}
-			var output bytes.Buffer
-			app := &App{Stdout: &output, Stderr: &output}
-			err = app.Run(context.Background(), args)
+			output, err := runFixtureImport(t, configPath, source, args...)
 			require.EqualError(t, err, "import catalog identity belongs to another workspace")
 			require.Empty(t, output.String())
-			require.Equal(t, before, importAdmissionSnapshot(t, cfg.DBPath))
+			require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 			for _, identity := range []string{"CCOLLISION", "UCOLLISION", "TFOREIGN"} {
 				require.NotContains(t, output.String()+err.Error(), identity)
 			}
@@ -674,7 +659,7 @@ func TestImportCatalogOwnershipCompatibleIdentities(t *testing.T) {
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "CKEEP", WorkspaceID: "TEXPORT", Name: "prior", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "DEXCLUDED", WorkspaceID: "TFOREIGN", Name: "prior DM", Kind: "im", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.Close())
-	before := importAdmissionSnapshot(t, cfg.DBPath)
+	before := shareArchiveSnapshot(t, cfg.DBPath)
 	source := importAdmissionExport(t, "zip", map[string]string{
 		"channels.json":   `[{"id":"CKEEP","name":"kept"},{"id":"CNEW","name":"new"}]`,
 		"dms.json":        `[{"id":"DEXCLUDED","name":"excluded"}]`,
@@ -683,16 +668,15 @@ func TestImportCatalogOwnershipCompatibleIdentities(t *testing.T) {
 		"new/1.json":      `[{"ts":"1","text":"new owner"}]`,
 		"excluded/1.json": "excluded body must not be decoded",
 	})
-	var output bytes.Buffer
-	app := &App{Stdout: &output, Stderr: &output}
-	require.NoError(t, app.Run(ctx, []string{"--config", configPath, "--json", "import", source, "--workspace", "TEXPORT"}))
+	output, err := runFixtureImport(t, configPath, source)
+	require.NoError(t, err)
 	var report ImportReport
 	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
 	require.Equal(t, 2, report.Messages)
 	require.Equal(t, 2, report.Channels)
 	require.Equal(t, 4, report.Users)
 	require.Equal(t, 1, report.OmittedDM)
-	after := importAdmissionSnapshot(t, cfg.DBPath)
+	after := shareArchiveSnapshot(t, cfg.DBPath)
 	channels := map[string]map[string]any{}
 	for _, row := range after["channels"] {
 		channels[row["id"].(string)] = row

@@ -46,7 +46,7 @@ func TestExportCLIWorkflow(t *testing.T) {
 	for _, format := range []string{"json", "text", "log"} {
 		t.Run(format, func(t *testing.T) {
 			db, selection, app, output := exportCLIFixture(t)
-			before := importAdmissionSnapshot(t, db)
+			before := shareArchiveSnapshot(t, db)
 			archive, err := os.ReadFile(db)
 			require.NoError(t, err)
 			t.Setenv("HOME", "")
@@ -94,7 +94,7 @@ func TestExportCLIWorkflow(t *testing.T) {
 			after, err := os.ReadFile(db)
 			require.NoError(t, err)
 			require.Equal(t, archive, after)
-			require.Equal(t, before, importAdmissionSnapshot(t, db))
+			require.Equal(t, before, shareArchiveSnapshot(t, db))
 			require.Equal(t, "retained-config-canary", app.configPath)
 		})
 	}
@@ -219,14 +219,14 @@ func TestExportCLISelectionEligibility(t *testing.T) {
 			_, err = s.DB().Exec(sql)
 			require.NoError(t, err)
 			require.NoError(t, s.Close())
-			before := importAdmissionSnapshot(t, db)
+			before := shareArchiveSnapshot(t, db)
 			dest := filepath.Join(filepath.Dir(db), "plan")
 			err = app.Run(context.Background(), []string{"export", "prepare", "--db", db, "--selection", selection, "--out", dest})
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "canary")
 			require.Empty(t, output.String())
 			require.NoFileExists(t, dest)
-			require.Equal(t, before, importAdmissionSnapshot(t, db))
+			require.Equal(t, before, shareArchiveSnapshot(t, db))
 		})
 	}
 }
