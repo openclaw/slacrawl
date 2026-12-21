@@ -83,7 +83,7 @@ smoke:
 	tui_output="$$("$$binary" --config "$$tmpdir/slacrawl.toml" tui --json --limit 1)"; \
 	printf '%s' "$$tui_output" | grep -q '^\['; \
 	revision="$$(git rev-parse --verify HEAD)"; \
-	"$$binary" --config "$$tmpdir/slacrawl.toml" --json import testdata/slackdump/f7319928/database/export --workspace TTEST; \
+	"$$binary" --config "$$tmpdir/slacrawl.toml" --json import testdata/slackdump/f7319928/database/export.zip --workspace TTEST; \
 	umask 077; \
 	printf '%s\n' '{"workspace_id":"TTEST","workspace_label":"smoke","channels":[{"channel_id":"CPUBLIC","label":"public"}],"messages":[{"channel_id":"CPUBLIC","ts":"1767312000.000002","text":{"mode":"keep","replacement":null}}]}' > "$$tmpdir/selection.json"; \
 	"$$binary" --json export prepare --db "$$tmpdir/slacrawl.db" --selection "$$tmpdir/selection.json" --out "$$tmpdir/plan.json"; \
