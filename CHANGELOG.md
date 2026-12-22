@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-22
+
+**Highlights:** Sync now stops with an error when a stray argument, missing flag value or empty scope could drop a channel or workspace filter and sync more than intended.
+
 - Reject stray CLI arguments, missing flag values and empty sync scopes before they can silently drop channel or workspace filters. Attach flag-like values with `=`, as in `--exclude-channels=-internal`.
 - Allow `[[workspaces]]` and `[[providers]]` tables to be appended directly to a fresh `init` config.
 - Fix relative `--db` paths in `export prepare`, `build` and `verify` while keeping the archive read-only.
