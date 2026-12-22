@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Install Cloudsmith CLI 1.32.3 in an isolated Python environment for optional APT and RPM publishing.
 - Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
 
 ## 0.12.1 - 2026-12-21
