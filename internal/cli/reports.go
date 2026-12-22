@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,18 +11,18 @@ import (
 	"github.com/openclaw/slacrawl/internal/report"
 )
 
-func (a *App) runDigest(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("digest", flag.ContinueOnError)
+func (a *command) runDigest(ctx context.Context) error {
+	fs := a.fs
 	since := fs.String("since", "7d", "lookback window, e.g. 24h, 7d, 30d")
 	workspaceID := fs.String("workspace", "", "workspace id")
 	channel := fs.String("channel", "", "channel id or name")
 	topN := fs.Int("top-n", 1, "number of top posters and mentions per channel")
-	formatFlag := fs.String("format", string(format), "output format: text|json|log")
+	formatFlag := fs.String("format", string(a.format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := a.parseFlagsOnly(fs, args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -83,12 +82,11 @@ func parseLookback(value string) (time.Duration, error) {
 	return d, nil
 }
 
-func (a *App) runReport(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("report", flag.ContinueOnError)
-	if err := a.parseFlagsOnly(fs, args); err != nil {
+func (a *command) runReport(ctx context.Context) error {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -108,5 +106,5 @@ func (a *App) runReport(ctx context.Context, configPath string, args []string, f
 	return a.writeOutput("Report", map[string]any{
 		"activity": activity,
 		"share":    shareState,
-	}, format, true)
+	}, a.format, true)
 }

@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,37 +19,35 @@ import (
 	"github.com/openclaw/slacrawl/internal/syncer"
 )
 
-func (a *App) parseSyncFlags(fs *flag.FlagSet, args []string, workspaceID *string) error {
-	if err := a.parseFlagsOnly(fs, args); err != nil {
-		return err
-	}
-	if flagWasSet(fs, "workspace") && strings.TrimSpace(*workspaceID) == "" {
-		return errors.New("--workspace cannot be empty")
-	}
-	return nil
-}
-
-func (a *App) runSync(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-
-	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+func (a *command) runSync(ctx context.Context) error {
+	fs := a.fs
 	source := fs.String("source", "api", "api|bot|desktop|wiretap|mcp|connector|all|provider:<name>")
 	workspaceID := fs.String("workspace", "", "workspace id")
-	channels := fs.String("channels", "", "comma separated channel ids")
-	excludeChannels := fs.String("exclude-channels", "", "comma separated channel names to skip during sync")
+	channels := a.channelList("channels", "comma separated channel ids")
+	excludeChannels := a.channelList("exclude-channels", "comma separated channel names to skip during sync")
 	since := fs.String("since", "", "oldest slack ts or RFC3339 timestamp")
 	full := fs.Bool("full", false, "full sync")
 	latestOnly := fs.Bool("latest-only", false, "skip first-time historical backfills")
 	incremental := fs.Bool("incremental", false, "require local completed API history and resume only qualified intervals")
 	limit := fs.Int("limit", 0, "maximum provider messages (validation imports only)")
-	concurrency := fs.Int("concurrency", cfg.Sync.Concurrency, "worker count")
-	withMedia := fs.Bool("with-media", cfg.FileMediaEnabled(), "fetch file media after sync")
-	autoJoin := fs.Bool("auto-join", cfg.Sync.AutoJoinResolved(), "auto-join public channels during sync")
-	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
+	concurrency := fs.Int("concurrency", 0, "worker count")
+	withMedia := fs.Bool("with-media", false, "fetch file media after sync")
+	autoJoin := fs.Bool("auto-join", false, "auto-join public channels during sync")
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	if a.configErr != nil {
+		return a.configErr
+	}
+	cfg := a.cfg
+	if !flagWasSet(fs, "concurrency") {
+		*concurrency = cfg.Sync.Concurrency
+	}
+	if !flagWasSet(fs, "with-media") {
+		*withMedia = cfg.FileMediaEnabled()
+	}
+	if !flagWasSet(fs, "auto-join") {
+		*autoJoin = cfg.Sync.AutoJoinResolved()
 	}
 	if *limit < 0 {
 		return errors.New("limit cannot be negative")
@@ -60,16 +57,12 @@ func (a *App) runSync(ctx context.Context, configPath string, args []string, for
 	if err != nil {
 		return err
 	}
-	channelIDs := csv(*channels)
-	if flagWasSet(fs, "channels") && len(channelIDs) == 0 {
-		return errors.New("--channels cannot be empty")
-	}
 	normalizedSince, err := normalizeSinceTimestamp(*since)
 	if err != nil {
 		return err
 	}
 	if *incremental {
-		if resolvedSource != syncer.SourceAPI || strings.TrimSpace(*workspaceID) == "" || len(channelIDs) == 0 ||
+		if resolvedSource != syncer.SourceAPI || strings.TrimSpace(*workspaceID) == "" || len(*channels) == 0 ||
 			*full || flagWasSet(fs, "since") || *latestOnly || *autoJoin || *withMedia || flagWasSet(fs, "limit") {
 			return errors.New("--incremental requires API source, explicit --workspace and --channels, --auto-join=false and --with-media=false, without --full, --since, --latest-only or --limit")
 		}
@@ -88,10 +81,10 @@ func (a *App) runSync(ctx context.Context, configPath string, args []string, for
 		Source:       resolvedSource,
 		WorkspaceID:  strings.TrimSpace(*workspaceID),
 		WorkspaceSet: flagWasSet(fs, "workspace"),
-		Channels:     channelIDs,
+		Channels:     *channels,
 		ExcludeChannels: mergeStringSlices(
 			cfg.Sync.ExcludeChannels,
-			csv(*excludeChannels),
+			*excludeChannels,
 		),
 		Since:       normalizedSince,
 		Full:        *full,
@@ -142,7 +135,7 @@ func (a *App) runSync(ctx context.Context, configPath string, args []string, for
 	if mediaStats != nil {
 		result["media"] = mediaStats
 	}
-	return a.writeOutput("Sync", result, format, true)
+	return a.writeOutput("Sync", result, a.format, true)
 }
 
 func progressLogger(w io.Writer) *slog.Logger {
@@ -159,23 +152,23 @@ func progressLogger(w io.Writer) *slog.Logger {
 	}))
 }
 
-func (a *App) runTail(ctx context.Context, configPath string, args []string) error {
-	cfg, configErr := loadConfig(configPath)
-	fs := flag.NewFlagSet("tail", flag.ContinueOnError)
+func (a *command) runTail(ctx context.Context) error {
+	fs := a.fs
 	workspaceID := fs.String("workspace", "", "workspace id")
-	repairEvery := fs.String("repair-every", cfg.Sync.RepairEvery, "repair interval")
-	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
+	repairEvery := fs.String("repair-every", "", "repair interval")
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	if a.configErr != nil {
+		return a.configErr
 	}
+	cfg := a.cfg
 	st, err := a.openAutoUpdatingStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	repairDuration, err := time.ParseDuration(*repairEvery)
+	repairDuration, err := time.ParseDuration(coalesce(*repairEvery, cfg.Sync.RepairEvery))
 	if err != nil {
 		return err
 	}
@@ -189,21 +182,21 @@ func (a *App) runTail(ctx context.Context, configPath string, args []string) err
 	return a.runTailTargets(ctx, st, cfg, targets, repairDuration)
 }
 
-func (a *App) runWatch(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
-	desktopEvery := fs.String("desktop-every", cfg.Sync.DesktopRefreshEvery, "desktop refresh interval")
+func (a *command) runWatch(ctx context.Context) error {
+	fs := a.fs
+	desktopEvery := fs.String("desktop-every", "", "desktop refresh interval")
 	workspaceID := fs.String("workspace", "", "workspace id")
-	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
+	if a.configErr != nil {
+		return a.configErr
 	}
+	cfg := a.cfg
 	if !cfg.Slack.Desktop.Enabled {
 		return errors.New("desktop sync is disabled in config")
 	}
-	interval, err := time.ParseDuration(*desktopEvery)
+	interval, err := time.ParseDuration(coalesce(*desktopEvery, cfg.Sync.DesktopRefreshEvery))
 	if err != nil {
 		return err
 	}
@@ -233,7 +226,7 @@ func (a *App) runWatch(ctx context.Context, configPath string, args []string, fo
 		return a.writeOutput("Watch", map[string]any{
 			"status":  status,
 			"summary": summary,
-		}, format, true)
+		}, a.format, true)
 	}
 	if err := syncOnce(); err != nil {
 		return err

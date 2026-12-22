@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,24 +12,34 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-func (a *App) runSearch(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printSearchUsage(a.Stdout)
+func (a *command) runSearch(ctx context.Context) error {
+	fs := a.fs
+	fs.Usage = func() { printSearchUsage(fs.Output()) }
+	workspace := fs.String("workspace", "", "workspace id")
+	limit := fs.Int("limit", 50, "row limit")
+	modeFlag := fs.String("mode", "", "search mode")
+	// Preserve the boolean spellings accepted by the original search CLI.
+	var rawFTS bool
+	fs.BoolFunc("raw-fts", "use raw SQLite FTS5 MATCH syntax", func(value string) error {
+		switch strings.ToLower(value) {
+		case "true", "yes", "1":
+			rawFTS = true
+		case "false", "no", "0":
+			rawFTS = false
+		default:
+			return errors.New("--raw-fts expects true, yes, 1, false, no or 0")
+		}
 		return nil
-	}
-	var parsed slacrawlSearchArgs
-	if err := parseKongArgs(&parsed, normalizeSingleDashLongFlags(args, "workspace", "limit", "mode", "raw-fts"), "slacrawl search", a.Stdout, a.Stderr); err != nil {
+	})
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	query := strings.TrimSpace(strings.Join(parsed.Query, " "))
-	if query == "" {
-		return errors.New("search query required")
-	}
-	cfg, err := loadConfig(configPath)
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
-	mode, err := resolveSearchMode(parsed.Mode, cfg.Search.DefaultMode, parsed.RawFTS)
+	mode, err := resolveSearchMode(*modeFlag, cfg.Search.DefaultMode, rawFTS)
 	if err != nil {
 		return err
 	}
@@ -40,18 +49,18 @@ func (a *App) runSearch(ctx context.Context, configPath string, args []string, f
 	}
 	defer func() { _ = st.Close() }()
 	results, err := st.SearchMessages(ctx, store.SearchOptions{
-		WorkspaceID: coalesce(parsed.Workspace, cfg.WorkspaceID),
+		WorkspaceID: coalesce(*workspace, cfg.WorkspaceID),
 		Query:       query,
-		Limit:       store.RequireLimit(parsed.Limit),
+		Limit:       store.RequireLimit(*limit),
 		Mode:        mode,
 	})
 	if err != nil {
 		return err
 	}
-	if err := a.writeOutput("Search", results, format, false); err != nil {
+	if err := a.writeOutput("Search", results, a.format, false); err != nil {
 		return err
 	}
-	if len(results) == 0 && format == FormatText {
+	if len(results) == 0 && a.format == FormatText {
 		a.writeSearchNoRowsHint(ctx, st)
 	}
 	return nil
@@ -88,16 +97,19 @@ func (a *App) writeSearchNoRowsHint(ctx context.Context, st *store.Store) {
 	_, _ = fmt.Fprintf(a.Stdout, "\nhint: no matches in %d local messages; last sync %s; for recent Slack Desktop data run `slacrawl sync --source wiretap`\n", status.Messages, lastSync)
 }
 
-func (a *App) runMessages(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printMessagesUsage(a.Stdout)
-		return nil
-	}
+func (a *command) runMessages(ctx context.Context) error {
+	fs := a.fs
+	fs.Usage = func() { printMessagesUsage(fs.Output()) }
 	var parsed slacrawlMessagesArgs
-	if err := parseKongArgs(&parsed, normalizeSingleDashLongFlags(args, "workspace", "channel", "author", "limit", "thread"), "slacrawl messages", a.Stdout, a.Stderr); err != nil {
+	fs.StringVar(&parsed.Thread, "thread", "", "exact thread root timestamp (cloud mode)")
+	fs.StringVar(&parsed.Workspace, "workspace", "", "workspace id")
+	fs.StringVar(&parsed.Channel, "channel", "", "channel id")
+	fs.StringVar(&parsed.Author, "author", "", "user id")
+	fs.IntVar(&parsed.Limit, "limit", 50, "row limit")
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -106,7 +118,7 @@ func (a *App) runMessages(ctx context.Context, configPath string, args []string,
 		if err != nil {
 			return err
 		}
-		return a.writeOutput("Messages", results, format, false)
+		return a.writeOutput("Messages", results, a.format, false)
 	}
 	if parsed.Thread != "" {
 		return errors.New("--thread requires cloud mode")
@@ -120,18 +132,18 @@ func (a *App) runMessages(ctx context.Context, configPath string, args []string,
 	if err != nil {
 		return err
 	}
-	return a.writeOutput("Messages", results, format, false)
+	return a.writeOutput("Messages", results, a.format, false)
 }
 
-func (a *App) runMentions(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("mentions", flag.ContinueOnError)
+func (a *command) runMentions(ctx context.Context) error {
+	fs := a.fs
 	workspaceID := fs.String("workspace", "", "workspace id")
 	target := fs.String("target", "", "target id or label")
 	limit := fs.Int("limit", 50, "row limit")
-	if err := a.parseFlagsOnly(fs, args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -144,23 +156,19 @@ func (a *App) runMentions(ctx context.Context, configPath string, args []string,
 	if err != nil {
 		return err
 	}
-	return a.writeOutput("Mentions", results, format, false)
+	return a.writeOutput("Mentions", results, a.format, false)
 }
 
-func (a *App) runSQL(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printSQLUsage(a.Stdout)
-		return nil
-	}
-	var parsed slacrawlSQLArgs
-	if err := parseKongArgs(&parsed, args, "slacrawl sql", a.Stdout, a.Stderr); err != nil {
+func (a *command) runSQL(ctx context.Context) error {
+	a.fs.Usage = func() { printSQLUsage(a.fs.Output()) }
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
-	query := strings.TrimSpace(strings.Join(parsed.Query, " "))
+	query := strings.TrimSpace(strings.Join(a.fs.Args(), " "))
 	if query == "" {
 		data, err := readAllContext(ctx, os.Stdin)
 		if err != nil {
@@ -180,48 +188,27 @@ func (a *App) runSQL(ctx context.Context, configPath string, args []string, form
 	if err != nil {
 		return err
 	}
-	return a.writeOutput("SQL", results, format, false)
-}
-
-type slacrawlSearchArgs struct {
-	Workspace string   `help:"Workspace id."`
-	Limit     int      `default:"50" help:"Row limit."`
-	Mode      string   `help:"Search mode: auto, phrase, terms, or raw-fts."`
-	RawFTS    bool     `name:"raw-fts" help:"Treat query as raw SQLite FTS5 MATCH syntax."`
-	Query     []string `arg:"" name:"query" help:"Search query."`
+	return a.writeOutput("SQL", results, a.format, false)
 }
 
 type slacrawlMessagesArgs struct {
-	Thread    string `help:"Exact thread root timestamp (cloud mode)."`
-	Workspace string `help:"Workspace id."`
-	Channel   string `help:"Channel id."`
-	Author    string `help:"User id."`
-	Limit     int    `default:"50" help:"Row limit."`
+	Thread, Workspace, Channel, Author string
+	Limit                              int
 }
 
-type slacrawlSQLArgs struct {
-	Query []string `arg:"" optional:"" passthrough:"all" name:"query" help:"Read-only SQL query."`
-}
-
-func (a *App) runDirectory(ctx context.Context, configPath, command string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+func (a *command) runDirectory(ctx context.Context) error {
+	fs := a.fs
+	command := fs.Name()
 	workspace := fs.String("workspace", "", "workspace id")
 	limit := fs.Int("limit", 100, "row limit")
 	var kind string
 	if command == "channels" {
 		fs.StringVar(&kind, "kind", "", "channel kind")
 	}
-	ordered, err := reorderDirectoryFlags(fs, args)
-	if err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
-	if err := a.parseCommandFlags(fs, ordered); err != nil {
-		return err
-	}
-	if fs.NArg() > 1 {
-		return fmt.Errorf("%s accepts at most one positional argument", command)
-	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -243,13 +230,13 @@ func (a *App) runDirectory(ctx context.Context, configPath, command string, args
 		if err != nil {
 			return err
 		}
-		return a.writeOutput("Users", results, format, false)
+		return a.writeOutput("Users", results, a.format, false)
 	}
 	results, err := st.ChannelsByKind(ctx, workspaceID, fs.Arg(0), resolvedKind, *limit)
 	if err != nil {
 		return err
 	}
-	return a.writeOutput("Channels", results, format, false)
+	return a.writeOutput("Channels", results, a.format, false)
 }
 
 func readAllContext(ctx context.Context, r io.Reader) ([]byte, error) {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -85,9 +84,19 @@ func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
 		app.Stdout = &stdout
 		app.Stderr = &stdout
 		err := app.Run(context.Background(), append([]string{"--config", configPath}, args...))
-		require.ErrorContains(t, err, "flag needs an argument: -"+strings.TrimLeft(args[len(args)-1], "-"))
+		require.ErrorContains(t, err, args[len(args)-1]+" needs a value")
 		require.NotContains(t, stdout.String(), "alice")
 		require.NotContains(t, stdout.String(), "bob")
+	}
+}
+
+func TestDirectoryHelpIsAQuery(t *testing.T) {
+	path := directoryTestConfig(t)
+	for _, name := range []string{"users", "channels"} {
+		app := &App{}
+		rows := runJSONRows(t, app, "--config", path, "--json", name, "help")
+		require.Empty(t, rows, "the fixture has no match for help")
+		require.Equal(t, rows, runJSONRows(t, app, "--config", path, "--json", name, "--", "help"))
 	}
 }
 
@@ -115,12 +124,12 @@ func TestLeadingHelpWinsBeforeAnIncompleteTrailingFlag(t *testing.T) {
 	var stdout bytes.Buffer
 	app := &App{Stdout: &stdout, Stderr: &stdout}
 	err := app.Run(ctx, []string{"--config", configPath, "users", "alice", "--workspace"})
-	require.ErrorContains(t, err, "flag needs an argument: -workspace")
+	require.ErrorContains(t, err, "--workspace needs a value")
 
 	stdout.Reset()
 	err = app.Run(ctx, []string{"--config", configPath, "--json", "users", "--workspace", "-help"})
 	require.NoError(t, err)
-	require.NotContains(t, stdout.String(), "Usage of users:")
+	require.Contains(t, stdout.String(), "Usage of users:")
 	require.NotContains(t, stdout.String(), "alice")
 }
 

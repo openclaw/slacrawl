@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +22,6 @@ type App struct {
 	Stderr io.Writer
 
 	configPath    string
-	outputFormat  OutputFormat
 	now           func() time.Time
 	httpClient    *http.Client
 	apiURL        string
@@ -51,135 +52,213 @@ func (a *App) nowUTC() time.Time {
 	return time.Now().UTC()
 }
 
-func (a *App) Run(ctx context.Context, args []string) error {
-	if len(args) == 0 || rootHelpRequested(args) {
-		a.setColorEnabled(FormatText, false)
-		a.printHelp()
-		return nil
-	}
-	var global slacrawlRootArgs
-	if err := parseKongArgs(&global, args, "slacrawl", a.Stdout, a.Stderr); err != nil {
-		return err
-	}
-	rest := global.Args
-	if global.Version {
-		_, err := fmt.Fprintln(a.Stdout, version)
-		return err
-	}
-	if len(rest) == 0 || rest[0] == "help" || rest[0] == "--help" || rest[0] == "-h" {
-		a.setColorEnabled(FormatText, global.NoColor)
-		a.printHelp()
-		return nil
-	}
+// Each invocation owns its flag set. Commands register their options before
+// parse resolves configuration or allows any work to begin.
+type command struct {
+	*App
+	fs        *flag.FlagSet
+	args      []string
+	global    slacrawlRootArgs
+	help      bool
+	format    OutputFormat
+	cfg       config.Config
+	configErr error
+}
 
-	// Explicit-path commands bypass default config discovery, notifications
-	// and automatic archive updates. Only acquisition can load a named config.
-	if rest[0] == "delivery" && global.Config != nil {
-		return errors.New("delivery does not accept --config; supply explicit --db and --scope")
+var commands = map[string]func(*command, context.Context) error{
+	"acquire":                (*command).runAcquire,
+	"analytics digest":       (*command).runDigest,
+	"analytics quiet":        (*command).runAnalytics,
+	"analytics trends":       (*command).runAnalytics,
+	"channels":               (*command).runDirectory,
+	"check-update":           (*command).runCheckUpdate,
+	"completion":             (*command).runCompletion,
+	"delivery init":          (*command).runDelivery,
+	"delivery stage-seed":    (*command).runDelivery,
+	"delivery stage-changes": (*command).runDelivery,
+	"delivery deliver":       (*command).runDelivery,
+	"delivery cycle":         (*command).runDelivery,
+	"digest":                 (*command).runDigest,
+	"doctor":                 (*command).runDoctor,
+	"export prepare":         (*command).runExport,
+	"export build":           (*command).runExport,
+	"export verify":          (*command).runExport,
+	"files":                  (*command).runFiles,
+	"files fetch":            (*command).runFiles,
+	"import":                 (*command).runImport,
+	"init":                   (*command).runInit,
+	"mentions":               (*command).runMentions,
+	"messages":               (*command).runMessages,
+	"metadata":               (*command).runMetadata,
+	"publish":                (*command).runPublish,
+	"purge":                  (*command).runPurge,
+	"remote login":           (*command).runRemoteLogin,
+	"remote status":          (*command).runRemote,
+	"remote whoami":          (*command).runRemote,
+	"report":                 (*command).runReport,
+	"search":                 (*command).runSearch,
+	"sql":                    (*command).runSQL,
+	"status":                 (*command).runStatus,
+	"subscribe":              (*command).runSubscribe,
+	"sync":                   (*command).runSync,
+	"tail":                   (*command).runTail,
+	"tui":                    (*command).runTUI,
+	"update":                 (*command).runUpdate,
+	"users":                  (*command).runDirectory,
+	"version":                (*command).runVersion,
+	"watch":                  (*command).runWatch,
+}
+
+var groupHelp = map[string]string{
+	"analytics": analyticsUsage,
+	"delivery":  deliveryUsage,
+	"export":    exportUsage,
+	"remote":    remoteUsage,
+}
+
+func (a App) Run(ctx context.Context, args []string) error {
+	if a.Stdout == nil {
+		a.Stdout = io.Discard
 	}
-	configPath := ""
-	if global.Config != nil {
-		configPath = *global.Config
+	c := &command{App: &a}
+	return c.dispatch(ctx, args)
+}
+
+func (c *command) dispatch(ctx context.Context, args []string) error {
+	rest, err := c.parseRoot(args)
+	if err != nil {
+		return err
 	}
-	if configPath == "" && rest[0] != "export" && rest[0] != "acquire" && rest[0] != "delivery" {
+	if c.global.Version && !c.help {
+		if len(rest) > 0 {
+			return errors.New("--version does not accept arguments")
+		}
+		_, err := fmt.Fprintln(c.Stdout, version)
+		return err
+	}
+	if len(rest) == 0 {
+		c.setColorEnabled(FormatText, true)
+		c.printHelp()
+		return nil
+	}
+	name := rest[0]
+	if strings.TrimSpace(name) == "" && !c.help {
+		return errors.New("command cannot be blank. Use slacrawl --help to list commands")
+	}
+	rest = rest[1:]
+	if c.help && groupHelp[name] != "" {
+		rest = options(nil).helpPath(name, rest)
+	}
+	if strings.Contains(name, " ") && !c.help {
+		return fmt.Errorf("unknown command: %s", name)
+	}
+	if len(rest) > 0 && commands[name+" "+rest[0]] != nil {
+		name += " " + rest[0]
+		rest = rest[1:]
+	}
+	// Preserve existing bare-help aliases without taking "help" away from
+	// directory queries, import paths or subscription remotes.
+	if len(rest) == 1 && rest[0] == "help" {
+		switch name {
+		case "analytics", "delivery", "export", "files", "files fetch", "messages", "purge", "search", "sql":
+			c.help = true
+		}
+	}
+	if usage, ok := groupHelp[name]; ok {
+		if len(rest) != 0 && !c.help {
+			return fmt.Errorf("unknown %s subcommand: %s", name, rest[0])
+		}
+		_, err := io.WriteString(c.Stdout, usage)
+		return err
+	}
+	run := commands[name]
+	if run == nil {
+		if c.help {
+			c.setColorEnabled(FormatText, true)
+			c.printHelp()
+			return nil
+		}
+		return fmt.Errorf("unknown command: %s", name)
+	}
+	c.format = FormatText
+	if !c.help {
+		c.format, err = resolveOutputFormat(c.global.Format, c.global.JSON)
+		if err != nil {
+			return err
+		}
+	}
+	for {
+		c.args = rest
+		c.fs = flag.NewFlagSet(name, flag.ContinueOnError)
+		c.fs.SetOutput(io.Discard) // main prints returned errors once.
+		err = run(c, ctx)
+		if !c.help || !errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		// Help stops after registration. Use the parent's real flag set
+		// to distinguish nested commands from values before printing.
+		if sub := flagOptions(c.fs).helpPath(name, rest); len(sub) > 0 {
+			name, rest = name+" "+sub[0], sub[1:]
+			run = commands[name]
+			continue
+		}
+		var buf bytes.Buffer
+		c.fs.SetOutput(&buf)
+		c.fs.Usage()
+		_, err = buf.WriteTo(c.Stdout)
+		return err
+	}
+}
+
+func (c *command) runVersion(ctx context.Context) error {
+	c.fs.Usage = func() { _, _ = fmt.Fprintln(c.fs.Output(), "Usage: slacrawl version\n\nPrint the installed version.") }
+	if err := c.parse(ctx); err != nil {
+		return err
+	}
+	return c.writeOutput("Version", map[string]string{"version": version}, c.format, false)
+}
+
+func (c *command) prepare(ctx context.Context) error {
+	c.setColorEnabled(c.format, c.global.NoColor)
+	name, _, _ := strings.Cut(c.fs.Name(), " ")
+	switch name {
+	case "delivery":
+		if c.global.Config != nil {
+			return errors.New("delivery does not accept --config; supply explicit --db and --scope")
+		}
+		return nil
+	case "export", "acquire":
+		return nil
+	}
+	if c.global.Config != nil {
+		c.configPath = *c.global.Config
+	} else {
 		path, err := config.DefaultConfigPath()
 		if err != nil {
 			return err
 		}
-		configPath = path
+		c.configPath = path
 	}
-
-	outputFormat, err := resolveOutputFormat(global.Format, global.JSON)
-	if err != nil {
-		return err
+	switch c.fs.Name() {
+	case "subscribe", "status", "tui", "remote login":
+		c.cfg, c.configErr = loadConfigOrDefault(c.configPath)
+	default:
+		c.cfg, c.configErr = loadConfig(c.configPath)
 	}
-	a.setColorEnabled(outputFormat, global.NoColor)
-	switch rest[0] {
-	case "export":
-		return normalizeCommandHelp(a.runExport(ctx, rest[1:], outputFormat))
-	case "acquire":
-		return normalizeCommandHelp(a.runAcquire(ctx, rest[1:], global.Config, outputFormat))
-	case "delivery":
-		return normalizeCommandHelp(a.runDelivery(ctx, rest[1:], outputFormat))
+	if name == "remote" {
+		return nil
 	}
-
-	a.configPath = configPath
-	a.outputFormat = outputFormat
-	if rest[0] == "remote" {
-		return a.runRemote(ctx, configPath, rest[1:], outputFormat)
-	}
-
-	// Cloud selection must precede notification, local archive creation and share
-	// imports. Unsupported commands fail rather than silently reading old SQLite.
-	if _, err := os.Stat(configPath); err == nil {
-		cfg, err := loadConfig(configPath)
-		// Let the command parse help and arguments before reporting config errors.
-		if err == nil && cfg.Remote.Mode == "cloud" {
-			switch rest[0] {
-			case "status", "doctor":
-				return a.runRemoteHealth(ctx, cfg, rest[0], rest[1:], outputFormat)
-			case "messages":
-			default:
-				return errors.New("command is not supported in cloud mode; no local SQLite fallback")
-			}
+	if c.configErr == nil && c.cfg.Remote.Mode == "cloud" {
+		switch name {
+		case "status", "doctor":
+			return nil
+		case "messages":
+		default:
+			return errors.New("command is not supported in cloud mode; no local SQLite fallback")
 		}
 	}
-	a.maybeNotifyRelease(ctx, rest)
-
-	switch rest[0] {
-	case "version":
-		return a.writeOutput("Version", map[string]string{"version": version}, outputFormat, false)
-	case "check-update":
-		return a.runCheckUpdate(ctx, rest[1:], outputFormat)
-	case "metadata":
-		return a.runMetadata(configPath, rest[1:], outputFormat)
-	case "init":
-		return normalizeCommandHelp(a.runInit(configPath, rest[1:], outputFormat))
-	case "doctor":
-		return a.runDoctor(ctx, configPath, rest[1:], outputFormat)
-	case "report":
-		return normalizeCommandHelp(a.runReport(ctx, configPath, rest[1:], outputFormat))
-	case "digest":
-		return normalizeCommandHelp(a.runDigest(ctx, configPath, rest[1:], outputFormat))
-	case "analytics":
-		return normalizeCommandHelp(a.runAnalytics(ctx, configPath, rest[1:], outputFormat))
-	case "publish":
-		return normalizeCommandHelp(a.runPublish(ctx, configPath, rest[1:], outputFormat))
-	case "subscribe":
-		return normalizeCommandHelp(a.runSubscribe(ctx, configPath, rest[1:], outputFormat))
-	case "update":
-		return normalizeCommandHelp(a.runUpdate(ctx, configPath, rest[1:], outputFormat))
-	case "status":
-		return a.runStatus(ctx, configPath, rest[1:], outputFormat)
-	case "sync":
-		return normalizeCommandHelp(a.runSync(ctx, configPath, rest[1:], outputFormat))
-	case "import":
-		return normalizeCommandHelp(a.runImport(ctx, rest[1:]))
-	case "purge":
-		return a.runPurge(ctx, configPath, rest[1:], outputFormat)
-	case "search":
-		return a.runSearch(ctx, configPath, rest[1:], outputFormat)
-	case "tui":
-		return a.runTUI(ctx, configPath, rest[1:], outputFormat)
-	case "messages":
-		return a.runMessages(ctx, configPath, rest[1:], outputFormat)
-	case "files":
-		return a.runFiles(ctx, configPath, rest[1:], outputFormat)
-	case "mentions":
-		return normalizeCommandHelp(a.runMentions(ctx, configPath, rest[1:], outputFormat))
-	case "sql":
-		return a.runSQL(ctx, configPath, rest[1:], outputFormat)
-	case "users", "channels":
-		return normalizeCommandHelp(a.runDirectory(ctx, configPath, rest[0], rest[1:], outputFormat))
-	case "completion":
-		return a.runCompletion(rest[1:])
-	case "tail":
-		return normalizeCommandHelp(a.runTail(ctx, configPath, rest[1:]))
-	case "watch":
-		return normalizeCommandHelp(a.runWatch(ctx, configPath, rest[1:], outputFormat))
-	default:
-		return fmt.Errorf("unknown command: %s", rest[0])
-	}
+	c.maybeNotifyRelease(ctx, append(strings.Fields(c.fs.Name()), c.args...))
+	return nil
 }
 
 func (a *App) setColorEnabled(format OutputFormat, noColor bool) {

@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"strings"
 	"time"
@@ -13,25 +12,36 @@ import (
 	"github.com/openclaw/slacrawl/internal/share"
 )
 
-func (a *App) runPublish(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
-	repoPath := fs.String("repo", cfg.Share.RepoPath, "git repo path")
-	remote := fs.String("remote", cfg.Share.Remote, "git remote")
-	branch := fs.String("branch", cfg.Share.Branch, "git branch")
+func (a *command) parseShare(ctx context.Context) (config.Config, error) {
+	fs := a.fs
+	repo := fs.String("repo", "", "local git repo path")
+	remote := fs.String("remote", "", "git remote")
+	branch := fs.String("branch", "", "git branch")
+	noMedia := fs.Bool("no-media", false, "skip cached media")
+	if err := a.parse(ctx); err != nil {
+		return config.Config{}, err
+	}
+	cfg := a.cfg
+	cfg.Share.RepoPath = coalesce(*repo, cfg.Share.RepoPath)
+	cfg.Share.Remote = coalesce(*remote, cfg.Share.Remote)
+	cfg.Share.Branch = coalesce(*branch, cfg.Share.Branch)
+	if flagWasSet(fs, "no-media") {
+		cfg.Share.Media = new(!*noMedia)
+	} else if fs.Name() == "subscribe" {
+		cfg.Share.Media = new(cfg.ShareMediaEnabled())
+	}
+	return cfg, a.configErr
+}
+
+func (a *command) runPublish(ctx context.Context) error {
+	fs := a.fs
 	message := fs.String("message", "", "commit message")
 	tag := fs.String("tag", "", "immutable snapshot tag")
 	noCommit := fs.Bool("no-commit", false, "skip git commit")
 	push := fs.Bool("push", false, "push to origin")
-	noMedia := fs.Bool("no-media", !cfg.ShareMediaEnabled(), "omit cached media files")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	cfg, err := a.parseShare(ctx)
+	if err != nil {
 		return err
-	}
-	if configErr != nil {
-		return configErr
-	}
-	if fs.NArg() != 0 {
-		return errors.New("publish takes no positional arguments")
 	}
 	if *noCommit && strings.TrimSpace(*tag) != "" {
 		return errors.New("publish --tag requires a commit")
@@ -49,7 +59,7 @@ func (a *App) runPublish(ctx context.Context, configPath string, args []string, 
 	}
 	defer func() { _ = st.Close() }()
 
-	opts, err := shareOptions(*repoPath, *remote, *branch, cfg.CacheDir, !*noMedia)
+	opts, err := shareOptions(cfg)
 	if err != nil {
 		return err
 	}
@@ -90,36 +100,28 @@ func (a *App) runPublish(ctx context.Context, configPath string, args []string, 
 		"committed":    committed,
 		"tag":          createdTag,
 		"pushed":       *push,
-	}, format, true)
+	}, a.format, true)
 }
 
-func (a *App) runSubscribe(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfigOrDefault(configPath)
-	fs := flag.NewFlagSet("subscribe", flag.ContinueOnError)
-	repoPath := fs.String("repo", cfg.Share.RepoPath, "local clone path")
-	dbPath := fs.String("db", cfg.DBPath, "database path")
-	remote := fs.String("remote", cfg.Share.Remote, "git remote")
-	branch := fs.String("branch", cfg.Share.Branch, "git branch")
-	staleAfter := fs.String("stale-after", cfg.Share.StaleAfter, "auto-refresh age threshold")
+func (a *command) runSubscribe(ctx context.Context) error {
+	fs := a.fs
+	dbPath := fs.String("db", "", "database path")
+	staleAfter := fs.String("stale-after", "", "auto-refresh age threshold")
 	noAutoUpdate := fs.Bool("no-auto-update", false, "disable read-time auto refresh")
 	noImport := fs.Bool("no-import", false, "skip initial import")
-	noMedia := fs.Bool("no-media", !cfg.ShareMediaEnabled(), "skip restoring cached media")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	cfg, err := a.parseShare(ctx)
+	if err != nil {
 		return err
 	}
-	if configErr != nil {
-		return configErr
-	}
-	if fs.NArg() > 1 {
-		return errors.New("subscribe takes at most one remote")
-	}
+	cfg.DBPath = coalesce(*dbPath, cfg.DBPath)
+	cfg.Share.StaleAfter = coalesce(*staleAfter, cfg.Share.StaleAfter)
 	if fs.NArg() == 1 {
-		*remote = fs.Arg(0)
+		cfg.Share.Remote = fs.Arg(0)
 	}
-	if strings.TrimSpace(*remote) == "" {
+	if strings.TrimSpace(cfg.Share.Remote) == "" {
 		return errors.New("subscribe requires a remote")
 	}
-	if err := rejectUnparseableStaleAfter(*staleAfter); err != nil {
+	if err := rejectUnparseableStaleAfter(cfg.Share.StaleAfter); err != nil {
 		return err
 	}
 	policy := admission.FromConfig(cfg.Sync.IncludeDMs)
@@ -129,30 +131,25 @@ func (a *App) runSubscribe(ctx context.Context, configPath string, args []string
 		}
 	}
 
-	cfg.Share.Remote = strings.TrimSpace(*remote)
-	cfg.Share.RepoPath = *repoPath
-	cfg.DBPath = *dbPath
-	cfg.Share.Branch = *branch
+	cfg.Share.Remote = strings.TrimSpace(cfg.Share.Remote)
 	cfg.Share.AutoUpdate = !*noAutoUpdate
-	cfg.Share.StaleAfter = *staleAfter
-	cfg.Share.Media = new(!*noMedia)
 	cfg.Slack.Bot.Enabled = false
 	cfg.Slack.App.Enabled = false
 	cfg.Slack.User.Enabled = false
 	cfg.Slack.Desktop.Enabled = false
 	cfg.Slack.Desktop.Path = ""
 	if *noImport {
-		if err := cfg.Save(configPath); err != nil {
+		if err := cfg.Save(a.configPath); err != nil {
 			return err
 		}
 		return a.writeOutput("Subscribe", map[string]any{
-			"config_path": configPath,
+			"config_path": a.configPath,
 			"repo_path":   cfg.Share.RepoPath,
 			"remote":      cfg.Share.Remote,
-		}, format, true)
+		}, a.format, true)
 	}
 
-	opts, err := shareOptions(cfg.Share.RepoPath, cfg.Share.Remote, cfg.Share.Branch, cfg.CacheDir, !*noMedia)
+	opts, err := shareOptions(cfg)
 	if err != nil {
 		return err
 	}
@@ -169,18 +166,18 @@ func (a *App) runSubscribe(ctx context.Context, configPath string, args []string
 	if err != nil {
 		return err
 	}
-	if err := cfg.Save(configPath); err != nil {
+	if err := cfg.Save(a.configPath); err != nil {
 		return err
 	}
 	return a.writeOutput("Subscribe", map[string]any{
-		"config_path":  configPath,
+		"config_path":  a.configPath,
 		"repo_path":    opts.RepoPath,
 		"remote":       opts.Remote,
 		"generated_at": manifest.GeneratedAt,
 		"tables":       manifest.Tables,
 		"media":        manifest.Media,
 		"imported":     imported,
-	}, format, true)
+	}, a.format, true)
 }
 
 func rejectUnparseableStaleAfter(value string) error {
@@ -194,23 +191,13 @@ func rejectUnparseableStaleAfter(value string) error {
 	return nil
 }
 
-func (a *App) runUpdate(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	cfg, configErr := loadConfig(configPath)
-	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	repoPath := fs.String("repo", cfg.Share.RepoPath, "local clone path")
-	remote := fs.String("remote", cfg.Share.Remote, "git remote")
-	branch := fs.String("branch", cfg.Share.Branch, "git branch")
+func (a *command) runUpdate(ctx context.Context) error {
+	fs := a.fs
 	ref := fs.String("ref", "", "historical git ref to import")
 	restore := fs.Bool("restore", false, "exactly replace snapshot tables instead of merging")
-	noMedia := fs.Bool("no-media", !cfg.ShareMediaEnabled(), "skip restoring cached media")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	cfg, err := a.parseShare(ctx)
+	if err != nil {
 		return err
-	}
-	if configErr != nil {
-		return configErr
-	}
-	if fs.NArg() != 0 {
-		return errors.New("update takes no positional arguments")
 	}
 	if strings.TrimSpace(*ref) != "" && !*restore {
 		return errors.New("update --ref requires --restore because historical snapshots replace local rows")
@@ -224,7 +211,7 @@ func (a *App) runUpdate(ctx context.Context, configPath string, args []string, f
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	opts, err := shareOptions(*repoPath, *remote, *branch, cfg.CacheDir, !*noMedia)
+	opts, err := shareOptions(cfg)
 	if err != nil {
 		return err
 	}
@@ -260,26 +247,27 @@ func (a *App) runUpdate(ctx context.Context, configPath string, args []string, f
 		"imported":     imported,
 		"ref":          strings.TrimSpace(*ref),
 		"restore":      *restore,
-	}, format, true)
+	}, a.format, true)
 }
 
-func shareOptions(repoPath, remote, branch, cacheDir string, includeMedia bool) (share.Options, error) {
-	expandedRepo, err := config.ExpandPath(repoPath)
+func shareOptions(cfg config.Config) (share.Options, error) {
+	expandedRepo, err := config.ExpandPath(cfg.Share.RepoPath)
 	if err != nil {
 		return share.Options{}, err
 	}
-	expandedCache, err := config.ExpandPath(cacheDir)
+	expandedCache, err := config.ExpandPath(cfg.CacheDir)
 	if err != nil {
 		return share.Options{}, err
 	}
+	branch := cfg.Share.Branch
 	if strings.TrimSpace(branch) == "" {
 		branch = "main"
 	}
 	return share.Options{
 		RepoPath:     expandedRepo,
-		Remote:       strings.TrimSpace(remote),
+		Remote:       strings.TrimSpace(cfg.Share.Remote),
 		Branch:       branch,
 		CacheDir:     expandedCache,
-		IncludeMedia: includeMedia,
+		IncludeMedia: cfg.ShareMediaEnabled(),
 	}, nil
 }

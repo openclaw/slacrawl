@@ -23,7 +23,7 @@ func TestAPIIncrementalCLIRejectsAmbiguousAdmissionBeforeOpeningStore(t *testing
 		share       bool
 	}{
 		{name: "full", extra: "--full"},
-		{name: "since", extra: "--since="},
+		{name: "since", extra: "--since=1710000000"},
 		{name: "latest-only", extra: "--latest-only"},
 		{name: "limit", extra: "--limit=0"},
 		{name: "join", extra: "--auto-join=true"},

@@ -683,43 +683,16 @@ func TestCommandHelpAfterCompleteOptionsDoesNotLoadConfig(t *testing.T) {
 }
 
 func TestCommandHelpRespectsFlagParserBoundaries(t *testing.T) {
-	tests := []struct {
-		name    string
-		command string
-		args    []string
-	}{
-		{
-			name:    "help-like option value",
-			command: "sync",
-			args:    []string{"sync", "--workspace", "--help"},
-		},
-		{
-			name:    "help after positional argument",
-			command: "users",
-			args:    []string{"users", "query", "--help"},
-		},
-		{
-			name:    "help after end of options",
-			command: "import",
-			args:    []string{"import", "--workspace", "T1", "--", "--help"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tmp := t.TempDir()
-			configPath := filepath.Join(tmp, "config.toml")
-			require.NoError(t, os.WriteFile(configPath, []byte("this is not valid TOML"), 0o600))
-
-			var stdout, stderr bytes.Buffer
-			app := &App{Stdout: &stdout, Stderr: &stderr}
-			args := append([]string{"--config", configPath}, tt.args...)
-			err := app.Run(context.Background(), args)
-
-			require.Error(t, err)
-			require.NotContains(t, stdout.String(), "Usage of "+tt.command+":")
-			require.Empty(t, stderr.String())
-		})
+	for _, args := range [][]string{
+		{"sync", "--workspace", "--help"},
+		{"users", "query", "--help"},
+		{"import", "export.zip", "-h"},
+	} {
+		var stdout, stderr bytes.Buffer
+		app := &App{Stdout: &stdout, Stderr: &stderr}
+		require.NoError(t, app.Run(t.Context(), args))
+		require.Contains(t, stdout.String(), "Usage of "+args[0]+":")
+		require.Empty(t, stderr.String())
 	}
 }
 

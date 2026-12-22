@@ -3,47 +3,38 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/report"
 )
 
-func (a *App) runAnalytics(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if len(args) == 0 || (len(args) == 1 && hasHelpArg(args)) {
-		_, _ = fmt.Fprint(a.Stdout, `Usage: slacrawl analytics <subcommand> [flags]
+const analyticsUsage = `Usage: slacrawl analytics <subcommand> [flags]
 
 Subcommands:
   digest  Per-channel activity summary for a window.
   quiet   Channels with no activity in the lookback window.
   trends  Week-over-week message counts per channel.
-`)
-		return nil
-	}
-	command := args[0]
-	fs := flag.NewFlagSet("analytics "+command, flag.ContinueOnError)
+`
+
+func (a *command) runAnalytics(ctx context.Context) error {
+	fs := a.fs
+	_, command, _ := strings.Cut(fs.Name(), " ")
 	var since, channel string
 	var weeks int
 	switch command {
-	case "digest":
-		return a.runDigest(ctx, configPath, args[1:], format)
 	case "quiet":
 		fs.StringVar(&since, "since", "30d", "lookback window, e.g. 7d, 30d")
 	case "trends":
 		fs.IntVar(&weeks, "weeks", 8, "number of weeks")
 		fs.StringVar(&channel, "channel", "", "channel id or name")
-	default:
-		return fmt.Errorf("unknown analytics subcommand: %s; known: digest, quiet, trends", command)
 	}
 	workspace := fs.String("workspace", "", "workspace id")
-	formatFlag := fs.String("format", string(format), "output format: text|json|log")
+	formatFlag := fs.String("format", string(a.format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := a.parseCommandFlags(fs, args[1:]); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return fmt.Errorf("%s does not accept positional arguments: %q", fs.Name(), fs.Args())
 	}
 
 	var window time.Duration
@@ -66,7 +57,7 @@ Subcommands:
 	if err != nil {
 		return err
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}

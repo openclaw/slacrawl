@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +15,6 @@ import (
 	"github.com/slack-go/slack"
 
 	"github.com/openclaw/slacrawl/internal/admission"
-	"github.com/openclaw/slacrawl/internal/config"
 	"github.com/openclaw/slacrawl/internal/importer"
 	"github.com/openclaw/slacrawl/internal/search"
 	"github.com/openclaw/slacrawl/internal/slackapi"
@@ -50,31 +48,14 @@ type importChannelProgress struct {
 	Skipped  int
 }
 
-func (a *App) runImport(ctx context.Context, args []string) error {
-	configPath := a.configPath
-	if strings.TrimSpace(configPath) == "" {
-		path, err := config.DefaultConfigPath()
-		if err != nil {
-			return err
-		}
-		configPath = path
-	}
-
-	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+func (a *command) runImport(ctx context.Context) error {
+	fs := a.fs
 	workspace := fs.String("workspace", "", "workspace id")
 	dryRun := fs.Bool("dry-run", false, "walk and count without writing")
 	force := fs.Bool("force", false, "overwrite existing slack-export rows at the same rank")
-	formatValue := fs.String("format", string(a.outputFormat), "output format: text|json|log")
-	parseArgs := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		parseArgs = append([]string{}, args[1:]...)
-		parseArgs = append(parseArgs, args[0])
-	}
-	if err := a.parseCommandFlags(fs, parseArgs); err != nil {
+	formatValue := fs.String("format", string(a.format), "output format: text|json|log")
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("import requires exactly one path argument")
 	}
 	if strings.TrimSpace(*workspace) == "" {
 		return errors.New("import requires --workspace")
@@ -85,7 +66,7 @@ func (a *App) runImport(ctx context.Context, args []string) error {
 		return err
 	}
 
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}

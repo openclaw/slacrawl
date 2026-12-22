@@ -13,8 +13,6 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// Commands that use config values for flag defaults must still show help
-// with a malformed config. They return the load error after parsing flags.
 func loadConfig(path string) (config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -95,7 +93,7 @@ func (a *App) autoUpdateShare(ctx context.Context, cfg config.Config, st *store.
 	if err := share.ValidateImportPolicy(policy); err != nil {
 		return err
 	}
-	opts, err := shareOptions(cfg.Share.RepoPath, cfg.Share.Remote, cfg.Share.Branch, cfg.CacheDir, cfg.ShareMediaEnabled())
+	opts, err := shareOptions(cfg)
 	if err != nil {
 		return err
 	}

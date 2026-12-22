@@ -675,10 +675,16 @@ Commands:
 - `digest`
 - `analytics`
 
-Commands that take only flags reject positional arguments before opening the
-archive or saving configuration. `users` and `channels` accept at most one
-positional query. `sync`, `tail` and `watch` reject explicitly blank workspaces,
-and an explicit `sync --channels` must contain at least one channel ID.
+Resolve `--help` and `-h` anywhere before `--` to the most specific command's
+help and exit 0 without side effects. Support `help <command>` including nested
+commands. Reject missing, empty and whitespace-only option values and blank
+positional arguments before config discovery or other I/O with exit status 1.
+Attach dash-prefixed option values with `=` and put literal positional
+arguments after `--`. Omit optional flags to select defaults.
+
+Commands that take only flags reject positional arguments. `users` and
+`channels` accept at most one positional query. An explicit `sync --channels`
+or `sync --exclude-channels` list must contain at least one channel.
 
 ### `sync`
 

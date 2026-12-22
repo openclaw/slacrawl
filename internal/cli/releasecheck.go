@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 
 	"github.com/openclaw/crawlkit/releasecheck"
@@ -24,27 +23,24 @@ func slacrawlReleaseCheckOptions(force bool) releasecheck.Options {
 	}
 }
 
-func (a *App) maybeNotifyRelease(ctx context.Context, args []string) {
+func (a *command) maybeNotifyRelease(ctx context.Context, args []string) {
 	_, _ = releasecheck.Notify(ctx, releasecheck.NotifyOptions{
 		Options:     slacrawlReleaseCheckOptions(false),
 		Stderr:      a.Stderr,
 		InstallHint: slacrawlUpgradeHint,
 		Args:        args,
-		JSONOutput:  a.outputFormat == FormatJSON,
+		JSONOutput:  a.format == FormatJSON,
 		IsTerminal:  releasecheck.StderrIsTerminal(),
 	})
 }
 
-func (a *App) runCheckUpdate(ctx context.Context, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("check-update", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runCheckUpdate(ctx context.Context) error {
+	fs := a.fs
+	format := a.format
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	force := fs.Bool("force", false, "force a fresh release check")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("check-update takes flags only")
 	}
 	if *jsonOut {
 		format = FormatJSON

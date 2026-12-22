@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -53,18 +51,13 @@ type deliveryOutput struct {
 	ReceiptsRecorded int             `json:"receipts_recorded"`
 }
 
-func (a *App) runDelivery(ctx context.Context, args []string, format OutputFormat) error {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
-		_, err := io.WriteString(a.Stdout, "Usage: slacrawl delivery <init|stage-seed|stage-changes|deliver|cycle> [flags]\n\n  init       --db PATH --scope PATH --outbox NEW_PATH --origin URL --archive ID --binding ID\n  stage-seed --db PATH --scope PATH --outbox PATH --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D\n  stage-changes --db PATH --scope PATH --outbox PATH --max-events N --max-native-bytes N --max-encoded-bytes N --timeout D\n  deliver    --outbox PATH --max-parts N --timeout D [--token-env NAME]\n  cycle      --db PATH --scope PATH --outbox PATH --max-events N --max-native-bytes N --max-encoded-bytes N --max-parts N --timeout D [--token-env NAME]\n\nExplicit private delivery only. No config discovery, source sync or schema upgrade.\n")
-		return err
-	}
-	command := args[0]
-	if command != "init" && command != "stage-seed" && command != "stage-changes" && command != "deliver" && command != "cycle" {
-		return errors.New("unknown delivery subcommand: use init, stage-seed, stage-changes, deliver, or cycle")
-	}
-	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
+const deliveryUsage = "Usage: slacrawl delivery <init|stage-seed|stage-changes|deliver|cycle> [flags]\n\n  init       --db PATH --scope PATH --outbox NEW_PATH --origin URL --archive ID --binding ID\n  stage-seed --db PATH --scope PATH --outbox PATH --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D\n  stage-changes --db PATH --scope PATH --outbox PATH --max-events N --max-native-bytes N --max-encoded-bytes N --timeout D\n  deliver    --outbox PATH --max-parts N --timeout D [--token-env NAME]\n  cycle      --db PATH --scope PATH --outbox PATH --max-events N --max-native-bytes N --max-encoded-bytes N --max-parts N --timeout D [--token-env NAME]\n\nExplicit private delivery only. No config discovery, source sync or schema upgrade.\n"
+
+func (a *command) runDelivery(ctx context.Context) error {
+	fs := a.fs
+	_, command, _ := strings.Cut(fs.Name(), " ")
 	outboxPath := fs.String("outbox", "", "absolute private outbox path (required)")
-	formatFlag := fs.String("format", string(format), "output format: text|json|log")
+	formatFlag := fs.String("format", string(a.format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
 	var db, scopePath, origin, archive, binding, tokenEnv string
 	var maxRows, maxNativeBytes, maxEncodedBytes int64
@@ -97,11 +90,8 @@ func (a *App) runDelivery(ctx context.Context, args []string, format OutputForma
 	if command != "init" {
 		fs.DurationVar(&timeout, "timeout", 0, "positive operation deadline, e.g. 30s (required)")
 	}
-	if err := a.parseCommandFlags(fs, args[1:]); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("delivery commands do not accept positional arguments")
 	}
 	if *outboxPath == "" || (command != "deliver" && (db == "" || scopePath == "")) {
 		return errors.New("delivery requires explicit --outbox and, for init/staging, --db and --scope")

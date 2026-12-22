@@ -8,10 +8,20 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 
 `--json` is an alias for `--format json`. Run `slacrawl <command> --help` for the complete, current flag list.
 
-Use `=` for explicit boolean values, for example `sync --auto-join=false --channels C01234567`.
-A separate `false` is a positional argument. Commands that take only flags reject
-such arguments so that later filters cannot be silently ignored. Attach
-flag-like literal values with `=`, for example `--exclude-channels=-internal`.
+Every supplied option value and positional argument must contain a non-whitespace
+character. A missing or blank value exits with status 1 before configuration or
+archive access. Omit optional flags to use their defaults. For example, omit
+`--config` to use the default archive or omit `--channel` to include all channels.
+
+Use `=` for explicit booleans and values starting with a dash, as in
+`--auto-join=false` or `--exclude-channels=-internal`. A separate `false` is a
+positional argument. Commands that take only flags reject positional arguments.
+
+Before `--`, `--help` and `-h` always show the selected command's help and exit
+successfully, even after a positional argument or an unfinished option.
+`slacrawl help files fetch` also works. Use `--` before a literal positional
+argument such as `slacrawl search -- --help` or attach a literal option value
+as in `--message=--help`.
 
 ## Setup and diagnostics
 
@@ -120,8 +130,8 @@ This does not retry a delivery request or replace the external scheduling lock.
 `sync` is incremental by default. `--full` deliberately removes the local history cursor; `--latest-only` skips channels that do not already have local history.
 
 Omit `--workspace` to use the configured scope for `sync`, `watch` or `tail`.
-An explicitly blank workspace or a `sync --channels` list containing no IDs
-returns an error before opening the archive.
+For `sync`, both `--channels` and `--exclude-channels` require at least one
+channel when supplied. A list of only commas and spaces fails before config access.
 
 `sync --source api` and its `bot` alias use the configured bot, otherwise the
 user token, as primary. An invalid bot never triggers user fallback. User-only
