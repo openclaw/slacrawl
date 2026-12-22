@@ -2,11 +2,16 @@ package slackapi
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -66,6 +71,9 @@ type Client struct {
 	apiURL       string
 	httpClient   *http.Client
 	dmPolicy     admission.DMPolicy
+	pauses       *sync.Map
+	pauseDir     string
+	run          *syncRun
 	sleep        func(context.Context, time.Duration) error
 	now          func() time.Time
 	socketModeFn func(*slack.Client) socketModeRunner
@@ -85,11 +93,18 @@ func NewWithOptions(tokens config.Tokens, apiURL string, httpClient *http.Client
 		appToken:   tokens.App,
 		apiURL:     slack.APIURL,
 		httpClient: httpClient,
+		pauses:     new(sync.Map),
 		sleep:      sleepContext,
 		now:        func() time.Time { return time.Now().UTC() },
 	}
 	if apiURL != "" {
 		client.apiURL = apiURL
+	}
+
+	if client.apiURL == slack.APIURL {
+		if dir, err := os.UserCacheDir(); err == nil {
+			client.pauseDir = filepath.Join(dir, "slacrawl", "rate-limits")
+		}
 	}
 
 	if tokens.Bot != "" {
@@ -172,7 +187,33 @@ func (c *Client) Doctor(ctx context.Context) (Diagnostics, error) {
 	return diag, ctx.Err()
 }
 
-func (c *Client) Sync(ctx context.Context, st *store.Store, opts SyncOptions) error {
+type syncRun struct {
+	budget     syncWaitBudget
+	selected   int64
+	completed  atomic.Int64
+	incomplete error
+}
+
+func (c Client) Sync(ctx context.Context, st *store.Store, opts SyncOptions) error {
+	// Copy the client so concurrent invocations share pauses but not progress.
+	c.run = new(syncRun)
+	err := c.syncWorkspace(ctx, st, opts)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if rateLimitExceeded(c.run.incomplete) && !rateLimitExceeded(err) {
+		err = errors.Join(c.run.incomplete, err)
+	}
+	if !rateLimitExceeded(err) {
+		return err
+	}
+	if c.run.selected == 0 {
+		return fmt.Errorf("channel count unavailable: %w", err)
+	}
+	return fmt.Errorf("%d of %d channels incomplete: %w", c.run.selected-c.run.completed.Load(), c.run.selected, err)
+}
+
+func (c *Client) syncWorkspace(ctx context.Context, st *store.Store, opts SyncOptions) (runErr error) {
 	// Empty Since alone also describes Tail repair; only ordinary Sync owns
 	// the durable retained-thread backlog.
 	opts.ordinarySync = true
@@ -198,15 +239,20 @@ func (c *Client) Sync(ctx context.Context, st *store.Store, opts SyncOptions) er
 	if err != nil {
 		return err
 	}
+	replies := threadSyncSource{}
 	userRepliesAvailable := source.sourceName == SourceUser
 	if !userRepliesAvailable {
 		userRepliesAvailable, err = c.userAuthAvailable(ctx, workspaceID)
-		if err != nil {
+		if rateLimitExceeded(err) {
+			// Bot history is independent. No reply credential may substitute
+			// for the configured user, and the workspace must still fail.
+			replies.blocked = err
+			c.run.incomplete = err
+		} else if err != nil {
 			return err
 		}
 	}
 
-	replies := threadSyncSource{}
 	if userRepliesAvailable {
 		replies = threadSyncSource{token: c.tokens.User, sourceName: SourceUser, sourceRank: 1}
 	} else if c.tokens.User == "" {
@@ -228,85 +274,194 @@ func (c *Client) Sync(ctx context.Context, st *store.Store, opts SyncOptions) er
 	threadRepliesSkipped := newThreadSkipTracker()
 	source.threadSkip = threadRepliesSkipped
 
-	channels, err := c.fetchChannelsWithToken(ctx, source.token, workspaceID)
-	if err != nil {
-		return err
-	}
 	allow := make(map[string]struct{}, len(opts.Channels))
 	for _, id := range opts.Channels {
 		allow[id] = struct{}{}
 	}
 	excluded := excludedChannelNames(opts.ExcludeChannels)
-	selectedChannels := make([]slack.Channel, 0, len(channels))
-	for _, channel := range channels {
-		if len(allow) > 0 {
-			if _, ok := allow[channel.ID]; !ok {
-				continue
-			}
-		}
-		if channelExcluded(channel, excluded) {
-			continue
-		}
-		selectedChannels = append(selectedChannels, channel)
-	}
-	if err := c.syncChannelsWithSource(ctx, st, workspaceID, selectedChannels, opts, now, replies, source); err != nil {
+	hints, err := st.APIHistoryHints(ctx, source.sourceName, workspaceID, opts.Since)
+	if err != nil {
 		return err
 	}
+	includeDMs := c.dmPolicy.Enabled(c.tokens.User != "") && userRepliesAvailable && c.tokens.User != ""
+	dmHints := hints
+	var turn string
+	var discoveryBlocked bool
+	if includeDMs {
+		if source.sourceName != SourceUser {
+			dmHints, err = st.APIHistoryHints(ctx, SourceUser, workspaceID, opts.Since)
+			if err != nil {
+				return err
+			}
+		}
+		key := catalogScope(workspaceID, opts)
+		turn, err = st.GetSyncState(ctx, source.sourceName, catalogTurn, key)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if turn != "" {
+			if err := st.DeleteSyncState(ctx, source.sourceName, catalogTurn, key); err != nil {
+				return err
+			}
+		}
+		// Discovery has no channel checkpoint. Alternate the first catalog
+		// on repeated exhaustion, even when the OS cache is unavailable.
+		defer func() {
+			if ctx.Err() != nil || (!rateLimitExceeded(runErr) && !rateLimitExceeded(c.run.incomplete)) {
+				return
+			}
+			next := "primary"
+			if turn != "dms" && (discoveryBlocked || turn == "primary") {
+				next = "dms"
+			}
+			if err := st.SetSyncState(ctx, source.sourceName, catalogTurn, key, next); err != nil {
+				runErr = errors.Join(runErr, err)
+			}
+		}()
+	}
+	discoveryFirst := turn == "dms"
 
-	var (
-		users             []slack.User
-		userByID          map[string]slack.User
-		dmCatalogComplete bool
-	)
-	if c.dmPolicy.Enabled(c.tokens.User != "") && userRepliesAvailable && c.tokens.User != "" {
-		users, err = c.getUsers(ctx, source.token)
+	var primary channelQueue
+	loadPrimary := sync.OnceValue(func() error {
+		channels, err := c.fetchChannelsWithToken(ctx, source.token, workspaceID)
 		if err != nil {
 			return err
 		}
-		userByID = make(map[string]slack.User, len(users))
-		for _, user := range users {
-			userByID[user.ID] = user
+		selected := make([]slack.Channel, 0, len(channels))
+		for _, ch := range channels {
+			if _, ok := allow[ch.ID]; len(allow) > 0 && !ok {
+				continue
+			}
+			if !channelExcluded(ch, excluded) {
+				selected = append(selected, ch)
+			}
 		}
-
-		dms, err := c.fetchDMs(ctx, workspaceID, threadRepliesSkipped)
+		selected, historyOptions, err := c.prepareChannels(ctx, st, workspaceID, selected, opts, source, hints)
 		if err != nil {
-			if isMissingScopeError(err) {
-				threadRepliesSkipped.RecordOmission()
-				if setErr := st.SetSyncState(ctx, SourceUser, "dms", workspaceID, "missing_scope"); setErr != nil {
-					return setErr
-				}
-			} else {
+			return err
+		}
+		primary = channelQueue{channels: selected, hints: hints, run: func(batch []slack.Channel) error {
+			return c.syncChannelsWithSource(ctx, st, workspaceID, batch, opts, historyOptions, now, replies, source)
+		}}
+		return nil
+	})
+	if !discoveryFirst {
+		if err := loadPrimary(); err != nil {
+			if !includeDMs || source.sourceName != SourceBot || !rateLimitExceeded(err) {
 				return err
 			}
-		} else {
-			dmCatalogComplete = true
-			selectedDMs := make([]slack.Channel, 0, len(dms))
-			for _, channel := range dms {
-				if len(allow) > 0 {
-					if _, ok := allow[channel.ID]; !ok {
-						continue
-					}
-				}
-				channel.Name = dmChannelName(channel, userByID)
-				if channelExcluded(channel, excluded) {
-					continue
-				}
-				selectedDMs = append(selectedDMs, channel)
+			c.run.incomplete = fmt.Errorf("primary channel catalog incomplete: %w", err)
+		}
+		if !includeDMs {
+			if err := primary.drain(len(primary.channels)); err != nil {
+				return err
 			}
-			if err := c.syncChannelsWithSource(ctx, st, workspaceID, selectedDMs, opts, now, replies, channelSyncSource{
-				token:            c.tokens.User,
-				sourceName:       SourceUser,
-				sourceRank:       1,
-				allowJoin:        false,
-				skipMissingScope: true,
-				threadSkip:       threadRepliesSkipped,
-			}); err != nil {
+			if c.run.incomplete != nil {
+				return c.run.incomplete
+			}
+		} else {
+			priorityHints := dmHints
+			if turn == "primary" {
+				priorityHints = nil
+			}
+			if err := primary.beforeDiscovery(priorityHints, allow, excluded); err != nil {
 				return err
 			}
 		}
 	}
 
-	if users == nil {
+	// A directory or DM failure need not block primary history. Keep
+	// the original error and the same workspace wait budget.
+	beforeRefreshFailure := func(err error) error {
+		if ctx.Err() == nil {
+			if loadErr := loadPrimary(); loadErr != nil {
+				return errors.Join(err, loadErr)
+			}
+			if refreshErr := primary.drain(len(primary.channels)); refreshErr != nil {
+				return errors.Join(err, refreshErr)
+			}
+		}
+		return err
+	}
+	discoveryFailure := func(err error) error {
+		discoveryBlocked = rateLimitExceeded(err)
+		return beforeRefreshFailure(err)
+	}
+	users, err := c.getUsers(ctx, source.token)
+	directoryLimited := rateLimitExceeded(err)
+	if err != nil {
+		// Name exclusions need the current directory. Without exclusions
+		// authenticated DM IDs suffice, but preserve richer stored metadata.
+		if !directoryLimited || !includeDMs || len(excluded) > 0 {
+			return discoveryFailure(err)
+		}
+		discoveryBlocked = true
+		c.run.incomplete = err
+	}
+	var dmQueue channelQueue
+	dmCatalogComplete := false
+	if includeDMs {
+		dms, err := c.fetchDMs(ctx, workspaceID, threadRepliesSkipped)
+		if err != nil {
+			if !isMissingScopeError(err) {
+				return discoveryFailure(err)
+			}
+			threadRepliesSkipped.RecordOmission()
+			if setErr := st.SetSyncState(ctx, SourceUser, "dms", workspaceID, "missing_scope"); setErr != nil {
+				return setErr
+			}
+		} else {
+			userByID := make(map[string]slack.User, len(users))
+			for _, user := range users {
+				userByID[user.ID] = user
+			}
+			selectedDMs := make([]slack.Channel, 0, len(dms))
+			for _, channel := range dms {
+				if _, ok := allow[channel.ID]; len(allow) > 0 && !ok {
+					continue
+				}
+				channel.Name = dmChannelName(channel, userByID)
+				if !channelExcluded(channel, excluded) {
+					selectedDMs = append(selectedDMs, channel)
+				}
+			}
+			dmSource := channelSyncSource{
+				token:            c.tokens.User,
+				sourceName:       SourceUser,
+				sourceRank:       1,
+				skipMissingScope: true,
+				preserveMetadata: directoryLimited,
+				threadSkip:       threadRepliesSkipped,
+			}
+			selectedDMs, dmOptions, err := c.prepareChannels(ctx, st, workspaceID, selectedDMs, opts, dmSource, dmHints)
+			if err != nil {
+				return beforeRefreshFailure(err)
+			}
+			dmCatalogComplete = true
+			dmQueue = channelQueue{channels: selectedDMs, hints: dmHints, run: func(batch []slack.Channel) error {
+				if err := c.syncChannelsWithSource(ctx, st, workspaceID, batch, opts, dmOptions, now, replies, dmSource); err != nil {
+					return beforeRefreshFailure(err)
+				}
+				return nil
+			}}
+		}
+	}
+	if discoveryFirst {
+		// Even the primary catalog can exhaust the same method budget.
+		if err := dmQueue.drain(len(dmQueue.channels)); err != nil {
+			return err
+		}
+		if err := loadPrimary(); err != nil {
+			return err
+		}
+	}
+	if err := refreshByAge(&primary, &dmQueue); err != nil {
+		return err
+	}
+	if c.run.incomplete != nil {
+		return c.run.incomplete
+	}
+	if includeDMs && users == nil {
 		users, err = c.getUsers(ctx, source.token)
 		if err != nil {
 			return err
@@ -378,24 +533,6 @@ func authenticatedWorkspaceID(auth *slack.AuthTestResponse, requested string) (s
 		return requested, nil
 	}
 	return authTeamID, nil
-}
-
-func retry[T any](ctx context.Context, sleeper func(context.Context, time.Duration) error, attempts int, fn func() (T, error)) (T, error) {
-	var zero T
-	for attempt := 0; attempt < attempts; attempt++ {
-		value, err := fn()
-		if err == nil {
-			return value, nil
-		}
-		var rateLimited *slack.RateLimitedError
-		if !errors.As(err, &rateLimited) || attempt == attempts-1 {
-			return zero, err
-		}
-		if err := sleeper(ctx, rateLimited.RetryAfter); err != nil {
-			return zero, err
-		}
-	}
-	return zero, errors.New("retry exhausted")
 }
 
 func sleepContext(ctx context.Context, delay time.Duration) error {

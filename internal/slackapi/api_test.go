@@ -352,6 +352,11 @@ func TestSyncSkipsChannelsTheBotCannotRead(t *testing.T) {
 	reason, err := st.GetSyncState(context.Background(), SourceBot, "channel_skip", "C111")
 	require.NoError(t, err)
 	require.Equal(t, "not_in_channel", reason)
+	require.NoError(t, client.Sync(t.Context(), st, SyncOptions{}), "recoverable membership skips remain nonfatal")
+	skipped, err := readAPIHistory(t.Context(), st, SourceBot, "T123", "C111", "")
+	require.NoError(t, err)
+	require.False(t, skipped.Complete)
+	require.NotNil(t, skipped.Pending)
 }
 
 func TestSyncUsesConfiguredConcurrencyForChannelHistory(t *testing.T) {

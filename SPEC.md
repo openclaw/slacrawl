@@ -1015,8 +1015,9 @@ Page writes, thread preparation/discovery/completion, tombstone retirement,
 thread-skip changes and channel skip/join records check the same generation in
 their write transaction. A superseded attempt returns a failure and cannot count
 as successful channel/workspace completion. Previously committed pages remain.
-Join checks do not undo an external join already dispatched; retry sleeps keep
-their existing cancellation behavior.
+Recheck ownership after any wait and before each join request. These checks
+cannot undo an external join already dispatched. Retry waits and workers
+waiting for another worker's probe honor caller cancellation.
 
 Ordinary acquisition uses current pending work or completed overlap and then
 applies the current retention floor; it does not inherit an older Full request's
@@ -1115,10 +1116,11 @@ rather than changing credentials. With no user configured, API Sync can fetch
 bot-accessible channel replies while keeping workspace coverage partial. Doctor
 treats failed bot auth as fatal and failed user auth as unavailable; Tail authenticates its bot
 before constructing Socket Mode. Untyped Tail lookups must succeed before type
-admission, writes or acknowledgement. Failed joins remain recorded, nonfatal
-history skips; only a successful join permits the history retry. Auth response
-headers remain private cloned metadata, excluded from archived JSON. Socket Mode
-still owns the bot SDK client; HTTP operations use explicit token strings.
+admission, writes or acknowledgement. Except for Sync wait exhaustion, failed
+joins remain recorded, nonfatal history skips. Only a successful join permits
+the history retry. Auth response headers remain private cloned metadata,
+excluded from archived JSON. Socket Mode still owns the bot SDK client.
+HTTP operations use explicit token strings.
 
 Workspace-bound API operations also require a nonblank `auth.test` team ID after
 trimming whitespace. A requested workspace only checks that identity; it never
@@ -1157,6 +1159,74 @@ Underlying native codes, details and metadata remain inspectable in error causes
 This does not redact error objects, identities, progress names, successful response
 metadata, successful archive data or previously stored diagnostics. This is not
 a global diagnostic privacy guarantee.
+
+#### Slack Web API rate limits
+
+Only HTTP 429 with a parsed Retry-After qualifies. Each API Sync invocation
+gets 15 minutes of cumulative wait per workspace, shared across methods, pages
+and workers. Overlapping pauses count once. A zero delay allows one immediate
+retry, then repeated zero delays wait at least one second. A wait that would
+exceed the remaining budget fails immediately with a typed rate-limit cause,
+including during optional user authentication or a join. Doctor, Tail and
+remote acquisition retain at most three attempts per call.
+
+If optional user authentication exhausts the wait budget, bot history can
+proceed. Channels needing replies stay pending, the bot cannot take over the
+user's reply work, and Sync still fails without workspace success. A retry of
+pending history that still requires replies cannot complete if the configured
+user credential remains unavailable or Slack denies reply traversal, even for
+explicit Since. Tail repair cannot certify a pending ordinary interval if it
+did not fetch the retained replies. A successful repair fetch still leaves the
+ordinary thread job for Sync.
+
+For a given token and method, honor the latest announced deadline before
+dispatch, including a first attempt. One waiting worker per client probes
+after the pause before releasing the others. Separate processes using the
+default Slack endpoint share deadlines through best-effort expiry markers in
+the OS user cache, including delays longer than one run can wait. Outside Sync
+a pause over 15 minutes returns the rate limit immediately. Cache keys hash
+the token and method. No token or Slack cooldown enters the archive.
+
+On exhaustion, wake its waiters and defer that method and token for the rest
+of the invocation. Leave unstarted channels untouched when history itself is
+blocked. If the reply credential is exhausted, leave known pending ordinary
+reply work and its channel attempt intact. Allow unaffected workers to finish
+within the same budget. Sync fails without publishing workspace success.
+Report incomplete channels out of those selected so far, counting only
+committed history completions as finished. Before selection the count is
+unknown.
+
+Use each channel's own most recent request horizon for ordering only.
+Unvisited channels go first, then older attempted horizons before newer ones.
+A pending attempt precedes a completed one at the same horizon. Break ties
+among parallel pending scans with their random attempt generations so repeated
+stalls do not favor the same catalog position. Preserve catalog order for
+other ties. Run previously pending scans one at a time so that a slower
+channel has a chance to reach replies before faster peers reuse the method.
+New and completed channels retain configured concurrency. Another channel's
+progress never changes this priority. Never certify a partial interval.
+Reacquire bounds normally and refresh all selected channels, including
+previously completed ones.
+
+With DM sync disabled, fetch primary history before the user directory. With
+DMs enabled, first handle unvisited primary channels and any pending attempts
+ahead of the first completed refresh or older known DM. Fetch users and the DM
+catalog, then merge the remaining batches by age. Exhausting the bot catalog
+does not prevent DM work with a separately authenticated user. After
+exhaustion, a local `catalog_turn_v1` selection hint in `sync_state` gives the
+blocked catalog priority. Alternate on repeated exhaustion. A DM turn includes
+discovery before the primary catalog. The hint never grants admission,
+certifies coverage, advances freshness or travels in Git snapshots.
+
+Directory and DM failures still allow queued primary refreshes within the
+remaining budget, without suppressing the failure. A malformed page,
+channel-local history limit, repeated page cursor, missing continuation or
+unhandled conversation-local error such as a missing thread in an explicit
+Since scan still fails Sync and preserves the pending interval. Let healthy
+peers proceed without retrying the failed request. Incremental admission still
+refuses unqualified channels before history requests, lets qualified peers
+finish and returns a failure without advancing workspace success. No Slack
+pagination cursor persists.
 
 ### Slack export import
 

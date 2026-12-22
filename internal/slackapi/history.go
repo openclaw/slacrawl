@@ -1,6 +1,7 @@
 package slackapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,8 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 	}
 	checkAttempt := func() error { return st.CheckAPIHistory(ctx, attempt) }
 	historyIncomplete := false
+	replyRequired := false
+	replySkipped := false
 	syncedThreads := map[string]struct{}{}
 	pendingThreads := map[string]store.ThreadWork{}
 	completedThreads := map[string]struct{}{}
@@ -67,6 +70,9 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 				ThreadGuard:  work,
 				SyncStates:   []store.SyncStateWrite{{SourceName: SourceUser, EntityType: "thread_skip", EntityID: threadKey, Value: reason}},
 			})
+			if !result.ThreadWorkRevoked && err == nil {
+				replySkipped = true
+			}
 			return !result.ThreadWorkRevoked, err
 		}
 		if reason, ok := source.threadSkip.SkipReason(channel.ID, threadSkipScope(channel)); ok {
@@ -147,12 +153,12 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 				return saveChannelState("channel_skip", "missing_scope")
 			}
 			if source.allowJoin && !joined && reason == "not_in_channel" && !channel.IsPrivate {
+				joinErr := c.joinConversation(ctx, channel.ID, checkAttempt)
 				if err := checkAttempt(); err != nil {
 					return err
 				}
-				joinErr := c.joinConversation(ctx, channel.ID)
-				if err := checkAttempt(); err != nil {
-					return err
+				if c.run != nil && rateLimitExceeded(joinErr) {
+					return joinErr
 				}
 				if joinErr == nil {
 					joined = true
@@ -184,6 +190,7 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			if parent.ReplyCount <= 0 {
 				continue
 			}
+			replyRequired = true
 			if source.retainedThreads {
 				batch.PendingThreads = append(batch.PendingThreads, store.ThreadWork{SourceName: SourceUser, WorkspaceID: workspaceID, ChannelID: channel.ID, TS: parent.TS})
 			}
@@ -226,7 +233,7 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 	// A later accessible page cannot certify an earlier limited response.
 	// Keep the old completed horizon and pending interval for a retry.
 	if historyLimited {
-		return errors.New("Slack reported a history/message limit; completeness of the requested interval is uncertified; review workspace history availability")
+		return &incompleteScanError{errors.New("Slack reported a history/message limit; completeness of the requested interval is uncertified; review workspace history availability")}
 	}
 	if source.retainedThreads {
 		roots, err := st.ChannelThreadRoots(ctx, workspaceID, channel.ID)
@@ -254,12 +261,39 @@ func (c *Client) syncChannelMessagesWithSource(ctx context.Context, st *store.St
 			}
 		}
 	}
+	if replyRequired || len(pendingThreads) > 0 {
+		if replies.blocked != nil {
+			return replies.blocked
+		}
+		if attempt.Resuming && (replies.token == "" || replySkipped) {
+			return &incompleteScanError{errors.New("cannot complete pending history without fetching required replies")}
+		}
+	}
+	// Repair shares the ordinary history key but cannot drain Sync's
+	// retained reply work, even if the new page lost its reply hint.
+	if c.run == nil && attempt.Resuming && attempt.Since == "" && !source.retainedThreads {
+		work, err := st.PendingThreadWork(ctx, SourceUser, workspaceID, channel.ID)
+		if err != nil {
+			return err
+		}
+		for _, root := range work {
+			if _, fetched := completedThreads[root.TS]; !fetched {
+				return st.CheckAPIHistory(ctx, attempt)
+			}
+		}
+	}
 	// Keep the exact attempted interval and its prior completed horizon when
 	// any page omitted a collision, without vetoing another channel's progress.
 	if historyIncomplete {
 		return st.CheckAPIHistory(ctx, attempt)
 	}
-	return st.CompleteAPIHistory(ctx, attempt)
+	if err := st.CompleteAPIHistory(ctx, attempt); err != nil {
+		return err
+	}
+	if c.run != nil {
+		c.run.completed.Add(1)
+	}
+	return nil
 }
 
 type threadSyncResult uint8
@@ -361,15 +395,37 @@ func (c *Client) syncThread(ctx context.Context, st *store.Store, workspaceID st
 	}
 }
 
+// A channel-local pagination failure leaves its checkpoint pending. It must
+// not starve healthy channels when the pending scan runs first next time.
+type incompleteScanError struct{ error }
+
+func channelLocalFailure(err error) bool {
+	var incomplete *incompleteScanError
+	if errors.As(err, &incomplete) || errors.Is(err, store.ErrAPIHistoryUnqualified) || errors.Is(err, store.ErrInvalidAPIHistory) {
+		return true
+	}
+	var diagnostic *nativeDiagnosticError
+	if errors.As(err, &diagnostic) && (diagnostic.phase == "response decode" || diagnostic.phase == "message decode") {
+		return true
+	}
+	// Only known conversation-local Slack errors can be deferred. Auth,
+	// transport, ownership and persistence failures still stop the batch.
+	switch channelSkipReason(err) {
+	case "thread_not_found", "is_archived", "channel_not_found", "not_in_channel", "invalid_cursor", "missing_scope":
+		return true
+	}
+	return false
+}
+
 func checkPageCursor(method string, seen map[string]bool, next string, more bool) error {
 	if next == "" {
 		if more {
-			return fmt.Errorf("%s returned has_more without a continuation cursor; scan remains incomplete; slacrawl does not support timestamp pagination", method)
+			return &incompleteScanError{fmt.Errorf("%s returned has_more without a continuation cursor; scan remains incomplete; slacrawl does not support timestamp pagination", method)}
 		}
 		return nil
 	}
 	if seen[next] {
-		return fmt.Errorf("%s repeated cursor", method)
+		return &incompleteScanError{fmt.Errorf("%s repeated cursor", method)}
 	}
 	seen[next] = true
 	return nil
@@ -377,7 +433,7 @@ func checkPageCursor(method string, seen map[string]bool, next string, more bool
 
 func pageWrites(page []rawConversationMessage, workspaceID, channelID, source string, rank int, now time.Time, enforceRetention bool) ([]store.MessageWrite, error) {
 	if err := validateMessagePage(page, channelID); err != nil {
-		return nil, err
+		return nil, &incompleteScanError{err}
 	}
 	messages := make([]store.MessageWrite, len(page))
 	for i, raw := range page {
@@ -393,6 +449,7 @@ func pageWrites(page []rawConversationMessage, workspaceID, channelID, source st
 }
 
 type threadSyncSource struct {
+	blocked    error
 	token      string
 	sourceName string
 	sourceRank int
@@ -404,6 +461,7 @@ type channelSyncSource struct {
 	sourceRank       int
 	allowJoin        bool
 	skipMissingScope bool
+	preserveMetadata bool
 	threadSkip       *threadSkipTracker
 	coverageScope    string
 	retainedThreads  bool
@@ -415,13 +473,18 @@ func (c *Client) syncChannels(ctx context.Context, st *store.Store, workspaceID 
 	if userRepliesAvailable {
 		replies = threadSyncSource{token: c.tokens.User, sourceName: SourceUser, sourceRank: 1}
 	}
-	return c.syncChannelsWithSource(ctx, st, workspaceID, channels, opts, now, replies, channelSyncSource{
+	source := channelSyncSource{
 		token:      c.tokens.Bot,
 		sourceName: SourceBot,
 		sourceRank: 2,
 		allowJoin:  syncAutoJoin(opts),
 		threadSkip: threadSkip,
-	})
+	}
+	channels, historyOptions, err := c.prepareChannels(ctx, st, workspaceID, channels, opts, source, nil)
+	if err != nil {
+		return err
+	}
+	return c.syncChannelsWithSource(ctx, st, workspaceID, channels, opts, historyOptions, now, replies, source)
 }
 
 func syncAutoJoin(opts SyncOptions) bool {
@@ -443,13 +506,17 @@ func excludedChannelNames(values []string) map[string]struct{} {
 }
 
 func channelExcluded(channel slack.Channel, excluded map[string]struct{}) bool {
+	return channelExcludedByNameOrID(channel.Name, channel.ID, excluded)
+}
+
+func channelExcludedByNameOrID(name, id string, excluded map[string]struct{}) bool {
 	if len(excluded) == 0 {
 		return false
 	}
-	if _, ok := excluded[normalizeChannelName(channel.Name)]; ok {
+	if _, ok := excluded[normalizeChannelName(name)]; ok {
 		return true
 	}
-	_, ok := excluded[normalizeChannelName(channel.ID)]
+	_, ok := excluded[normalizeChannelName(id)]
 	return ok
 }
 
@@ -459,8 +526,12 @@ func normalizeChannelName(value string) string {
 
 // Slack Connect channels and Grid users can belong to several workspaces.
 // Keep the first owner and skip collisions without aborting the sync.
-func (c *Client) skipChannelCollision(ctx context.Context, st *store.Store, workspaceID string, channel slack.Channel, now time.Time) (bool, error) {
-	err := st.UpsertChannel(ctx, toStoreChannel(workspaceID, channel, now))
+func (c *Client) skipChannelCollision(ctx context.Context, st *store.Store, workspaceID string, channel slack.Channel, now time.Time, preserveMetadata bool) (bool, error) {
+	write := st.UpsertChannel
+	if preserveMetadata {
+		write = st.EnsureChannel
+	}
+	err := write(ctx, toStoreChannel(workspaceID, channel, now))
 	if store.IsWorkspaceCollision(err, "channel") {
 		c.warnLogger().Warn("skipping channel owned by another workspace",
 			"workspace_id", workspaceID,
@@ -507,31 +578,195 @@ func (c *Client) warnLogger() *slog.Logger {
 	return slog.Default()
 }
 
-func (c *Client) syncChannelsWithSource(ctx context.Context, st *store.Store, workspaceID string, channels []slack.Channel, opts SyncOptions, now time.Time, replies threadSyncSource, source channelSyncSource) error {
-	if len(channels) == 0 {
-		return nil
-	}
+func (c *Client) prepareChannels(ctx context.Context, st *store.Store, workspaceID string, channels []slack.Channel, opts SyncOptions, source channelSyncSource, hints map[string]store.APIHistoryHint) ([]slack.Channel, store.APIHistoryOptions, error) {
 	channels, err := c.admitChannels(workspaceID, channels, source.threadSkip)
 	if err != nil || len(channels) == 0 {
+		return nil, store.APIHistoryOptions{}, err
+	}
+	channels, historyOptions, err := c.channelSyncPlan(ctx, st, workspaceID, channels, opts)
+	if err != nil {
+		return nil, store.APIHistoryOptions{}, err
+	}
+	if c.run != nil {
+		c.run.selected += int64(len(channels))
+		// Use each channel's own last attempt, even if it never completed.
+		// A busy channel must not monopolize every scheduled run.
+		slices.SortStableFunc(channels, func(a, b slack.Channel) int {
+			return compareHistory(hints[a.ID], hints[b.ID])
+		})
+	}
+	return channels, historyOptions, nil
+}
+
+type channelQueue struct {
+	channels []slack.Channel
+	hints    map[string]store.APIHistoryHint
+	run      func([]slack.Channel) error
+}
+
+func compareHistory(a, b store.APIHistoryHint) int {
+	if a.Horizon != b.Horizon {
+		return cmp.Compare(a.Horizon, b.Horizon)
+	}
+	if a.Pending == b.Pending {
+		// Parallel attempts share a horizon. Their fresh random generations
+		// break pending ties without pinning one channel ahead of its peers.
+		return cmp.Compare(a.Generation, b.Generation)
+	}
+	if a.Pending {
+		return -1
+	}
+	return 1
+}
+
+func (q *channelQueue) hint(i int) store.APIHistoryHint {
+	return q.hints[q.channels[i].ID]
+}
+
+func (q *channelQueue) drain(n int) error {
+	for n > 0 {
+		// A pending scan can need several pages before its first reply
+		// request. Give it a turn without faster workers taking that slot.
+		count := 1
+		if !q.hint(0).Pending {
+			for count < n && !q.hint(count).Pending {
+				count++
+			}
+		}
+		batch := q.channels[:count]
+		q.channels = q.channels[count:]
+		n -= count
+		if err := q.run(batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Give leading unfinished work a turn before directory calls, but discover
+// DMs first if an older DM may need that budget. Only the live catalog admits it.
+func (q *channelQueue) beforeDiscovery(dmHints map[string]store.APIHistoryHint, allow, excluded map[string]struct{}) error {
+	var oldest *store.APIHistoryHint
+	for id, hint := range dmHints {
+		if _, ok := allow[id]; !hint.DM || (len(allow) > 0 && !ok) || channelExcludedByNameOrID(hint.Name, id, excluded) {
+			continue
+		}
+		if oldest == nil || compareHistory(hint, *oldest) < 0 {
+			oldest = &hint
+		}
+	}
+	i := 0
+	for i < len(q.channels) {
+		hint := q.hint(i)
+		if (hint.Horizon != 0 && !hint.Pending) || (oldest != nil && compareHistory(*oldest, hint) < 0) {
+			break
+		}
+		i++
+	}
+	return q.drain(i)
+}
+
+// Merge the two sorted catalogs by completion time. Keep equal horizons
+// together so a normal refresh can still use the full worker pool.
+func refreshByAge(primary, dms *channelQueue) error {
+	for len(primary.channels) > 0 && len(dms.channels) > 0 {
+		older, newer := primary, dms
+		if compareHistory(dms.hint(0), primary.hint(0)) < 0 {
+			older, newer = dms, primary
+		}
+		n := 1
+		for n < len(older.channels) {
+			order := compareHistory(older.hint(n), newer.hint(0))
+			if order > 0 || (order == 0 && older == dms) {
+				break
+			}
+			n++
+		}
+		if err := older.drain(n); err != nil {
+			return err
+		}
+	}
+	if err := primary.drain(len(primary.channels)); err != nil {
 		return err
+	}
+	return dms.drain(len(dms.channels))
+}
+
+func (c *Client) syncChannelsWithSource(ctx context.Context, st *store.Store, workspaceID string, channels []slack.Channel, opts SyncOptions, historyOptions store.APIHistoryOptions, now time.Time, replies threadSyncSource, source channelSyncSource) error {
+	if len(channels) == 0 {
+		return nil
 	}
 	source.coverageScope = opts.Since
 	source.retainedThreads = opts.ordinarySync && opts.Since == ""
-	channels, historyOptions, err := c.channelSyncPlan(ctx, st, workspaceID, channels, opts)
-	if err != nil {
-		return err
-	}
-	if len(channels) == 0 {
-		return nil
-	}
+	var err error
 	tracker := progress.New(c.logger, progress.Options{
 		Name:  "sync",
 		Unit:  "channels",
 		Total: int64(len(channels)),
 		Attrs: []any{"workspace_id", workspaceID, "source", source.sourceName},
 	})
+	var partialMu sync.Mutex
+	var partial error
+	deferFailure := func(err error) {
+		partialMu.Lock()
+		defer partialMu.Unlock()
+		if partial == nil || (rateLimitExceeded(err) && !rateLimitExceeded(partial)) {
+			partial = err
+		}
+	}
+	finish := func(err error) error {
+		if partial != nil {
+			if c.run.incomplete == nil || rateLimitExceeded(partial) {
+				c.run.incomplete = partial
+			}
+			if err == nil {
+				tracker.Finish(partial)
+				return nil
+			}
+		}
+		tracker.Finish(err)
+		return err
+	}
+	historyPause := c.pauseFor(source.token, "conversations.history")
+	// Check a pause inherited from another process before acquiring a new
+	// generation. A blocked restart must not age an unvisited checkpoint.
+	if c.run != nil {
+		if _, err := historyPause.enter(ctx, c, time.Now(), false); err != nil {
+			if !rateLimitExceeded(err) {
+				return finish(err)
+			}
+			deferFailure(err)
+			return finish(nil)
+		}
+	}
+	var replyPause *methodPause
+	if source.retainedThreads && replies.token != "" {
+		replyPause = c.pauseFor(replies.token, "conversations.replies")
+	}
 	syncOne := func(ctx context.Context, channel slack.Channel) error {
-		skip, err := c.skipChannelCollision(ctx, st, workspaceID, channel, now)
+		// Leave unstarted channels untouched if history itself is blocked.
+		// A limited join or reply must not cancel other history workers.
+		if c.run != nil {
+			if failure := c.run.budget.method(historyPause).err(); failure != nil {
+				deferFailure(failure)
+				return nil
+			}
+			// Don't renew the generation of known reply work after a peer
+			// has exhausted the only credential that can finish it.
+			if replyPause != nil {
+				if failure := c.run.budget.method(replyPause).err(); failure != nil {
+					work, err := st.PendingThreadWork(ctx, SourceUser, workspaceID, channel.ID)
+					if err != nil {
+						return err
+					}
+					if len(work) > 0 {
+						deferFailure(failure)
+						return nil
+					}
+				}
+			}
+		}
+		skip, err := c.skipChannelCollision(ctx, st, workspaceID, channel, now, source.preserveMetadata)
 		if err != nil {
 			return err
 		}
@@ -540,6 +775,10 @@ func (c *Client) syncChannelsWithSource(ctx context.Context, st *store.Store, wo
 			return nil
 		}
 		if err := c.syncChannelMessagesWithSource(ctx, st, workspaceID, channel, historyOptions, now, replies, source); err != nil {
+			if c.run != nil && (channelLocalFailure(err) || rateLimitExceeded(err)) {
+				deferFailure(err)
+				return nil
+			}
 			return err
 		}
 		tracker.Add(1, "channel_id", channel.ID, "channel_name", channel.Name)
@@ -553,8 +792,7 @@ func (c *Client) syncChannelsWithSource(ctx context.Context, st *store.Store, wo
 				break
 			}
 		}
-		tracker.Finish(err)
-		return err
+		return finish(err)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -592,8 +830,7 @@ send:
 	if workerErr == nil {
 		workerErr = ctx.Err()
 	}
-	tracker.Finish(workerErr)
-	return workerErr
+	return finish(workerErr)
 }
 
 func (c *Client) channelSyncPlan(ctx context.Context, st *store.Store, workspaceID string, channels []slack.Channel, opts SyncOptions) ([]slack.Channel, store.APIHistoryOptions, error) {
@@ -787,6 +1024,9 @@ func (c *Client) userAuthAvailable(ctx context.Context, workspaceID string) (boo
 	}
 	auth, err := c.authTest(ctx, c.tokens.User)
 	if err != nil {
+		if c.run != nil && rateLimitExceeded(err) {
+			return false, err
+		}
 		return false, nil
 	}
 	// Invalid optional auth keeps bot-only coverage; valid auth from another

@@ -375,6 +375,7 @@ select
   count(*) as sync_entries
 from sync_state
 where source_name != 'doctor'
+  and not (entity_type = 'catalog_turn_v1' and source_name in ('api-bot', 'api-user'))
 group by source
 `)
 	if err != nil {
