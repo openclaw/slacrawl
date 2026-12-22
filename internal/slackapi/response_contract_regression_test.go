@@ -76,7 +76,7 @@ func TestAuxiliaryNativeResponsesRequireSuccess(t *testing.T) {
 					require.Error(t, err)
 					require.False(t, allowed)
 				} else {
-					require.Error(t, client.joinConversation(context.Background(), "C123"))
+					require.Error(t, client.joinConversation(context.Background(), "C123", nil))
 				}
 			})
 		}

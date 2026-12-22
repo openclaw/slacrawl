@@ -73,3 +73,31 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 		})
 	}
 }
+
+func TestCatalogTurnStaysLocalWithoutAdvancingFreshness(t *testing.T) {
+	ctx := t.Context()
+	source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
+	before, err := source.Status(ctx)
+	require.NoError(t, err)
+	require.NoError(t, source.SetSyncState(ctx, "api-bot", "catalog_turn_v1", "scope", "dms"))
+	after, err := source.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before.LastSyncAt, after.LastSyncAt)
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
+	manifest, err := Export(ctx, source, opts)
+	require.NoError(t, err)
+	for _, table := range manifest.Tables {
+		if table.Name == "sync_state" {
+			for _, row := range historySnapshotRows(t, opts.RepoPath, table) {
+				require.NotEqual(t, "catalog_turn_v1", row["entity_type"])
+			}
+		}
+	}
+	writeHistorySnapshot(t, opts.RepoPath, &manifest, []map[string]any{historySnapshotRow("api-user", "catalog_turn_v1", "scope", "dms")}, false)
+	reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	rows, err := reader.ListSyncState(ctx, "api-user", "catalog_turn_v1", 10)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+}

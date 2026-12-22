@@ -222,6 +222,47 @@ slacrawl watch --desktop-every 5m
 
 `tail` requires an app token. `watch` reads local Slack Desktop state and refreshes every workspace in the signed-in profile unless `--workspace` restricts it.
 
+### Rate limits and resuming sync
+
+`sync --source bot` and `sync --source api` honor Slack's HTTP 429
+`Retry-After` for up to 15 minutes of waiting per workspace. Overlapping waits
+count once. Active requests and database work take additional time. Ctrl-C
+cancels the wait.
+
+Workers using the same token and method share a pause. Other methods and
+tokens can continue. Processes sharing the OS user cache also check expiry
+markers under `slacrawl/rate-limits`, including for pauses longer than the
+wait budget. The markers use a hash of the token and method. If the cache is
+unavailable, workers within the sync still coordinate. Avoid overlapping
+scheduled runs against the same archive because a newer history attempt can
+supersede an older one.
+
+If the next wait would exceed the budget, sync defers that method and token
+and lets unaffected workers finish. It exits nonzero and reports how many of
+the channels selected so far are incomplete. Before selection, the count is
+unknown. Rerun the same command. Sync starts with unvisited channels, then the
+oldest attempts. Interrupted channels take priority over channels completed in
+the same run. Sync retries pending channels one at a time so a faster peer
+cannot repeatedly take the first opportunity to fetch replies. New and
+completed channels still use the configured workers.
+
+With DMs enabled, sync gives leading unfinished channels a turn before
+checking the directory and DM catalog. When discovery runs out of wait time,
+the archive remembers to try it first next time for the same selection.
+Repeated exhaustion alternates the two catalogs. This scheduling hint stays
+local and does not change freshness or coverage. A directory or DM failure
+still allows queued primary history to progress within the remaining budget.
+Stored pages survive, but an unfinished interval can fetch the same pages
+again. A Slack history limit or broken history pagination still fails the run,
+but other channels in the batch can finish. Interrupted history that still
+needs replies stays pending if the configured user token fails authentication
+or Slack denies the reply request on the next run.
+
+If the user directory alone is throttled, DM history can continue without
+channel exclusions. Previously saved names remain intact. New DMs may show
+member IDs until the next directory refresh. With exclusions, sync waits for
+a successful directory lookup before selecting DMs by name.
+
 ## Browse and query
 
 | Command | Purpose |

@@ -1221,7 +1221,7 @@ func TestCatalogFailurePreservesCompletedPublicWork(t *testing.T) {
 					} else {
 						require.Equal(t, []string{"", ""}, usersCursors)
 						require.Equal(t, []string{"", "second", "", "second"}, dmCursors)
-						require.Equal(t, []string{"C123", "C123", "DGOOD", "DRECOVERED"}, historyChannels)
+						require.Equal(t, []string{"C123", "DGOOD", "DRECOVERED", "C123"}, historyChannels, "unvisited DMs precede the completed public refresh")
 						require.Equal(t, []map[string]any{{"id": "U123"}}, repairKeyRows(t, st, "select id from users"))
 					}
 					marker, err := st.GetSyncState(ctx, source, "workspace", "T123")
@@ -1476,7 +1476,7 @@ func nativeResponseCall(t *testing.T, ctx context.Context, client *Client, metho
 		}
 		return err
 	case "conversations.join":
-		return client.joinConversation(ctx, "C123")
+		return client.joinConversation(ctx, "C123", nil)
 	case "conversations.list":
 		rows, cursor, err := client.getConversations(ctx, client.tokens.User, &slack.GetConversationsParameters{})
 		if err != nil {

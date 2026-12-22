@@ -226,6 +226,8 @@ slacrawl sync --source bot
 
 Use `--latest-only` to update only channels that already have local history, `tail` for Socket Mode events, or `watch` for recurring desktop-cache refreshes. Ordinary incremental sync preserves retention cutoffs; `--full`, an older explicit `--since`, desktop ingestion, or imports can deliberately restore older records.
 
+Scheduled API syncs can wait up to 15 minutes per workspace for Slack rate limits. If the wait budget runs out, rerun the same command. Sync prioritizes unfinished channels and keeps completed pages. See [rate limits and resuming sync](docs/commands.md#rate-limits-and-resuming-sync).
+
 API sync retains valid fetched pages but reports an error when Slack still signals more results without a continuation cursor, or reports a history/message limit. The attempted interval stays pending instead of advancing successful coverage. See [API history completeness](docs/configuration.md#api-history-completeness).
 
 ## Share an archive

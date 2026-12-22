@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let scheduled Slack API syncs wait through repeated rate limits, report incomplete channels on exhaustion and resume unfinished work first. Thanks to the operator who reported the repeated failures!
+
 ## 0.13.0 - 2026-12-22
 
 **Highlights:** Sync now stops with an error when a stray argument, missing flag value or empty scope could drop a channel or workspace filter and sync more than intended.

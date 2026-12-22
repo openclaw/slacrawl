@@ -17,6 +17,8 @@ import (
 
 const APIHistoryEntityType = "history_coverage_v1"
 
+var ErrInvalidAPIHistory = errors.New("invalid API history checkpoint")
+
 var ErrAPIHistorySuperseded = errors.New("API history attempt was superseded; retry the selected scope")
 
 var ErrAPIHistoryUnqualified = errors.New("incremental sync requires local completed history; qualify the selected source and channel before scheduling")
@@ -48,6 +50,7 @@ type APIHistoryOptions struct {
 type APIHistoryAttempt struct {
 	APIHistoryScope
 	Generation       string
+	Resuming         bool
 	Oldest           string
 	Latest           string
 	EnforceRetention bool
@@ -76,6 +79,49 @@ func (s *Store) APIHistory(ctx context.Context, scope APIHistoryScope) (APIHisto
 		return APIHistoryState{}, err
 	}
 	return loadAPIHistory(ctx, s.q, scope.SourceName, key)
+}
+
+type APIHistoryHint struct {
+	Name       string
+	DM         bool
+	Horizon    float64
+	Pending    bool
+	Generation string
+}
+
+// APIHistoryHints is a scheduling snapshot only. Unusable hints cannot certify
+// coverage or bypass validation when BeginAPIHistory acquires a selected key.
+func (s *Store) APIHistoryHints(ctx context.Context, source, workspaceID, since string) (map[string]APIHistoryHint, error) {
+	rows, err := s.db.QueryContext(ctx, `select c.id, c.kind, c.name, h.value
+from channels c join sync_state h on h.entity_id = json_array(c.workspace_id, c.id, ?)
+where c.workspace_id = ? and h.source_name = ? and h.entity_type = ?`, since, workspaceID, source, APIHistoryEntityType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hints := make(map[string]APIHistoryHint)
+	for rows.Next() {
+		var id, kind, name, raw string
+		if err := rows.Scan(&id, &kind, &name, &raw); err != nil {
+			return nil, err
+		}
+		state, err := decodeAPIHistory(raw)
+		if err != nil {
+			continue
+		}
+		hint := APIHistoryHint{Name: name, DM: kind == "im" || kind == "mpim"}
+		if state.Pending != nil {
+			hint.Pending = true
+			hint.Generation = state.Generation
+			if state.PendingLatest != "" {
+				hint.Horizon, _ = apiHistoryTimestamp(state.PendingLatest)
+			}
+		} else if state.Complete {
+			hint.Horizon, _ = apiHistoryTimestamp(state.Latest)
+		}
+		hints[id] = hint
+	}
+	return hints, rows.Err()
 }
 
 // BeginAPIHistory owns bound selection and acquisition in one writer snapshot.
@@ -148,6 +194,7 @@ func (s *Store) BeginAPIHistory(ctx context.Context, scope APIHistoryScope, opts
 			}
 		}
 	}
+	resuming := state.Pending != nil
 	state.Pending = new(oldest)
 	state.Generation = rand.Text()
 	state.PendingLatest = horizon
@@ -160,7 +207,7 @@ func (s *Store) BeginAPIHistory(ctx context.Context, scope APIHistoryScope, opts
 	if err := commit(); err != nil {
 		return APIHistoryAttempt{}, err
 	}
-	return APIHistoryAttempt{APIHistoryScope: scope, Generation: state.Generation, Oldest: oldest, Latest: horizon,
+	return APIHistoryAttempt{APIHistoryScope: scope, Generation: state.Generation, Resuming: resuming, Oldest: oldest, Latest: horizon,
 		EnforceRetention: enforce, Inclusive: enforce && floor != "" && oldest == floor}, nil
 }
 
@@ -242,12 +289,12 @@ func loadAPIHistory(ctx context.Context, q *storedb.Queries, source, key string)
 func decodeAPIHistory(raw string) (APIHistoryState, error) {
 	var state APIHistoryState
 	if json.Unmarshal([]byte(raw), &state) != nil {
-		return APIHistoryState{}, errors.New("invalid API history checkpoint")
+		return APIHistoryState{}, ErrInvalidAPIHistory
 	}
 	canonical, err := json.Marshal(state)
 	if err != nil || !bytes.Equal(canonical, []byte(raw)) || state.Complete != (state.Latest != "") ||
 		(state.Generation == "") != (state.PendingLatest == "") || (state.Generation != "" && state.Pending == nil) {
-		return APIHistoryState{}, errors.New("invalid API history checkpoint")
+		return APIHistoryState{}, ErrInvalidAPIHistory
 	}
 	values := []string{state.Latest, state.PendingLatest}
 	if state.Pending != nil {
@@ -256,7 +303,7 @@ func decodeAPIHistory(raw string) (APIHistoryState, error) {
 	for _, value := range values {
 		if value != "" {
 			if _, err := apiHistoryTimestamp(value); err != nil {
-				return APIHistoryState{}, errors.New("invalid API history checkpoint")
+				return APIHistoryState{}, ErrInvalidAPIHistory
 			}
 		}
 	}
@@ -264,7 +311,7 @@ func decodeAPIHistory(raw string) (APIHistoryState, error) {
 		pending, _ := apiHistoryTimestamp(state.PendingLatest)
 		latest, _ := apiHistoryTimestamp(state.Latest)
 		if pending < latest {
-			return APIHistoryState{}, errors.New("invalid API history checkpoint")
+			return APIHistoryState{}, ErrInvalidAPIHistory
 		}
 	}
 	return state, nil

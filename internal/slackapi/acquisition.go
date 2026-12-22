@@ -57,7 +57,7 @@ func (c *Client) AcquisitionHistory(ctx context.Context, source, channel string,
 	if err != nil {
 		return AcquisitionPage{}, err
 	}
-	return retry(ctx, c.sleep, 3, func() (AcquisitionPage, error) {
+	return retry(ctx, c, token, "conversations.history", func() (AcquisitionPage, error) {
 		var response rawConversationHistoryResponse
 		values := conversationHistoryValues(&slack.GetConversationHistoryParameters{ChannelID: channel, Cursor: cursor, Oldest: slackTimestamp(since), Latest: slackTimestamp(horizon), Inclusive: true, Limit: 100, IncludeAllMetadata: true})
 		if _, err := c.postSlackFormLimit(ctx, token, "conversations.history", values, &response, 4<<20); err != nil {

@@ -135,8 +135,8 @@ This mode does not manufacture coverage from retained messages, initialize an
 archive, upgrade an installed collector, install a schedule or claim a fresh
 workspace. Normal writable-open schema behavior still applies, so qualify the
 native schema, exact configuration and sole acquisition owner before use.
-Refused history keeps its checkpoint unchanged, although preceding successful
-metadata or other channel writes can remain. Channel catalogs, users and the
+Refused history keeps its checkpoint unchanged. Qualified channels can still
+refresh, and the command returns an error without recording workspace success. Channel catalogs, users and the
 existing retained-thread backlog are still refreshed; this is not a constant
 request-count promise or full edit/deletion event feed. Do not replace a missing
 checkpoint with a rolling `--since` window or enable another collector.
@@ -937,15 +937,26 @@ an empty or self-referencing `thread_ts` is supported. Explicit `--since`,
 `--full --since` and Tail repair do not drain this backlog. A committed replies
 collision queues or renews its requested owned/live root for ordinary retry;
 excluded conversations leave work untouched. Current-page thread processing
-keeps its existing scope.
+keeps its existing scope. After a rate limit, ordinary sync can retry a saved
+root even if its reply count disappears. An explicit `--since` scan only
+follows roots advertised on the pages it receives on that run. If a root
+loses its hint, a later scoped scan can finish without revisiting that
+thread. Use ordinary sync for scheduled thread recovery.
 
 Replies work is saved locally before history can overwrite hints and in the
 same transaction as fetched messages that establish roots through reply counts
 or retained child relationships. Later history errors, incomplete responses and
 intentional scope skips keep that work pending for a later sync. A bot-only API
 sync can complete channel replies without claiming full workspace thread coverage.
-Unavailable reply credentials or access leave the saved work pending while bot
-history can still complete. Bot and user replies share the existing `api-user`
+On a fresh interval, unavailable reply credentials or access leave the saved
+work pending while bot history can still complete. This reports partial thread
+coverage. A rate-limit failure keeps the attempted interval pending. On a
+retry, unavailable credentials or skipped required replies cannot clear that
+interval. A recoverable channel access skip still records partial coverage
+and can finish the workspace, but never completes the skipped channel's
+history. See [rate limits and resuming sync](commands.md#rate-limits-and-resuming-sync).
+
+Bot and user replies share the existing `api-user`
 work queue and generation guards; fetched messages retain the actual credential
 source. Switching from bot-primary to user-primary sync keeps
 that replies work without borrowing the bot's history checkpoint.
@@ -1051,8 +1062,8 @@ or certify the rest of their payload shape. Doctor probe-error handling is uncha
 before slacrawl uses their decoded results. Missing, null or false success with
 no concrete Slack error now fails with a method-specific error. These methods
 also reject trailing JSON and read errors after an otherwise valid object.
-Concrete Slack errors, typed HTTP status errors and bounded rate-limit retries
-keep their existing handling. Success-flag validation does not certify workspace
+Only HTTP 429 with a parsed `Retry-After` can trigger rate-limit retries.
+Concrete Slack errors and typed HTTP status errors keep their existing handling. Success-flag validation does not certify workspace
 identity or the rest of the payload shape.
 
 A failed primary authentication stops sync before archive writes; a configured
