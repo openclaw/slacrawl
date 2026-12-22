@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Let scheduled Slack API syncs wait through repeated rate limits, report incomplete channels on exhaustion and resume unfinished work first. Thanks to the operator who reported the repeated failures!
+## 0.13.1 - 2026-12-22
+
+**Highlights:** Scheduled syncs can now wait up to 15 minutes per workspace for Slack rate limits to clear. If time runs out, the next run starts with unfinished channels.
+
+- Let scheduled Slack API syncs wait through repeated rate limits, report incomplete channels on exhaustion and resume unfinished work first.
 
 ## 0.13.0 - 2026-12-22
 
