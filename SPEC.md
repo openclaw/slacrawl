@@ -883,8 +883,8 @@ Requirements:
 
 ## Config Spec
 
-Omit empty `workspaces` and `providers` arrays when writing TOML so the first
-array-of-tables entry can be appended directly. Existing empty arrays remain valid.
+Omit unset `workspaces` and `providers` in starter TOML so the first table
+can be appended directly. Preserve explicitly empty arrays on save.
 
 Format:
 

@@ -172,12 +172,11 @@ func readExportSelection(ctx context.Context, archivePath string, selection Expo
 	if err != nil || !info.Mode().IsRegular() {
 		return ExportSelectionPlan{}, ExportProjection{}, errors.New("export selection requires an existing regular archive file")
 	}
-	// Resolve links before making the SQLite file path absolute so link/../
-	// follows the same directory as the original stat.
+	// Join would clean ".." before resolving links in PWD or the argument.
 	if !filepath.IsAbs(archivePath) {
-		target, err := filepath.EvalSymlinks(archivePath)
+		cwd, err := os.Getwd()
 		if err == nil {
-			archivePath, err = filepath.Abs(target)
+			archivePath, err = filepath.EvalSymlinks(cwd + string(filepath.Separator) + archivePath)
 		}
 		if err != nil {
 			return ExportSelectionPlan{}, ExportProjection{}, errors.New("cannot resolve export selection archive")

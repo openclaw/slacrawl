@@ -431,6 +431,12 @@ func TestExportSelectionRelativeArchive(t *testing.T) {
 		_, err = ResolveExportSelection(ctx, name, plan)
 		require.NoError(t, err, name)
 	}
+	link := filepath.Join(filepath.Dir(path), "other", "link")
+	t.Chdir(link)
+	t.Setenv("PWD", link)
+	plan, err := PrepareExportSelection(ctx, "../archive.db", selection)
+	require.NoError(t, err)
+	require.Equal(t, expected, plan)
 }
 
 func TestExportSelectionFileOnlyRead(t *testing.T) {

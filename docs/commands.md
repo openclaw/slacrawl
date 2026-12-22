@@ -10,7 +10,8 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 
 Use `=` for explicit boolean values, for example `sync --auto-join=false --channels C01234567`.
 A separate `false` is a positional argument. Commands that take only flags reject
-such arguments so that later filters cannot be silently ignored.
+such arguments so that later filters cannot be silently ignored. Attach
+flag-like literal values with `=`, for example `--exclude-channels=-internal`.
 
 ## Setup and diagnostics
 

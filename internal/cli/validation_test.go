@@ -44,6 +44,14 @@ func TestRejectIgnoredArgumentsBeforeSideEffects(t *testing.T) {
 		{[]string{"init", "extra", "--workspace", "T1"}, "positional argument"},
 		{[]string{"sync", "--auto-join", "false", "--channels", "C1"}, "positional argument"},
 		{[]string{"sync", "--with-media", "false", "--workspace", "T1"}, "positional argument"},
+		{[]string{"sync", "--exclude-channels", "--channels=C1"}, "flag needs an argument: -exclude-channels"},
+		{[]string{"sync", "--exclude-channels", "--channel=C1"}, "flag needs an argument: -exclude-channels"},
+		{[]string{"sync", "--exclude-channels", "-channel=C1"}, "flag needs an argument: -exclude-channels"},
+		{[]string{"sync", "--exclude-channels", "--help"}, "flag needs an argument: -exclude-channels"},
+		{[]string{"sync", "--workspace", "-h"}, "flag needs an argument: -workspace"},
+		{[]string{"sync", "--full", "-channels", "-workspace=T1"}, "flag needs an argument: -channels"},
+		{[]string{"sync", "--workspace", "--auto-join=false"}, "flag needs an argument: -workspace"},
+		{[]string{"mentions", "--target", "--workspace=T1"}, "flag needs an argument: -target"},
 		{[]string{"sync", "--channels", " , "}, "--channels cannot be empty"},
 		{[]string{"sync", "--workspace="}, "--workspace cannot be empty"},
 		{[]string{"tail", "--workspace", " "}, "--workspace cannot be empty"},
@@ -81,6 +89,15 @@ func TestRejectIgnoredArgumentsBeforeSideEffects(t *testing.T) {
 			require.Equal(t, before, after)
 		})
 	}
+}
+
+func TestSyncExplicitFlagLikeValue(t *testing.T) {
+	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
+	var output bytes.Buffer
+	app := &App{Stdout: &output, Stderr: &output}
+	err := app.Run(t.Context(), []string{"--config", filepath.Join(t.TempDir(), "missing.toml"),
+		"sync", "--full", "--exclude-channels=--channels", "--channels", "C1"})
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestSyncRejectsNonFiniteSinceBeforeOpeningStore(t *testing.T) {
