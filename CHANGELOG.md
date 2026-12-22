@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject blank CLI values and honor help before running commands. An empty `--config` could purge messages across workspaces in the default archive, and `update --restore` could delete local messages on a blank `--ref` or a help request.
+
 ## 0.13.1 - 2026-12-22
 
 **Highlights:** Scheduled syncs can now wait up to 15 minutes per workspace for Slack rate limits to clear. If time runs out, the next run starts with unfinished channels.

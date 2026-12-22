@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"net"
 	"net/url"
@@ -28,38 +27,25 @@ func newRemoteClient(cfg config.Config) (*remote.Client, error) {
 	return remote.NewClientFromConfig(cfg.Remote, remote.Options{TokenProvider: remote.StaticToken(token.Token)})
 }
 
-func (a *App) runRemote(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		_, err := fmt.Fprintln(a.Stdout, "Usage: slacrawl remote <login|whoami|status>\n  login --endpoint URL --archive NAME --github-token-env NAME\n  whoami [--json]\n  status [--json]")
-		return err
-	}
-	if args[0] == "login" {
-		return a.runRemoteLogin(ctx, configPath, args[1:], format)
-	}
-	if args[0] != "whoami" && args[0] != "status" {
-		return fmt.Errorf("unknown remote command: %s", args[0])
-	}
-	fs := flag.NewFlagSet("remote "+args[0], flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+const remoteUsage = "Usage: slacrawl remote <login|whoami|status>\n  login --endpoint URL --archive NAME --github-token-env NAME\n  whoami [--json]\n  status [--json]\n"
+
+func (a *command) runRemote(ctx context.Context) error {
+	fs := a.fs
+	_, command, _ := strings.Cut(fs.Name(), " ")
+	format := a.format
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("remote command takes flags only")
 	}
 	if *jsonOut {
 		format = FormatJSON
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
-	if args[0] == "status" {
-		return a.runRemoteHealth(ctx, cfg, "status", nil, format)
+	if command == "status" {
+		return a.runRemoteHealth(ctx, cfg, "status", format)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -76,22 +62,16 @@ func (a *App) runRemote(ctx context.Context, configPath string, args []string, f
 
 // Login exchanges only the explicitly selected local environment credential.
 // The returned session goes to the OS keyring; config contains its locator.
-func (a *App) runRemoteLogin(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("remote login", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runRemoteLogin(ctx context.Context) error {
+	fs := a.fs
+	format := a.format
 	endpoint := fs.String("endpoint", "", "archive API endpoint")
 	archive := fs.String("archive", "", "archive name")
 	tokenEnv := fs.String("github-token-env", "", "environment variable holding the local GitHub token")
 	timeout := fs.Duration("timeout", 30*time.Second, "login deadline (maximum 2m)")
 	jsonOut := fs.Bool("json", false, "write JSON")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("remote login takes flags only")
 	}
 	if *timeout <= 0 || *timeout > 2*time.Minute {
 		return errors.New("remote login --timeout must be between 0 and 2m")
@@ -103,7 +83,8 @@ func (a *App) runRemoteLogin(ctx context.Context, configPath string, args []stri
 	if githubToken == "" {
 		return errors.New("selected GitHub token environment variable is empty")
 	}
-	cfg, err := loadConfigOrDefault(configPath)
+	configPath := a.configPath
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}

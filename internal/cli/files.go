@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -15,21 +14,39 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-func (a *App) runFiles(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if len(args) > 0 && args[0] == "fetch" {
-		return a.runFilesFetch(ctx, configPath, args[1:], format)
+func (a *command) runFiles(ctx context.Context) error {
+	fs := a.fs
+	fetch := fs.Name() == "files fetch"
+	var force bool
+	var maxBytes int64
+	if fetch {
+		fs.BoolVar(&force, "force", false, "redownload cached files")
+		fs.Int64Var(&maxBytes, "max-bytes", 0, "per-file download cap")
+	} else {
+		fs.Usage = func() { printFilesUsage(fs.Output()) }
 	}
-	if hasHelpArg(args) {
-		printFilesUsage(a.Stdout)
-		return nil
-	}
-	cfg, err := loadConfig(configPath)
+	opts, err := a.parseFileListOptions(ctx)
 	if err != nil {
 		return err
 	}
-	opts, err := a.parseFileListOptions(args, cfg, 50)
-	if err != nil {
-		return err
+	cfg := a.cfg
+	if fetch {
+		if !flagWasSet(fs, "max-bytes") {
+			maxBytes = cfg.Sync.MaxFileBytes
+		}
+		if maxBytes <= 0 {
+			return errors.New("--max-bytes must be positive")
+		}
+		st, err := a.openAutoUpdatingStore(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		stats, err := a.fetchFiles(ctx, cfg, st, opts, maxBytes, force)
+		if err != nil {
+			return err
+		}
+		return a.writeOutput("Files", stats, a.format, false)
 	}
 	st, err := a.openReadableStore(ctx, cfg)
 	if err != nil {
@@ -52,48 +69,11 @@ func (a *App) runFiles(ctx context.Context, configPath string, args []string, fo
 			rows = rows[:limit]
 		}
 	}
-	return a.writeOutput("Files", rows, format, false)
+	return a.writeOutput("Files", rows, a.format, false)
 }
 
-func (a *App) runFilesFetch(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printFilesUsage(a.Stdout)
-		return nil
-	}
-	cfg, err := loadConfig(configPath)
-	if err != nil {
-		return err
-	}
-	listArgs := stripKnownFlags(args, map[string]bool{"force": false, "max-bytes": true})
-	opts, err := a.parseFileListOptions(listArgs, cfg, 50)
-	if err != nil {
-		return err
-	}
-	fs := flag.NewFlagSet("files fetch", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	force := fs.Bool("force", false, "redownload cached files")
-	maxBytes := fs.Int64("max-bytes", cfg.Sync.MaxFileBytes, "per-file download cap")
-	if err := parseOnlyKnown(fs, args, fileListFlagNames()); err != nil {
-		return err
-	}
-	if *maxBytes <= 0 {
-		return errors.New("--max-bytes must be positive")
-	}
-	st, err := a.openAutoUpdatingStore(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-	stats, err := a.fetchFiles(ctx, cfg, st, opts, *maxBytes, *force)
-	if err != nil {
-		return err
-	}
-	return a.writeOutput("Files", stats, format, false)
-}
-
-func (a *App) parseFileListOptions(args []string, cfg config.Config, defaultLimit int) (store.FileListOptions, error) {
-	fs := flag.NewFlagSet("files", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) parseFileListOptions(ctx context.Context) (store.FileListOptions, error) {
+	fs := a.fs
 	workspaceID := fs.String("workspace", "", "workspace id")
 	channelID := fs.String("channel", "", "channel id")
 	userID := fs.String("user", "", "user id")
@@ -102,14 +82,14 @@ func (a *App) parseFileListOptions(args []string, cfg config.Config, defaultLimi
 	contentType := fs.String("type", "", "content type or filetype")
 	since := fs.String("since", "", "RFC3339 lower bound")
 	before := fs.String("before", "", "RFC3339 upper bound")
-	limit := fs.Int("limit", defaultLimit, "row limit")
+	limit := fs.Int("limit", 50, "row limit")
 	all := fs.Bool("all", false, "return all rows")
 	missing := fs.Bool("missing", false, "only files without cached media")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return store.FileListOptions{}, err
 	}
-	if fs.NArg() != 0 {
-		return store.FileListOptions{}, errors.New("files takes flags only")
+	if a.configErr != nil {
+		return store.FileListOptions{}, a.configErr
 	}
 	if *limit < 0 {
 		return store.FileListOptions{}, errors.New("--limit must be >= 0")
@@ -132,7 +112,7 @@ func (a *App) parseFileListOptions(args []string, cfg config.Config, defaultLimi
 		*limit = 0
 	}
 	return store.FileListOptions{
-		WorkspaceID: coalesce(*workspaceID, cfg.WorkspaceID),
+		WorkspaceID: coalesce(*workspaceID, a.cfg.WorkspaceID),
 		ChannelID:   strings.TrimSpace(*channelID),
 		UserID:      strings.TrimSpace(*userID),
 		FileID:      strings.TrimSpace(*fileID),
@@ -267,41 +247,6 @@ func mediaToken(cfg config.Config, workspaceID string) string {
 		return tokens.User
 	}
 	return tokens.Bot
-}
-
-func fileListFlagNames() map[string]bool {
-	return map[string]bool{
-		"workspace": true, "channel": true, "user": true, "file": true,
-		"filename": true, "type": true, "since": true, "before": true,
-		"limit": true, "all": false, "missing": false,
-	}
-}
-
-func parseOnlyKnown(fs *flag.FlagSet, args []string, listFlags map[string]bool) error {
-	return fs.Parse(stripKnownFlags(args, listFlags))
-}
-
-func stripKnownFlags(args []string, strip map[string]bool) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !strings.HasPrefix(arg, "-") {
-			out = append(out, arg)
-			continue
-		}
-		name := strings.TrimLeft(arg, "-")
-		if key, _, ok := strings.Cut(name, "="); ok {
-			name = key
-		}
-		if hasValue, ok := strip[name]; ok {
-			if hasValue && !strings.Contains(arg, "=") && i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		out = append(out, arg)
-	}
-	return out
 }
 
 func printFilesUsage(w io.Writer) {

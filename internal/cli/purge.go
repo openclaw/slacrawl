@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"sort"
@@ -36,13 +35,9 @@ type purgeResponse struct {
 	Vacuumed               bool      `json:"vacuumed"`
 }
 
-func (a *App) runPurge(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printPurgeUsage(a.Stdout)
-		return nil
-	}
-	fs := flag.NewFlagSet("purge", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runPurge(ctx context.Context) error {
+	fs := a.fs
+	fs.Usage = func() { printPurgeUsage(fs.Output()) }
 	before := fs.String("before", "", "delete messages before RFC3339 timestamp or YYYY-MM-DD")
 	olderThan := fs.String("older-than", "", "delete messages older than duration, such as 90d or 2160h")
 	workspaceID := fs.String("workspace", "", "limit purge to workspace id")
@@ -50,11 +45,8 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 	keepMedia := fs.Bool("keep-media", false, "retain unreferenced cached media files")
 	keepMessageEvents := fs.Int("keep-message-events", 0, "keep newest message events per source and type")
 	vacuum := fs.Bool("vacuum", false, "compact the SQLite database after deletion")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("purge does not accept positional arguments")
 	}
 	if (*before == "") == (*olderThan == "") {
 		return errors.New("exactly one of --before or --older-than is required")
@@ -63,9 +55,6 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 		return errors.New("--vacuum requires --force")
 	}
 	workspace := strings.TrimSpace(*workspaceID)
-	if flagWasSet(fs, "workspace") && workspace == "" {
-		return errors.New("--workspace cannot be empty")
-	}
 	if flagWasSet(fs, "keep-message-events") && *keepMessageEvents <= 0 {
 		return errors.New("--keep-message-events must be greater than zero")
 	}
@@ -79,7 +68,7 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 		return errors.New("purge cutoff cannot be in the future")
 	}
 
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -182,7 +171,7 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 			response.Vacuumed = true
 		}
 	}
-	if err := a.writeOutput("Purge", response, format, true); err != nil {
+	if err := a.writeOutput("Purge", response, a.format, true); err != nil {
 		if *force {
 			return fmt.Errorf("database purge committed; write output: %w", err)
 		}

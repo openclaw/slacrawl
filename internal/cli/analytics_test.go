@@ -130,10 +130,10 @@ func TestAnalyticsRejectsInvalidArgumentsBeforeConfig(t *testing.T) {
 		want string
 	}{
 		{[]string{"trends", "--weeks", "2000000000"}, "--weeks must be 520 or fewer"},
-		{[]string{"trends", "--weeks", "-1"}, "--weeks must be zero or greater"},
-		{[]string{"quiet", "--since", "-1d"}, "parse --since: negative duration"},
-		{[]string{"quiet", "typo", "--workspace", "T1"}, `analytics quiet does not accept positional arguments: ["typo" "--workspace" "T1"]`},
-		{[]string{"trends", "typo", "--weeks", "3"}, `analytics trends does not accept positional arguments: ["typo" "--weeks" "3"]`},
+		{[]string{"trends", "--weeks=-1"}, "--weeks must be zero or greater"},
+		{[]string{"quiet", "--since=-1d"}, "parse --since: negative duration"},
+		{[]string{"quiet", "typo", "--workspace", "T1"}, "analytics quiet takes no positional arguments"},
+		{[]string{"trends", "typo", "--weeks", "3"}, "analytics trends takes no positional arguments"},
 	} {
 		var stdout bytes.Buffer
 		app := &App{Stdout: &stdout, Stderr: &stdout}

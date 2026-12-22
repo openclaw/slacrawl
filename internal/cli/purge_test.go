@@ -105,7 +105,7 @@ func TestPurgeCommandValidatesSafetyFlags(t *testing.T) {
 	err = app.Run(context.Background(), []string{"purge", "--before", "2026-06-11"})
 	require.ErrorContains(t, err, "future")
 	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--workspace", " "})
-	require.ErrorContains(t, err, "--workspace cannot be empty")
+	require.ErrorContains(t, err, "--workspace needs a value")
 	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--keep-message-events", "0"})
 	require.ErrorContains(t, err, "--keep-message-events must be greater than zero")
 }

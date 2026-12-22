@@ -206,7 +206,11 @@ func TestDeliveryCLIAdmissionFailuresDoNotCreateOrStage(t *testing.T) {
 	require.NoError(t, err)
 	for _, config := range []string{"bad-config-canary", ""} {
 		err = app.Run(ctx, append([]string{"--config", config}, deliveryInitArgs(db, scope, outbox, "http://127.0.0.1:1")...))
-		require.ErrorContains(t, err, "does not accept --config")
+		if config == "" {
+			require.ErrorContains(t, err, "--config needs a value")
+		} else {
+			require.ErrorContains(t, err, "does not accept --config")
+		}
 	}
 	require.NoFileExists(t, outbox)
 	require.Error(t, app.Run(ctx, deliveryInitArgs(filepath.Join(t.TempDir(), "absent.db"), scope, outbox, "http://127.0.0.1:1")))

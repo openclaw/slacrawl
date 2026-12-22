@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 
 	"github.com/openclaw/slacrawl/internal/share"
 )
@@ -23,18 +23,13 @@ type exportPrivatePlan struct {
 	Selection        share.ExportSelectionPlan `json:"selection"`
 }
 
-func (a *App) runExport(ctx context.Context, args []string, format OutputFormat) error {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
-		_, err := io.WriteString(a.Stdout, "Usage: slacrawl export <prepare|build|verify> [flags]\n\n  prepare --db PATH --selection PATH --out PRIVATE_PLAN\n  build   --db PATH --plan PRIVATE_PLAN --out NEW_DIR\n  verify  --db PATH --plan PRIVATE_PLAN --dir DIR\n\nOffline only. Selection and plan contain private data; keep them local.\n")
-		return err
-	}
-	command := args[0]
-	if command != "prepare" && command != "build" && command != "verify" {
-		return errors.New("unknown export subcommand: use prepare, build, or verify")
-	}
-	fs := flag.NewFlagSet("export "+command, flag.ContinueOnError)
+const exportUsage = "Usage: slacrawl export <prepare|build|verify> [flags]\n\n  prepare --db PATH --selection PATH --out PRIVATE_PLAN\n  build   --db PATH --plan PRIVATE_PLAN --out NEW_DIR\n  verify  --db PATH --plan PRIVATE_PLAN --dir DIR\n\nOffline only. Selection and plan contain private data; keep them local.\n"
+
+func (a *command) runExport(ctx context.Context) error {
+	fs := a.fs
+	_, command, _ := strings.Cut(fs.Name(), " ")
 	db := fs.String("db", "", "existing archive file (required)")
-	formatFlag := fs.String("format", string(format), "output format: text|json|log")
+	formatFlag := fs.String("format", string(a.format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
 	var input, output string
 	if command == "prepare" {
@@ -47,11 +42,8 @@ func (a *App) runExport(ctx context.Context, args []string, format OutputFormat)
 	} else {
 		fs.StringVar(&output, "out", "", "new output path with an existing parent (required)")
 	}
-	if err := a.parseCommandFlags(fs, args[1:]); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("export commands do not accept positional arguments")
 	}
 	if *db == "" || input == "" || output == "" {
 		return errors.New("export requires explicit --db, input (--selection or --plan), and output (--out or --dir) paths")

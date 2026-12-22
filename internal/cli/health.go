@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -18,11 +17,11 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-func (a *App) runInit(configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+func (a *command) runInit(ctx context.Context) error {
+	fs := a.fs
 	workspaceID := fs.String("workspace", "", "workspace id")
 	dbPath := fs.String("db", "", "database path")
-	if err := a.parseFlagsOnly(fs, args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
 
@@ -36,40 +35,31 @@ func (a *App) runInit(configPath string, args []string, format OutputFormat) err
 	if err := cfg.Normalize(); err != nil {
 		return err
 	}
-	if err := cfg.Save(configPath); err != nil {
+	if err := cfg.Save(a.configPath); err != nil {
 		return err
 	}
 	result := map[string]any{
-		"config_path": configPath,
+		"config_path": a.configPath,
 		"db_path":     cfg.DBPath,
 	}
-	return a.writeOutput("Init", result, format, true)
+	return a.writeOutput("Init", result, a.format, true)
 }
 
-func (a *App) healthFlags(command, usage string, args []string) (bool, error) {
-	fs := flag.NewFlagSet(command, flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	jsonOut := fs.Bool("json", false, usage)
-	if err := fs.Parse(args); err != nil {
-		return false, err
+func (a *command) runDoctor(ctx context.Context) error {
+	jsonOut := a.fs.Bool("json", false, "write doctor JSON")
+	if err := a.parse(ctx); err != nil {
+		return err
 	}
-	if fs.NArg() != 0 {
-		return false, errors.New(command + " takes flags only")
-	}
-	return *jsonOut, nil
-}
-
-func (a *App) runDoctor(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	jsonOut, err := a.healthFlags("doctor", "write doctor JSON", args)
-	if err != nil {
-		return normalizeCommandHelp(err)
-	}
-	if jsonOut {
+	format := a.format
+	if *jsonOut {
 		format = FormatJSON
 	}
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
+	}
+	if cfg.Remote.Mode == "cloud" {
+		return a.runRemoteHealth(ctx, cfg, "doctor", format)
 	}
 	tokens := cfg.ResolveTokens()
 	diag, err := slackapi.NewWithOptions(tokens, a.apiURL, a.httpClient).WithDMPolicy(admission.FromConfig(cfg.Sync.IncludeDMs)).Doctor(ctx)
@@ -136,7 +126,7 @@ func (a *App) runDoctor(ctx context.Context, configPath string, args []string, f
 	}
 
 	report := map[string]any{
-		"config_path":   configPath,
+		"config_path":   a.configPath,
 		"database_path": cfg.DBPath,
 		"tokens": map[string]any{
 			"bot_env":      cfg.Slack.Bot.TokenEnv,
@@ -177,14 +167,21 @@ func (a *App) runDoctor(ctx context.Context, configPath string, args []string, f
 	return a.writeOutput("Doctor", report, format, true)
 }
 
-func (a *App) runStatus(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	jsonOut, err := a.healthFlags("status", "write crawlkit status JSON", args)
-	if err != nil {
-		return normalizeCommandHelp(err)
+func (a *command) runStatus(ctx context.Context) error {
+	jsonOut := a.fs.Bool("json", false, "write crawlkit status JSON")
+	if err := a.parse(ctx); err != nil {
+		return err
 	}
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
+	}
+	if cfg.Remote.Mode == "cloud" {
+		format := a.format
+		if *jsonOut {
+			format = FormatJSON
+		}
+		return a.runRemoteHealth(ctx, cfg, "status", format)
 	}
 	st, err := store.OpenReadOnly(cfg.DBPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -198,13 +195,13 @@ func (a *App) runStatus(ctx context.Context, configPath string, args []string, f
 		return err
 	}
 	// The command-local --json flag selects Crawlkit's status schema.
-	if jsonOut {
+	if *jsonOut {
 		return a.writeJSON(struct {
 			control.Status
 			NativeChanges *store.NativeChangeStatus `json:"native_changes,omitempty"`
-		}{controlStatus(configPath, cfg, local.Status, local.Share), local.NativeChanges})
+		}{controlStatus(a.configPath, cfg, local.Status, local.Share), local.NativeChanges})
 	}
-	return a.writeOutput("Status", local, format, true)
+	return a.writeOutput("Status", local, a.format, true)
 }
 
 func (a *App) localStatus(ctx context.Context, cfg config.Config, st *store.Store, facts *store.APIThreadCoverageFacts) (statusResponse, error) {
@@ -229,16 +226,13 @@ func (a *App) localStatus(ctx context.Context, cfg config.Config, st *store.Stor
 	return local, err
 }
 
-func (a *App) runMetadata(configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("metadata", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runMetadata(ctx context.Context) error {
+	fs := a.fs
+	format := a.format
 	jsonOut := fs.Bool("json", false, "write crawlkit metadata JSON")
 	formatFlag := fs.String("format", "", "output format: text, json, or log")
-	if err := fs.Parse(args); err != nil {
-		return normalizeCommandHelp(err)
-	}
-	if fs.NArg() != 0 {
-		return errors.New("metadata takes flags only")
+	if err := a.parse(ctx); err != nil {
+		return err
 	}
 	if *jsonOut || flagWasSet(fs, "format") {
 		parsed, err := resolveOutputFormat(*formatFlag, *jsonOut)
@@ -247,7 +241,7 @@ func (a *App) runMetadata(configPath string, args []string, format OutputFormat)
 		}
 		format = parsed
 	}
-	return a.writeOutput("Metadata", controlManifest(configPath), format, false)
+	return a.writeOutput("Metadata", controlManifest(a.configPath), format, false)
 }
 
 func (a *App) workspaceDoctorReports(ctx context.Context, cfg config.Config, globalCoverage string) ([]map[string]any, string, error) {
