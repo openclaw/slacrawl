@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
+
 ## 0.12.1 - 2026-12-21
 
 **Highlights:** Fix intermittent SQLite lock errors when multiple processes open the same delivery outbox. Apply a CodeQL security update in CI.
