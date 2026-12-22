@@ -128,7 +128,7 @@ func (a *App) runMentions(ctx context.Context, configPath string, args []string,
 	workspaceID := fs.String("workspace", "", "workspace id")
 	target := fs.String("target", "", "target id or label")
 	limit := fs.Int("limit", 50, "row limit")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseFlagsOnly(fs, args); err != nil {
 		return err
 	}
 	cfg, err := loadConfig(configPath)
@@ -217,6 +217,9 @@ func (a *App) runDirectory(ctx context.Context, configPath, command string, args
 	}
 	if err := a.parseCommandFlags(fs, ordered); err != nil {
 		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("%s accepts at most one positional argument", command)
 	}
 	cfg, err := loadConfig(configPath)
 	if err != nil {

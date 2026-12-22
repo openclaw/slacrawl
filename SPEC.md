@@ -675,6 +675,11 @@ Commands:
 - `digest`
 - `analytics`
 
+Commands that take only flags reject positional arguments before opening the
+archive or saving configuration. `users` and `channels` accept at most one
+positional query. `sync`, `tail` and `watch` reject explicitly blank workspaces,
+and an explicit `sync --channels` must contain at least one channel ID.
+
 ### `sync`
 
 Purpose:
@@ -877,6 +882,9 @@ Requirements:
 - append/upsert into the existing DB
 
 ## Config Spec
+
+Omit unset `workspaces` and `providers` in starter TOML so the first table
+can be appended directly. Preserve explicitly empty arrays on save.
 
 Format:
 
@@ -1449,7 +1457,8 @@ publication authority and adds no CLI or Git operation.
 `export prepare --db PATH --selection PATH --out PRIVATE_PLAN`,
 `export build --db PATH --plan PRIVATE_PLAN --out NEW_DIR` and
 `export verify --db PATH --plan PRIVATE_PLAN --dir DIR` require every path
-explicitly. Dispatch precedes default config resolution and the release notifier.
+explicitly. The archive may be an absolute path or a path relative to the working
+directory. Dispatch precedes default config resolution and the release notifier.
 Global `--config` is ignored; export-local `--config` is unsupported. No archive
 initialization, automatic import, sync, Slack or Git operation occurs.
 

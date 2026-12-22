@@ -273,6 +273,9 @@ these templates do not enable themselves or bootstrap a source.
 
 `workspace_id` remains the default CLI workspace.
 
+If an older starter config contains `workspaces = []`, remove that empty array
+before adding the first `[[workspaces]]` table. New starter configs omit it.
+
 Use `[[workspaces]]` when you want separate bot/app/user tokens per Slack workspace, especially for multi-workspace API sync and live tailing:
 
 ```toml
@@ -605,6 +608,9 @@ diagnostics do not establish conversation scope or remove previously archived
 data.
 
 ## External Archive Providers
+
+If an older starter config contains `providers = []`, remove that empty array
+before adding the first `[[providers]]` table. New starter configs omit it.
 
 Use `[[providers]]` to adapt another local archive to the canonical SQLite
 schema without adding a source-specific integration to `slacrawl` itself.
@@ -1007,7 +1013,7 @@ tombstones in the selected workspace and channel, including after a Git-share
 merge and without a remaining reply hint. Live or missing parents are not
 deletion evidence; malformed pending work still requires repair. History polling
 does not discover hidden deletion events; see Slack's
-[message contract](https://docs.slack.dev/reference/events/message/#hidden-subtypes).
+[message contract](https://docs.slack.dev/reference/events/message/#hidden_subtypes).
 Missing reply metadata is not deletion. The local jobs are excluded from Git
 share export/import and freshness timestamps; archive source entry counts still
 include them. A full restore clears local work along with replaced archive rows.

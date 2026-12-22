@@ -215,6 +215,44 @@ func normalizeCommandHelp(err error) error {
 	return err
 }
 
+// FlagSet stops at the first positional argument, leaving later filters unparsed.
+func (a *App) parseFlagsOnly(fs *flag.FlagSet, args []string) error {
+	if err := a.parseCommandFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s does not accept positional arguments", fs.Name())
+	}
+	// A missing string value can consume the next flag, including a scope
+	// like --channels=C1. Explicit --name=value remains unambiguous.
+	for i := 0; i+1 < len(args); i++ {
+		if strings.Contains(args[i], "=") {
+			continue
+		}
+		option := fs.Lookup(flagName(args[i]))
+		if option == nil {
+			continue
+		}
+		if b, ok := option.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		i++
+		value := args[i]
+		if len(value) < 2 || value[0] != '-' {
+			continue
+		}
+		// Leave signed numbers and durations to the command's own validation.
+		if _, err := strconv.ParseFloat(value, 64); err == nil {
+			continue
+		}
+		if _, err := time.ParseDuration(value); err == nil {
+			continue
+		}
+		return fmt.Errorf("flag needs an argument: -%s", option.Name)
+	}
+	return nil
+}
+
 func (a *App) parseCommandFlags(fs *flag.FlagSet, args []string) error {
 	var output bytes.Buffer
 	fs.SetOutput(&output)

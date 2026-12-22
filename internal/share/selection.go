@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -170,6 +171,20 @@ func readExportSelection(ctx context.Context, archivePath string, selection Expo
 	info, err := os.Stat(archivePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return ExportSelectionPlan{}, ExportProjection{}, errors.New("export selection requires an existing regular archive file")
+	}
+	// Join would clean ".." before resolving links in PWD or the argument.
+	if !filepath.IsAbs(archivePath) {
+		cwd, err := os.Getwd()
+		if err == nil {
+			archivePath, err = filepath.EvalSymlinks(cwd + string(filepath.Separator) + archivePath)
+		}
+		if err != nil {
+			return ExportSelectionPlan{}, ExportProjection{}, errors.New("cannot resolve export selection archive")
+		}
+		resolved, err := os.Stat(archivePath)
+		if err != nil || !os.SameFile(info, resolved) {
+			return ExportSelectionPlan{}, ExportProjection{}, errors.New("export selection archive changed during resolution")
+		}
 	}
 	s, err := store.OpenReadOnly(archivePath)
 	if err != nil {
