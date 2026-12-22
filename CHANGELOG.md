@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.13.2 - 2026-12-22
+
+**Highlights:** Fix two causes of data loss. Since v0.7.2, an empty `--config` could make `purge --force` delete messages from the default archive. Since v0.7.8, `update --restore` could delete local-only messages when `--ref` was blank or an unfinished option consumed a help request such as `--branch --help`.
+
+If your script relies on a default, omit the option instead of passing an empty value. If the script requires a specific archive or snapshot, stop when the path or ref is blank.
+
 - Reject blank CLI values and honor help before running commands. An empty `--config` could purge messages across workspaces in the default archive, and `update --restore` could delete local messages on a blank `--ref` or a help request.
 
 ## 0.13.1 - 2026-12-22
