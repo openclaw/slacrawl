@@ -26,8 +26,8 @@ type Config struct {
 	Remote      remote.Config `toml:"remote"`
 	Version     int           `toml:"version"`
 	WorkspaceID string        `toml:"workspace_id"`
-	Workspaces  []Workspace   `toml:"workspaces"`
-	Providers   []Provider    `toml:"providers"`
+	Workspaces  []Workspace   `toml:"workspaces,omitempty"`
+	Providers   []Provider    `toml:"providers,omitempty"`
 	DBPath      string        `toml:"db_path"`
 	CacheDir    string        `toml:"cache_dir"`
 	LogDir      string        `toml:"log_dir"`

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reject stray CLI arguments and empty sync scopes before they can silently drop channel or workspace filters. Use `--auto-join=false` for explicit boolean values.
+- Allow `[[workspaces]]` and `[[providers]]` tables to be appended directly to a fresh `init` config.
+- Fix relative `--db` paths in `export prepare`, `build` and `verify` while keeping the archive read-only.
 - Install Cloudsmith CLI 1.32.3 in an isolated Python environment for optional APT and RPM publishing.
 - Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
 

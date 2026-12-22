@@ -20,6 +20,16 @@ import (
 	"github.com/openclaw/slacrawl/internal/syncer"
 )
 
+func (a *App) parseSyncFlags(fs *flag.FlagSet, args []string, workspaceID *string) error {
+	if err := a.parseFlagsOnly(fs, args); err != nil {
+		return err
+	}
+	if flagWasSet(fs, "workspace") && strings.TrimSpace(*workspaceID) == "" {
+		return errors.New("--workspace cannot be empty")
+	}
+	return nil
+}
+
 func (a *App) runSync(ctx context.Context, configPath string, args []string, format OutputFormat) error {
 	cfg, configErr := loadConfig(configPath)
 
@@ -36,7 +46,7 @@ func (a *App) runSync(ctx context.Context, configPath string, args []string, for
 	concurrency := fs.Int("concurrency", cfg.Sync.Concurrency, "worker count")
 	withMedia := fs.Bool("with-media", cfg.FileMediaEnabled(), "fetch file media after sync")
 	autoJoin := fs.Bool("auto-join", cfg.Sync.AutoJoinResolved(), "auto-join public channels during sync")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
 		return err
 	}
 	if configErr != nil {
@@ -51,6 +61,9 @@ func (a *App) runSync(ctx context.Context, configPath string, args []string, for
 		return err
 	}
 	channelIDs := csv(*channels)
+	if flagWasSet(fs, "channels") && len(channelIDs) == 0 {
+		return errors.New("--channels cannot be empty")
+	}
 	normalizedSince, err := normalizeSinceTimestamp(*since)
 	if err != nil {
 		return err
@@ -151,7 +164,7 @@ func (a *App) runTail(ctx context.Context, configPath string, args []string) err
 	fs := flag.NewFlagSet("tail", flag.ContinueOnError)
 	workspaceID := fs.String("workspace", "", "workspace id")
 	repairEvery := fs.String("repair-every", cfg.Sync.RepairEvery, "repair interval")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
 		return err
 	}
 	if configErr != nil {
@@ -181,7 +194,7 @@ func (a *App) runWatch(ctx context.Context, configPath string, args []string, fo
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	desktopEvery := fs.String("desktop-every", cfg.Sync.DesktopRefreshEvery, "desktop refresh interval")
 	workspaceID := fs.String("workspace", "", "workspace id")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseSyncFlags(fs, args, workspaceID); err != nil {
 		return err
 	}
 	if configErr != nil {

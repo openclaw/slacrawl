@@ -22,7 +22,7 @@ func (a *App) runInit(configPath string, args []string, format OutputFormat) err
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	workspaceID := fs.String("workspace", "", "workspace id")
 	dbPath := fs.String("db", "", "database path")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseFlagsOnly(fs, args); err != nil {
 		return err
 	}
 

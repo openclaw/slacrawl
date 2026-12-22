@@ -101,6 +101,28 @@ func TestIncludeDMsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStarterConfigAcceptsAppendedTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, Default().Save(path))
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	body = append(body, `
+[[workspaces]]
+id = "T1"
+
+[[providers]]
+name = "archive"
+command = "/usr/local/bin/archive-provider"
+source_rank = 5
+`...)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{"T1"}, cfg.WorkspaceIDs())
+	require.Len(t, cfg.Providers, 1)
+	require.Equal(t, "archive", cfg.Providers[0].Name)
+}
+
 func TestSaveAndLoadRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -170,6 +171,21 @@ func readExportSelection(ctx context.Context, archivePath string, selection Expo
 	info, err := os.Stat(archivePath)
 	if err != nil || !info.Mode().IsRegular() {
 		return ExportSelectionPlan{}, ExportProjection{}, errors.New("export selection requires an existing regular archive file")
+	}
+	// Resolve links before making the SQLite file path absolute so link/../
+	// follows the same directory as the original stat.
+	if !filepath.IsAbs(archivePath) {
+		target, err := filepath.EvalSymlinks(archivePath)
+		if err == nil {
+			archivePath, err = filepath.Abs(target)
+		}
+		if err != nil {
+			return ExportSelectionPlan{}, ExportProjection{}, errors.New("cannot resolve export selection archive")
+		}
+		resolved, err := os.Stat(archivePath)
+		if err != nil || !os.SameFile(info, resolved) {
+			return ExportSelectionPlan{}, ExportProjection{}, errors.New("export selection archive changed during resolution")
+		}
 	}
 	s, err := store.OpenReadOnly(archivePath)
 	if err != nil {

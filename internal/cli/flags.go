@@ -215,6 +215,17 @@ func normalizeCommandHelp(err error) error {
 	return err
 }
 
+// FlagSet stops at the first positional argument, leaving later filters unparsed.
+func (a *App) parseFlagsOnly(fs *flag.FlagSet, args []string) error {
+	if err := a.parseCommandFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s does not accept positional arguments", fs.Name())
+	}
+	return nil
+}
+
 func (a *App) parseCommandFlags(fs *flag.FlagSet, args []string) error {
 	var output bytes.Buffer
 	fs.SetOutput(&output)

@@ -414,6 +414,25 @@ func TestExportSelectionInputAndDiagnostics(t *testing.T) {
 	}
 }
 
+func TestExportSelectionRelativeArchive(t *testing.T) {
+	s, path, selection := selectionFixture(t)
+	require.NoError(t, s.Close())
+	t.Chdir(filepath.Dir(path))
+	ctx := t.Context()
+	expected, err := PrepareExportSelection(ctx, path, selection)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir("nested", 0o700))
+	require.NoError(t, os.Mkdir("other", 0o700))
+	require.NoError(t, os.Symlink("../nested", "other/link"))
+	for _, name := range []string{"archive.db", "./archive.db", "other/link/../archive.db"} {
+		plan, err := PrepareExportSelection(ctx, name, selection)
+		require.NoError(t, err, name)
+		require.Equal(t, expected, plan)
+		_, err = ResolveExportSelection(ctx, name, plan)
+		require.NoError(t, err, name)
+	}
+}
+
 func TestExportSelectionFileOnlyRead(t *testing.T) {
 	_, _, selection := selectionFixture(t)
 	for _, mode := range []string{"missing", "memory", "uri", "directory", "invalid"} {

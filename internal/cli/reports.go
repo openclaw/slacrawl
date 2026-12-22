@@ -20,7 +20,7 @@ func (a *App) runDigest(ctx context.Context, configPath string, args []string, f
 	topN := fs.Int("top-n", 1, "number of top posters and mentions per channel")
 	formatFlag := fs.String("format", string(format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseFlagsOnly(fs, args); err != nil {
 		return err
 	}
 	cfg, err := loadConfig(configPath)
@@ -85,7 +85,7 @@ func parseLookback(value string) (time.Duration, error) {
 
 func (a *App) runReport(ctx context.Context, configPath string, args []string, format OutputFormat) error {
 	fs := flag.NewFlagSet("report", flag.ContinueOnError)
-	if err := a.parseCommandFlags(fs, args); err != nil {
+	if err := a.parseFlagsOnly(fs, args); err != nil {
 		return err
 	}
 	cfg, err := loadConfig(configPath)

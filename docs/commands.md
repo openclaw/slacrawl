@@ -8,6 +8,10 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 
 `--json` is an alias for `--format json`. Run `slacrawl <command> --help` for the complete, current flag list.
 
+Use `=` for explicit boolean values, for example `sync --auto-join=false --channels C01234567`.
+A separate `false` is a positional argument. Commands that take only flags reject
+such arguments so that later filters cannot be silently ignored.
+
 ## Setup and diagnostics
 
 | Command | Purpose |
@@ -39,6 +43,9 @@ slacrawl --json export prepare --db archive.db --selection selection.json --out 
 slacrawl --json export build --db archive.db --plan private-plan.json --out new-projection
 slacrawl --json export verify --db archive.db --plan private-plan.json --dir new-projection
 ```
+
+The `--db` path can be absolute or relative to the current directory. All three
+commands open the existing archive read-only.
 
 Put global output flags before `export`, or use `--format`/`--json` after the
 subcommand. `export --json prepare` is unsupported. Global `--config` is ignored;
@@ -110,6 +117,10 @@ open retries transient SQLite lock conflicts within the normal busy timeout.
 This does not retry a delivery request or replace the external scheduling lock.
 
 `sync` is incremental by default. `--full` deliberately removes the local history cursor; `--latest-only` skips channels that do not already have local history.
+
+Omit `--workspace` to use the configured scope for `sync`, `watch` or `tail`.
+An explicitly blank workspace or a `sync --channels` list containing no IDs
+returns an error before opening the archive.
 
 `sync --source api` and its `bot` alias use the configured bot, otherwise the
 user token, as primary. An invalid bot never triggers user fallback. User-only
@@ -231,8 +242,9 @@ slacrawl users --limit 200
 slacrawl sql 'select channel_id, count(*) as messages from messages group by channel_id order by messages desc limit 10;'
 ```
 
-`users` and `channels` accept filters before or after their optional query, for
-example `slacrawl users alice --workspace T01234567`. Missing filter values
+`users` and `channels` accept filters before or after one optional query, for
+example `slacrawl users alice --workspace T01234567`. Quote multiword queries
+as a single argument. Missing filter values
 return an error. Search terms and filter values can contain the word `help`;
 use `slacrawl search -- help` to search for that word by itself.
 
