@@ -431,7 +431,7 @@ func (a *App) writeImportText(report ImportReport, progress []importChannelProgr
 	b.WriteString("channel              kind          imported  skipped\n")
 	b.WriteString("-------------------- ------------ --------- --------\n")
 	for _, row := range progress {
-		fmt.Fprintf(&b, "%-20s %-12s %9d %8d\n", row.Name, row.Kind, row.Messages, row.Skipped)
+		fmt.Fprintf(&b, "%-20s %-12s %9d %8d\n", escapeLine(row.Name), row.Kind, row.Messages, row.Skipped)
 	}
 
 	b.WriteString("\nTotals\n")

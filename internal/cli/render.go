@@ -153,7 +153,7 @@ func writeBanner(w *strings.Builder, title string) {
 }
 
 func renderBlock(w *strings.Builder, title string, value any) {
-	normalized := normalizeValue(value)
+	normalized := escapeValue(normalizeValue(value))
 	if renderSpecialBlock(w, title, normalized) {
 		return
 	}
