@@ -25,8 +25,9 @@ func TestTextOutputShowsControlCharactersAsCodes(t *testing.T) {
 	require.Contains(t, out.String(), "one\ttwo\nthree\\u000d\\u007f שלום")
 
 	out.Reset()
-	require.NoError(t, app.writeOutput("Channels", []map[string]any{{"name": label}}, FormatText, false))
+	require.NoError(t, app.writeOutput("Channels", []map[string]any{{"name": label, "a\nb": 1, `a\u000ab`: 2}}, FormatText, false))
 	require.Contains(t, out.String(), `ge\u0007n\u001b[1m\u000ax\u009b\u2028 👋🏽`)
+	require.Contains(t, out.String(), `a\u000ab  a\u000ab  name`)
 
 	out.Reset()
 	require.NoError(t, app.writeOutput("Messages", rows, FormatJSON, false))

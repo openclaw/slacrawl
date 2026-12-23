@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // escapeLine shows control characters, tabs, and line breaks in a label as
@@ -28,16 +29,14 @@ func escapeValue(value any) any {
 			typed[i] = escapeValue(item)
 		}
 	case map[string]any:
-		out := make(map[string]any, len(typed))
 		for key, item := range typed {
 			body, ok := item.(string)
 			if ok && (key == "text" || key == "normalized_text") {
-				out[key] = escapeText(body)
+				typed[key] = escapeText(body)
 				continue
 			}
-			out[escapeLine(key)] = escapeValue(item)
+			typed[key] = escapeValue(item)
 		}
-		return out
 	}
 	return value
 }
@@ -45,11 +44,15 @@ func escapeValue(value any) any {
 func escapeControls(value string, multiline bool) string {
 	var out strings.Builder
 	out.Grow(len(value))
-	for _, r := range value {
-		layout := multiline && (r == '\n' || r == '\t')
-		if !layout && (unicode.IsControl(r) || r == '\u2028' || r == '\u2029') {
+	for i, r := range value {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(value[i:], string(r)):
+			fmt.Fprintf(&out, `\x%02x`, value[i])
+		case multiline && (r == '\n' || r == '\t'):
+			out.WriteRune(r)
+		case unicode.IsControl(r) || r == '\u2028' || r == '\u2029':
 			fmt.Fprintf(&out, `\u%04x`, r)
-		} else {
+		default:
 			out.WriteRune(r)
 		}
 	}
