@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Text output: show control characters in names and messages as codes and keep labels on one line.
+
 ## 0.13.2 - 2026-12-22
 
 **Highlights:** Fix two causes of data loss. Since v0.7.2, an empty `--config` could make `purge --force` delete messages from the default archive. Since v0.7.8, `update --restore` could delete local-only messages when `--ref` was blank or an unfinished option consumed a help request such as `--branch --help`.

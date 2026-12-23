@@ -153,7 +153,7 @@ func writeBanner(w *strings.Builder, title string) {
 }
 
 func renderBlock(w *strings.Builder, title string, value any) {
-	normalized := normalizeValue(value)
+	normalized := escapeValue(normalizeValue(value))
 	if renderSpecialBlock(w, title, normalized) {
 		return
 	}
@@ -406,7 +406,7 @@ func keyRank(key string) int {
 func humanize(value string) string {
 	value = strings.ReplaceAll(value, "_", " ")
 	value = strings.ReplaceAll(value, "-", " ")
-	return value
+	return escapeLine(value)
 }
 
 func indent(depth int) string {
