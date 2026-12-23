@@ -124,7 +124,16 @@ The supported default targets are:
 # Linux
 ${XDG_CONFIG_HOME}/Slack
 ~/.config/Slack
+
+# Windows source builds, in order
+%LOCALAPPDATA%\Packages\com.tinyspeck.slackdesktop_8yrtsj140pw4g\LocalCache\Roaming\Slack
+%LOCALAPPDATA%\Packages\91750D7E.Slack_8she8kybcnzg4\LocalCache\Roaming\Slack
+%APPDATA%\Slack
 ```
+
+Windows discovery selects the first directory with a Slack IndexedDB database, then one with a Local Storage database, then the first existing directory. Discovery looks for a nonempty LevelDB `CURRENT` file. Packaged installs take precedence because Slack can leave the old roaming folder behind after an MSIX migration.
+
+Slacrawl reads one directory per profile. Windows can show Slack a combined view of the MSIX and roaming folders after migration. Files in the other folder are outside the selected snapshot, so recovery can be incomplete. If either environment variable is missing or relative, discovery uses the corresponding `AppData\Roaming` or `AppData\Local` folder under your profile.
 
 If your Slack Desktop data lives elsewhere, set the path explicitly.
 

@@ -75,7 +75,7 @@ Every source feeds the same SQLite archive and search index.
 | Source | Command | Use it for |
 | --- | --- | --- |
 | Slack API | `slacrawl sync --source bot` | Token-backed channel history, users, threads, and incremental refreshes |
-| Slack Desktop | `slacrawl sync --source wiretap` | Read-only recovery from local macOS or Linux desktop caches |
+| Slack Desktop | `slacrawl sync --source wiretap` | Read-only recovery from local desktop caches on macOS and Linux, plus [Windows path detection](docs/desktop-mode.md#path-detection) for source builds |
 | MCP connector | `slacrawl sync --source mcp --workspace T01234567` | Connector-backed history without a direct Slack API integration |
 | External provider | `slacrawl sync --source provider:archive --workspace T01234567` | A trusted local JSONL adapter for another archive |
 | Slack export | `slacrawl import <path> --workspace T01234567` | ZIP or directory exports |

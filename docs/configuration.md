@@ -1311,7 +1311,7 @@ path = ""
 Behavior:
 
 - `enabled = true` turns on desktop sync support
-- `path = ""` auto-detects the supported macOS or Linux Slack Desktop path
+- `path = ""` auto-detects [Slack Desktop paths](desktop-mode.md#path-detection) on macOS, Linux and Windows source builds
 - `path = "/custom/path"` overrides detection
 - `include_drafts` defaults to `true`; set it to `false` to exclude unsent drafts
   from desktop/wiretap sync, `watch`, and the desktop phase of `sync --source all`

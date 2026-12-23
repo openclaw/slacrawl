@@ -25,7 +25,7 @@ V1 scope:
 - current workspace user snapshot
 - FTS5 search
 - raw SQL access
-- desktop-local Slack discovery on macOS and Linux
+- desktop-local Slack discovery on macOS, Linux and Windows source builds
 - external archive ingestion through a local JSONL provider protocol
 
 Out of scope for V1:
@@ -47,7 +47,7 @@ Out of scope for V1:
 - source precedence: user-token API, then bot-token API and slack-export imports, then desktop-local cache; external providers must use a numeric rank greater than `2`, and equal ranks may replace
 - files: metadata in SQLite, opt-in blob downloads in the local cache
 - Git sharing includes eligible cached public-channel media in its raw cache layout; a future compressed-media format must retain raw-media import compatibility
-- desktop-local source: supported Slack Desktop cache paths on macOS and Linux
+- desktop-local source: supported Slack Desktop cache paths on macOS, Linux and Windows source builds
 
 ## Local Environment Contract
 
@@ -59,6 +59,7 @@ An agent should assume:
   - `~/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack`
   - `${XDG_CONFIG_HOME}/Slack`
   - `~/.config/Slack`
+  - Windows installer and Microsoft Store [cache directories](docs/desktop-mode.md#path-detection)
 
 ## Slack Data Model Notes
 
@@ -910,7 +911,7 @@ Credential model:
 - `[slack.desktop].include_drafts` defaults to `true`; explicit `false` excludes
   draft-derived state from desktop/wiretap sync, watch, and all/hybrid sync
   before persistence, without deleting drafts already archived
-- blank desktop path means auto-detect the supported macOS or Linux Slack path
+- blank desktop path means auto-detect the supported macOS, Linux or Windows Slack path
 - optional `[[workspaces]]` entries can override bot/app/user token env vars per workspace
 - workspace token lookup should default to `SLACK_<WORKSPACE_ID>_BOT_TOKEN`, `SLACK_<WORKSPACE_ID>_APP_TOKEN`, and `SLACK_<WORKSPACE_ID>_USER_TOKEN`
 - `[sync].auto_join` defaults to `true` and controls whether API sync attempts to join public channels before retrying history
