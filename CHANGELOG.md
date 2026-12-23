@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Desktop: detect Windows installer and Microsoft Store Slack cache directories when the path is blank in source builds. Thanks @vkehfdl1 (#299).
+
 - Text output: show control characters in names and messages as codes and keep labels on one line.
 
 ## 0.13.2 - 2026-12-22

@@ -475,22 +475,51 @@ func sanitizeEnvSegment(value string) string {
 
 func DetectDesktopPath() (string, error) {
 	candidates := desktopPathCandidates()
+	var first, localStorage string
 	for _, candidate := range candidates {
 		expanded, err := ExpandPath(candidate)
 		if err != nil {
 			return "", err
 		}
-		if _, err := os.Stat(expanded); err == nil {
-			return expanded, nil
+		if info, err := os.Stat(expanded); err == nil && info.IsDir() {
+			if runtimeGOOS != "windows" {
+				return expanded, nil
+			}
+			first = cmp.Or(first, expanded)
+			// Prefer Slack's IndexedDB over a partial or empty migrated profile.
+			if hasLevelDB(expanded, "IndexedDB/https_app.slack.com_0.indexeddb.leveldb") {
+				return expanded, nil
+			}
+			if localStorage == "" && hasLevelDB(expanded, "Local Storage/leveldb") {
+				localStorage = expanded
+			}
 		}
 	}
-	return "", nil
+	return cmp.Or(localStorage, first), nil
+}
+
+func hasLevelDB(root, subdir string) bool {
+	info, err := os.Stat(filepath.Join(root, subdir, "CURRENT"))
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 func desktopPathCandidates() []string {
 	switch runtimeGOOS {
 	case "darwin":
 		return []string{macOSContainerDesktopPath, macOSDirectDesktopPath}
+	case "windows":
+		home, _ := os.UserHomeDir()
+		var candidates []string
+		// After an MSIX migration the old roaming directory can remain.
+		if local := windowsAppData("LOCALAPPDATA", home, "Local"); local != "" {
+			for _, pkg := range []string{"com.tinyspeck.slackdesktop_8yrtsj140pw4g", "91750D7E.Slack_8she8kybcnzg4"} {
+				candidates = append(candidates, filepath.Join(local, "Packages", pkg, "LocalCache", "Roaming", "Slack"))
+			}
+		}
+		if roaming := windowsAppData("APPDATA", home, "Roaming"); roaming != "" {
+			candidates = append(candidates, filepath.Join(roaming, "Slack"))
+		}
+		return candidates
 	case "linux":
 		if xdgConfigHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); filepath.IsAbs(xdgConfigHome) {
 			return []string{filepath.Join(xdgConfigHome, "Slack"), linuxHomeDesktopPathTemplate}
@@ -499,6 +528,16 @@ func desktopPathCandidates() []string {
 	default:
 		return nil
 	}
+}
+
+func windowsAppData(variable, home, fallback string) string {
+	if dir := strings.TrimSpace(os.Getenv(variable)); filepath.IsAbs(dir) {
+		return dir
+	}
+	if filepath.IsAbs(home) {
+		return filepath.Join(home, "AppData", fallback)
+	}
+	return ""
 }
 
 func Redact(value string) string {
