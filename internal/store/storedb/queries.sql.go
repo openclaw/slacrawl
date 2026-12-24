@@ -169,6 +169,40 @@ func (q *Queries) GetChannelWorkspace(ctx context.Context, id string) (string, e
 	return workspace_id, err
 }
 
+const getLatestMessageEvent = `-- name: GetLatestMessageEvent :one
+select e.event_type, e.payload_json, e.id,
+       cast((select max(i.id) from message_events i
+        where i.channel_id = e.channel_id and i.ts = e.ts and i.source_name = e.source_name) as integer) as last_id
+from message_events e
+where e.channel_id = ? and e.ts = ? and e.source_name = ?
+order by rtrim(e.created_at, 'Z') desc, e.id desc limit 1
+`
+
+type GetLatestMessageEventParams struct {
+	ChannelID  string `json:"channel_id"`
+	Ts         string `json:"ts"`
+	SourceName string `json:"source_name"`
+}
+
+type GetLatestMessageEventRow struct {
+	EventType   string `json:"event_type"`
+	PayloadJson string `json:"payload_json"`
+	ID          int64  `json:"id"`
+	LastID      int64  `json:"last_id"`
+}
+
+func (q *Queries) GetLatestMessageEvent(ctx context.Context, arg GetLatestMessageEventParams) (GetLatestMessageEventRow, error) {
+	row := q.db.QueryRowContext(ctx, getLatestMessageEvent, arg.ChannelID, arg.Ts, arg.SourceName)
+	var i GetLatestMessageEventRow
+	err := row.Scan(
+		&i.EventType,
+		&i.PayloadJson,
+		&i.ID,
+		&i.LastID,
+	)
+	return i, err
+}
+
 const getMessageEventHead = `-- name: GetMessageEventHead :one
 select payload_json
 from message_event_heads

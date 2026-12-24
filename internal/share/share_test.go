@@ -1497,3 +1497,277 @@ func TestDesktopReadMarkerSnapshotCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestEventCleanupShareMergeAndRestore(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := seedStore(t, filepath.Join(dir, "source.db"))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := source.DB().Exec(`insert into message_events(channel_id,ts,source_name,event_type,payload_json,created_at)
+select channel_id,ts,source_name,event_type,payload_json,created_at from message_events`)
+	require.NoError(t, err)
+	_, err = Export(ctx, source, opts)
+	require.NoError(t, err)
+	reader, err := store.Open(filepath.Join(dir, "reader.db"))
+	require.NoError(t, err)
+	defer reader.Close()
+	count := func(want int) {
+		t.Helper()
+		var n int
+		require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&n))
+		require.Equal(t, want, n)
+	}
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	count(2)
+	n, err := source.DedupeMessageEvents(ctx, "", true)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	_, err = Export(ctx, source, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	count(2)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	count(1)
+	require.NoError(t, reader.UpsertMessage(ctx, store.Message{ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"last_read":"4"}`, UpdatedAt: time.Now()}, nil))
+	count(1)
+}
+
+func TestEventReversionAfterMergingNoncanonicalSource(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := seedStore(t, filepath.Join(dir, "source.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"text":"B"}`, UpdatedAt: time.Now()}
+	var observed string
+	require.NoError(t, reader.DB().QueryRow("select updated_at from messages").Scan(&observed))
+	var err error
+	msg.UpdatedAt, err = time.Parse(time.RFC3339Nano, observed)
+	require.NoError(t, err)
+	require.NoError(t, source.UpsertMessage(ctx, msg, nil))
+	owner := msg
+	owner.SourceName, owner.SourceRank = "api-user", 1
+	require.NoError(t, reader.UpsertMessage(ctx, owner, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err = Export(ctx, source, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	var last string
+	require.NoError(t, reader.DB().QueryRow("select payload_json from message_events where source_name='api-bot' order by id desc limit 1").Scan(&last))
+	require.Equal(t, msg.RawJSON, last)
+	msg.RawJSON = `{"last_read":"1"}`
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	require.NoError(t, reader.DB().QueryRow("select payload_json from message_events where source_name='api-bot' order by id desc limit 1").Scan(&last))
+	require.Equal(t, msg.RawJSON, last)
+}
+
+func TestOlderShareEventsDoNotHideReversion(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := seedStore(t, filepath.Join(dir, "source.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", SourceName: "api-bot", SourceRank: 2,
+		RawJSON: `{"reactions":[{"name":"sparkles","count":1}]}`, UpdatedAt: time.Now().UTC().Truncate(time.Second).Add(time.Second + time.Nanosecond)}
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := Export(ctx, source, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.RawJSON = `{}`
+	msg.UpdatedAt = msg.UpdatedAt.Add(time.Hour)
+	for range 2 {
+		require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	}
+	n, err := reader.DedupeMessageEvents(ctx, "", true)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&count))
+	require.Equal(t, 4, count)
+}
+
+func TestCompactingOlderShareEventsKeepsLocalReplayHead(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := seedStore(t, filepath.Join(dir, "source.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", SourceName: "api-bot", SourceRank: 2,
+		RawJSON: `{"text":"local"}`, UpdatedAt: time.Now().UTC().Add(time.Hour)}
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := Export(ctx, source, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	_, err = reader.PurgeMessages(ctx, store.PurgeOptions{Before: time.Unix(1, 0), KeepMessageEvents: 1, Delete: true})
+	require.NoError(t, err)
+	msg.UpdatedAt = msg.UpdatedAt.Add(time.Hour)
+	msg.RawJSON = `{}`
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&count))
+	require.Equal(t, 2, count)
+}
+
+func TestCleanedArchiveMergingIntermediateObservation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	source := seedStore(t, filepath.Join(dir, "source.db"))
+	base := time.Now().UTC()
+	msg := store.Message{ChannelID: "C1", TS: "123.456", WorkspaceID: "T1", SourceName: "api-bot", SourceRank: 2, RawJSON: `{}`, UpdatedAt: base.Add(10 * time.Minute)}
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	// Simulate an archive recorded before per-source observations existed.
+	_, err := reader.DB().Exec("drop trigger invalidate_older_message_observation; drop table message_event_observations")
+	require.NoError(t, err)
+	_, err = reader.DB().Exec(`insert into message_events(channel_id,ts,source_name,event_type,payload_json,created_at)
+select channel_id,ts,source_name,event_type,payload_json,? from message_events`, msg.UpdatedAt.Format(time.RFC3339Nano))
+	require.NoError(t, err)
+	n, err := reader.DedupeMessageEvents(ctx, "", true)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	var triggers int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from sqlite_schema where name='invalidate_older_message_observation'").Scan(&triggers))
+	require.Equal(t, 1, triggers)
+	owner := msg
+	owner.SourceName, owner.SourceRank = "api-user", 1
+	require.NoError(t, reader.UpsertMessage(ctx, owner, nil))
+	msg.UpdatedAt = base.Add(5 * time.Minute)
+	msg.RawJSON = `{"text":"B"}`
+	require.NoError(t, source.UpsertMessage(ctx, msg, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err = Export(ctx, source, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = base.Add(time.Hour)
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events where source_name='api-bot'").Scan(&count))
+	require.Equal(t, 4, count)
+}
+
+func TestRestoredCanonicalMessageNewerThanLastEvent(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	base := time.Now().UTC()
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: `{}`, UpdatedAt: base.Add(time.Hour)}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	_, err := publisher.DB().Exec(`insert into message_events(channel_id,ts,event_type,source_name,payload_json,created_at)
+values('C1','123.456','message','api-bot','{"text":"B"}',?)`, base.Add(time.Minute).Format(time.RFC3339Nano))
+	require.NoError(t, err)
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err = Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = base.Add(2 * time.Hour)
+	msg.RawJSON = `{"text":"B"}`
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&count))
+	require.Equal(t, 3, count)
+}
+
+func TestRestoreAfterClockCorrection(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"text":"B"}`, UpdatedAt: time.Now().UTC().Add(-time.Hour)}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = time.Now().UTC()
+	msg.RawJSON = `{}`
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&count))
+	require.Equal(t, 3, count)
+}
+
+func TestRestoreAfterClockCorrectionAndOwnerChange(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"text":"B"}`, UpdatedAt: time.Now().UTC().Add(-time.Hour)}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	owner := msg
+	owner.SourceName, owner.SourceRank = "api-user", 1
+	require.NoError(t, publisher.UpsertMessage(ctx, owner, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = time.Now().UTC()
+	msg.RawJSON = `{}`
+	for range 2 {
+		require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	}
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events where source_name='api-bot'").Scan(&count))
+	require.Equal(t, 3, count)
+}
+
+func TestRestoreWithConflictingLegacyEventHistory(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"text":"B"}`, EditedTS: "124", UpdatedAt: time.Now().UTC()}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	_, err := publisher.DB().Exec(`update messages set raw_json='{}',edited_ts='',updated_at=?`, msg.UpdatedAt.Add(time.Hour).Format(time.RFC3339Nano))
+	require.NoError(t, err)
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err = Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = msg.UpdatedAt.Add(2 * time.Hour)
+	msg.RawJSON, msg.EditedTS = `{}`, ""
+	for range 2 {
+		require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	}
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events").Scan(&count))
+	require.Equal(t, 3, count)
+}
+
+func TestImportBetweenMatchingObservations(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	now := time.Now().UTC()
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: `{"text":"B"}`, UpdatedAt: now.Add(time.Minute)}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	msg.RawJSON = `{}`
+	msg.UpdatedAt = now.Add(time.Hour)
+	require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	owner := msg
+	owner.SourceName, owner.SourceRank = "api-user", 1
+	require.NoError(t, reader.UpsertMessage(ctx, owner, nil))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	_, err := Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	msg.UpdatedAt = now.Add(2 * time.Hour)
+	for range 2 {
+		require.NoError(t, reader.UpsertMessage(ctx, msg, nil))
+	}
+	var count int
+	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events where source_name='api-bot'").Scan(&count))
+	require.Equal(t, 4, count)
+}

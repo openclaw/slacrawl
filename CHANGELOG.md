@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sync: skip repeated API and Desktop events, track Desktop reactions and deletions, and preview old repeats with `purge --dedupe-message-events`. Thanks to the archive operator who reported the growth.
+
 - Desktop: detect Windows installer and Microsoft Store Slack cache directories when the path is blank in source builds. Thanks @vkehfdl1 (#299).
 
 - Text output: show control characters in names and messages as codes and keep labels on one line.

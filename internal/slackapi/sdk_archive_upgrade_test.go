@@ -39,7 +39,7 @@ func TestSDKArchiveUpgrade(t *testing.T) {
 	st, err := store.Open(dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	// Schema 9 adds only the local journal. Preserve every v8 logical row, raw
+	// Schema 9 adds the local journal and event lookups. Preserve every v8 logical row, raw
 	// byte, rowid, sequence, schema object and FTS row before new ingestion.
 	require.Equal(t, [][]any{{int64(9)}}, sdkArchiveRows(t, st.DB(), "PRAGMA user_version").values)
 	require.Equal(t, sha256.Sum256(archiveSQL), sha256.Sum256([]byte(sdkArchiveV8Dump(t, st.DB()))))
@@ -271,11 +271,11 @@ func sdkArchiveLiteral(t *testing.T, value any) string {
 }
 
 // Project the original v8 schema and rows, excluding only the additive local
-// journal introduced in v9. Keep the old fixture unchanged and retain byte-level
+// journal and event lookups added in v9. Keep the old fixture unchanged and retain byte-level
 // coverage of original objects, explicit rowids and FTS contents.
 func sdkArchiveV8Dump(t *testing.T, db *sql.DB) string {
 	t.Helper()
-	schema := sdkArchiveRows(t, db, "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_fts_%' AND name NOT IN ('native_changes','native_change_state') AND name NOT GLOB 'native_changes_*' ORDER BY type,name")
+	schema := sdkArchiveRows(t, db, "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_fts_%' AND name NOT IN ('native_changes','native_change_state','message_event_observations','idx_message_events_observed','invalidate_older_message_observation') AND name NOT GLOB 'native_changes_*' ORDER BY type,name")
 	var out strings.Builder
 	out.WriteString("-- Actual slacrawl v0.10.6 Go sources; slack-go v0.33.0; SQLite schema 8.\n-- Producer af7814cc2f246d6a29998465e5416c6f0927e136 has identical Go/mod/sum to v0.10.6.\n-- Generated offline by real Client.Sync (old-a, old-b), config.Save and store.Open.\n-- Tables, rowids, raw bytes, event keys, heads, sync state and FTS were old-writer roundtrip-verified.\nBEGIN;\n")
 	for _, object := range schema.values {

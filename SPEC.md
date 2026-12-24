@@ -88,6 +88,7 @@ Tables:
 - `message_files`
 - `message_events`
 - `message_event_heads`
+- `message_event_observations` (local derived state, excluded from shares)
 - `sync_state`
 - `message_mentions`
 - `embedding_jobs`
@@ -107,6 +108,14 @@ Tables:
 Optional later:
 
 - `message_embeddings`
+
+Event identity for share merge is independent of content equality. Compare
+the latest event type and [snapshot content](docs/retention.md#remove-repeated-events-without-purging-messages)
+within each source before appending. Preserve the raw payload and a distinct
+event key for every transition, including a return to an earlier value.
+A private per-source observation stores the latest local observation time,
+event type and content digest across duplicate suppression, cleanup and
+ownership changes. It follows the message on deletion and is not journaled.
 
 ### Native change journal
 
@@ -764,7 +773,7 @@ Purpose:
 
 Expected flags:
 
-- exactly one of `--before <RFC3339|YYYY-MM-DD>` or `--older-than <duration>`
+- exactly one of `--before <RFC3339|YYYY-MM-DD>`, `--older-than <duration>` or `--dedupe-message-events`
 - optional `--workspace <id>`
 - `--force` to execute; omission is a preview
 - `--keep-media` to retain cached media no longer referenced by stored messages
@@ -780,7 +789,8 @@ Behavior:
 - preserve workspaces, channels, users, and sync state
 - record per-channel retention floors so incremental API/MCP repair overlap does not restore purged history
 - delete only cached media paths with no remaining database references
-- preview and compact retained event history only when `--keep-message-events` is provided
+- with a cutoff, compact retained event history only when `--keep-message-events` is provided
+- in the separate `--dedupe-message-events` mode, reject cutoffs, media options and event limits. Preview read-only or delete consecutive equivalent API and IndexedDB events in one transaction. Keep the first ID and every type or content transition per channel, timestamp and source. Never purge messages, media or retention state in this mode
 - do not compact the SQLite file unless `--vacuum` is set
 
 ### `status`

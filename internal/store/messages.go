@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,7 +28,7 @@ func (s *Store) UpsertMessageWithRetention(ctx context.Context, message Message,
 }
 
 func (s *Store) upsertMessage(ctx context.Context, message Message, mentions []Mention, preserveHigherPriority, enforceRetention bool) (bool, error) {
-	dbtx, commit, rollback, err := s.beginMessageTransaction(ctx, enforceRetention)
+	dbtx, commit, rollback, err := s.beginMessageTransaction(ctx, true)
 	if err != nil {
 		return false, err
 	}
@@ -82,6 +84,9 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 		if !allowed {
 			return false, nil
 		}
+	}
+	if err := seedPriorObservation(ctx, dbtx, message); err != nil {
+		return false, err
 	}
 	params := messageParams(message)
 	var rows int64
@@ -160,7 +165,7 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 		return false, err
 	}
 
-	if err := appendMessageEvent(ctx, qtx, message, formatDBTime(message.UpdatedAt)); err != nil {
+	if err := appendMessageEvent(ctx, dbtx, qtx, message, formatDBTime(message.UpdatedAt)); err != nil {
 		return false, err
 	}
 
@@ -245,7 +250,7 @@ where workspace_id = ? and channel_id = ? and ts = ? and source_name = ?
 
 func (s *Store) markMessageDeleted(ctx context.Context, message Message, mentions []Mention, enforceRetention bool) (bool, error) {
 	key := messageKey(message.ChannelID, message.TS)
-	dbtx, commit, rollback, err := s.beginMessageTransaction(ctx, enforceRetention)
+	dbtx, commit, rollback, err := s.beginMessageTransaction(ctx, true)
 	if err != nil {
 		return false, err
 	}
@@ -268,6 +273,9 @@ func (s *Store) markMessageDeleted(ctx context.Context, message Message, mention
 		return false, nil
 	}
 
+	if err := seedPriorObservation(ctx, dbtx, message); err != nil {
+		return false, err
+	}
 	updatedAt := formatDBTime(message.UpdatedAt)
 	rows, err := qtx.MarkMessageDeleted(ctx, storedb.MarkMessageDeletedParams{
 		DeletedTs:   dbText(message.DeletedTS),
@@ -322,7 +330,7 @@ where channel_id = ? and ts = ?
 `, updatedAt, message.SourceName, updatedAt, message.ChannelID, message.TS); err != nil {
 		return false, err
 	}
-	if err := appendMessageEvent(ctx, qtx, message, updatedAt); err != nil {
+	if err := appendMessageEvent(ctx, dbtx, qtx, message, updatedAt); err != nil {
 		return false, err
 	}
 	if err := retireDeletedThreadWork(ctx, dbtx, message.WorkspaceID, message.ChannelID, message.TS); err != nil {
@@ -584,19 +592,142 @@ func eventType(message Message) string {
 	}
 }
 
-func appendMessageEvent(ctx context.Context, qtx *storedb.Queries, message Message, createdAt string) error {
-	typeName := eventType(message)
-	head, err := qtx.GetMessageEventHead(ctx, storedb.GetMessageEventHeadParams{
-		ChannelID:  message.ChannelID,
-		Ts:         message.TS,
-		EventType:  typeName,
-		SourceName: message.SourceName,
+// An older writer can advance the live message without advancing the
+// private observation. Recover it before the upsert replaces that evidence.
+func seedPriorObservation(ctx context.Context, dbtx storedb.DBTX, m Message) error {
+	var old Message
+	var observed string
+	err := dbtx.QueryRowContext(ctx, `
+select source_name,raw_json,coalesce(edited_ts,''),coalesce(deleted_ts,''),updated_at from messages m
+where channel_id=? and ts=? and workspace_id=?
+  and source_name in ('api-bot','api-user','desktop-indexeddb')
+and not exists (select 1 from message_event_observations o
+  where o.channel_id=m.channel_id and o.ts=m.ts and o.source_name=m.source_name
+    and rtrim(o.observed_at,'Z') >= rtrim(m.updated_at,'Z'))`, m.ChannelID, m.TS, m.WorkspaceID).Scan(&old.SourceName, &old.RawJSON, &old.EditedTS, &old.DeletedTS, &observed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if old.DeletedTS != "" {
+		// MarkMessageDeleted leaves the old source on the message. Respect
+		// an attributed deletion, but do not suppress a reappearance after
+		// an older writer updated the tombstone without recording an event.
+		if m.DeletedTS != "" {
+			return nil
+		}
+		var recorded bool
+		if err := dbtx.QueryRowContext(ctx, `
+select exists(
+  select 1 from message_event_observations
+  where channel_id=? and ts=? and event_type='message_deleted' and observed_at=?
+  union all
+  select 1 from message_events
+  where channel_id=? and ts=? and event_type='message_deleted' and created_at=?
+)`, m.ChannelID, m.TS, observed, m.ChannelID, m.TS, observed).Scan(&recorded); err != nil {
+			return err
+		}
+		if recorded {
+			return nil
+		}
+		return saveEventObservation(ctx, dbtx, m.ChannelID, m.TS, old.SourceName, "", observed, [sha256.Size]byte{}, false)
+	}
+	old.ChannelID, old.TS = m.ChannelID, m.TS
+	digest := sha256.Sum256([]byte(eventContent(old.SourceName, old.RawJSON)))
+	return seedCanonicalObservation(ctx, dbtx, old, eventType(old), observed, digest, false)
+}
+
+func seedCanonicalObservation(ctx context.Context, dbtx storedb.DBTX, m Message, kind, observed string, digest [sha256.Size]byte, selected bool) error {
+	latest, err := storedb.New(dbtx).GetLatestMessageEvent(ctx, storedb.GetLatestMessageEventParams{
+		ChannelID: m.ChannelID, Ts: m.TS, SourceName: m.SourceName,
 	})
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("read message event head: %w", err)
+		return err
 	}
-	if err == nil && head == message.RawJSON {
-		return nil
+	if err == nil && (latest.ID != latest.LastID || latest.EventType != kind || sha256.Sum256([]byte(eventContent(m.SourceName, latest.PayloadJson))) != digest) {
+		// Neither conflicting legacy baseline proves the next row is a replay.
+		kind = ""
+	}
+	return saveEventObservation(ctx, dbtx, m.ChannelID, m.TS, m.SourceName, kind, observed, digest, selected)
+}
+
+func repeatedMessageEvent(ctx context.Context, dbtx storedb.DBTX, qtx *storedb.Queries, message Message, digest [sha256.Size]byte) (bool, error) {
+	same := func(head string) bool {
+		return head == message.RawJSON || sha256.Sum256([]byte(eventContent(message.SourceName, head))) == digest
+	}
+	var kind string
+	var saved []byte
+	err := dbtx.QueryRowContext(ctx, `
+select event_type,content_hash from message_event_observations
+where channel_id=? and ts=? and source_name=?`, message.ChannelID, message.TS, message.SourceName).Scan(&kind, &saved)
+	if err == nil {
+		return kind == eventType(message) && bytes.Equal(saved, digest[:]), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	latest, err := qtx.GetLatestMessageEvent(ctx, storedb.GetLatestMessageEventParams{
+		ChannelID: message.ChannelID, Ts: message.TS, SourceName: message.SourceName,
+	})
+	if err == nil {
+		return latest.ID == latest.LastID && latest.EventType == eventType(message) && same(latest.PayloadJson), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("read latest message event: %w", err)
+	}
+	head, err := qtx.GetMessageEventHead(ctx, storedb.GetMessageEventHeadParams{
+		ChannelID: message.ChannelID, Ts: message.TS, EventType: eventType(message), SourceName: message.SourceName,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read message event head: %w", err)
+	}
+	return same(head), nil
+}
+
+// Preserve the latest local observation even when a repeat has no event
+// row. A different source can own messages by the next share merge.
+func saveEventObservation(ctx context.Context, dbtx storedb.DBTX, channel, ts, source, kind, observed string, digest [sha256.Size]byte, local bool) error {
+	_, err := dbtx.ExecContext(ctx, `
+insert into message_event_observations(channel_id,ts,source_name,event_type,observed_at,content_hash)
+select channel_id,ts,?,?,?,? from messages where channel_id=? and ts=?
+on conflict(channel_id,ts,source_name) do update set
+  event_type=excluded.event_type,observed_at=excluded.observed_at,content_hash=excluded.content_hash
+where ? or rtrim(excluded.observed_at,'Z') >= rtrim(message_event_observations.observed_at,'Z')`,
+		source, kind, observed, digest[:], channel, ts, local)
+	return err
+}
+
+func appendMessageEvent(ctx context.Context, dbtx storedb.DBTX, qtx *storedb.Queries, message Message, createdAt string) error {
+	typeName := eventType(message)
+	if slackEventSource(message.SourceName) {
+		digest := sha256.Sum256([]byte(eventContent(message.SourceName, message.RawJSON)))
+		repeat, err := repeatedMessageEvent(ctx, dbtx, qtx, message, digest)
+		if err != nil {
+			return err
+		}
+		if err := saveEventObservation(ctx, dbtx, message.ChannelID, message.TS, message.SourceName, typeName, createdAt, digest, true); err != nil {
+			return err
+		}
+		if repeat {
+			return nil
+		}
+	} else {
+		head, err := qtx.GetMessageEventHead(ctx, storedb.GetMessageEventHeadParams{
+			ChannelID:  message.ChannelID,
+			Ts:         message.TS,
+			EventType:  typeName,
+			SourceName: message.SourceName,
+		})
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read message event head: %w", err)
+		}
+		if err == nil && head == message.RawJSON {
+			return nil
+		}
 	}
 	if err := qtx.InsertMessageEvent(ctx, storedb.InsertMessageEventParams{
 		ChannelID:   message.ChannelID,

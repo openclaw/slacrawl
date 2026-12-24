@@ -374,3 +374,55 @@ func purgeTestTableCount(t *testing.T, dbPath, table string) int64 {
 func purgeTestSlackTS(value time.Time) string {
 	return fmt.Sprintf("%d.%06d", value.UTC().Unix(), value.UTC().Nanosecond()/1000)
 }
+
+func TestPurgeDedupeMessageEvents(t *testing.T) {
+	path, db := purgeFixture(t, "")
+	now := time.Unix(1710000010, 0)
+	seedOldPurgeMessage(t, db, now)
+	st, err := store.Open(db)
+	require.NoError(t, err)
+	_, err = st.DB().Exec(`
+delete from message_events;
+insert into message_events(id,channel_id,ts,source_name,event_type,payload_json,created_at)
+select v.id, m.channel_id, m.ts, v.source, v.kind, v.payload, 'same instant'
+from messages m cross join (
+    select 1 id, 'api-bot' source, 'message' kind, '{"text":"A"}' payload
+    union all select 2,'desktop-indexeddb','message','{"text":"A"}'
+    union all select 3,'api-bot','message','{"text":"A","last_read":"2"}'
+    union all select 4,'api-bot','message','{"text":"B"}'
+    union all select 5,'api-bot','message','{"text":"A"}'
+    union all select 6,'api-bot','message_deleted','{"deleted_ts":"2"}'
+    union all select 7,'api-bot','message','{"text":"A"}'
+    union all select 8,'desktop-indexeddb','message','{"text":"A"}'
+    union all select 9,'api-bot','message','{"text":"A"}'
+) v`)
+	require.NoError(t, err)
+	before, err := st.QueryReadOnly(t.Context(), "select * from messages")
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	flags := []string{"--dedupe-message-events"}
+	require.Zero(t, runPurgeJSON(t, path, now, append(flags, "--workspace", "T2")...).CompactedMessageEvents)
+	preview := runPurgeJSON(t, path, now, flags...)
+	require.True(t, preview.DryRun)
+	require.EqualValues(t, 3, preview.CompactedMessageEvents)
+	require.EqualValues(t, 9, purgeTestTableCount(t, db, "message_events"))
+	executed := runPurgeJSON(t, path, now, append(flags, "--force", "--vacuum", "--workspace", "T1")...)
+	require.False(t, executed.DryRun)
+	require.True(t, executed.Vacuumed)
+	require.EqualValues(t, 3, executed.CompactedMessageEvents)
+	require.Zero(t, runPurgeJSON(t, path, now, flags...).CompactedMessageEvents)
+	st, err = store.OpenReadOnly(db)
+	require.NoError(t, err)
+	defer st.Close()
+	after, err := st.QueryReadOnly(t.Context(), "select * from messages")
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	var ids string
+	require.NoError(t, st.DB().QueryRow("select group_concat(id order by id) from message_events").Scan(&ids))
+	require.Equal(t, "1,2,4,5,6,7", ids)
+	for _, conflict := range [][]string{{"--before", "2026-01-01"}, {"--older-than", "1d"}, {"--keep-message-events", "1"}, {"--keep-media"}} {
+		app := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+		err := app.Run(t.Context(), append([]string{"--config", path, "purge", "--dedupe-message-events", "--force"}, conflict...))
+		require.ErrorContains(t, err, "cannot combine")
+	}
+}
