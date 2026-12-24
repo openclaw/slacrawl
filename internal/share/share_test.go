@@ -1771,3 +1771,149 @@ func TestImportBetweenMatchingObservations(t *testing.T) {
 	require.NoError(t, reader.DB().QueryRow("select count(*) from message_events where source_name='api-bot'").Scan(&count))
 	require.Equal(t, 4, count)
 }
+
+func TestReplayClocksPreserveShareOrdering(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	local := seedStore(t, filepath.Join(dir, "local.db"))
+	remote := seedStore(t, filepath.Join(dir, "remote.db"))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	write := func(s *store.Store, label string, at time.Time) {
+		t.Helper()
+		require.NoError(t, s.UpsertWorkspace(ctx, store.Workspace{ID: "T1", Name: label, RawJSON: "{}", UpdatedAt: at}))
+		require.NoError(t, s.UpsertChannel(ctx, store.Channel{ID: "C1", WorkspaceID: "T1", Name: label, Kind: "public_channel", RawJSON: "{}", UpdatedAt: at}))
+		require.NoError(t, s.UpsertUser(ctx, store.User{ID: "U1", WorkspaceID: "T1", Name: label, RawJSON: "{}", UpdatedAt: at}))
+		require.NoError(t, s.UpsertMessage(ctx, store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, Text: label, RawJSON: store.MarshalRaw(map[string]string{"text": label}), UpdatedAt: at, Files: []store.MessageFile{{FileID: "F1", Name: label, RawJSON: "{}"}}}, []store.Mention{{Type: "user", TargetID: "U1", DisplayText: label}}))
+	}
+	check := func(s *store.Store, label string) {
+		t.Helper()
+		for table, column := range map[string]string{"workspaces": "name", "channels": "name", "users": "name", "messages": "text", "message_files": "name", "message_mentions": "display_text"} {
+			var actual string
+			require.NoError(t, s.DB().QueryRow("select "+column+" from "+table).Scan(&actual))
+			require.Equal(t, label, actual, table)
+		}
+	}
+	write(local, "local", base)
+	write(remote, "older", base.Add(time.Minute))
+	write(local, "local", base.Add(2*time.Minute))
+	// An older identical replay must not let the intervening share win.
+	write(local, "local", base.Add(-time.Minute))
+	_, err := local.DB().Exec(`create trigger reject_identical_head after update on message_event_heads
+ when old.payload_json=new.payload_json begin select raise(abort,'repeated event head'); end`)
+	require.NoError(t, err)
+	_, err = Export(ctx, remote, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, local, opts)
+	require.NoError(t, err)
+	check(local, "local")
+	_, err = Export(ctx, local, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, remote, opts)
+	require.NoError(t, err)
+	check(remote, "local")
+	write(remote, "newer", base.Add(3*time.Minute))
+	_, err = Export(ctx, remote, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, local, opts)
+	require.NoError(t, err)
+	check(local, "newer")
+	var n int
+	require.NoError(t, local.DB().QueryRow("select count(*) from row_observations").Scan(&n))
+	require.Zero(t, n)
+}
+
+func TestRepeatedAbsenceBeatsStaleShareChildren(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	observe := func(s *store.Store, at int, present bool) {
+		t.Helper()
+		msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: "{}", UpdatedAt: base.Add(time.Duration(at) * time.Minute), Files: []store.MessageFile{}}
+		var mentions []store.Mention
+		if present {
+			msg.Files = []store.MessageFile{{FileID: "F1", Name: "file", RawJSON: "{}"}}
+			mentions = []store.Mention{{Type: "user", TargetID: "U1"}}
+		}
+		require.NoError(t, s.UpsertMessage(ctx, msg, mentions))
+	}
+	observe(publisher, 0, true)
+	observe(publisher, 1, false)
+	observe(reader, 2, true)
+	observe(publisher, 3, false)
+	observe(publisher, 0, false)
+	_, err := Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	for _, table := range []string{"message_mentions", "message_files"} {
+		var removed int
+		require.NoError(t, reader.DB().QueryRow("select count(*) from "+table+" where deleted_at is not null").Scan(&removed))
+		require.Equal(t, 1, removed, table)
+	}
+}
+
+func TestImportedParentDeletionProtectsExistingChildTombstones(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	destination := seedStore(t, filepath.Join(dir, "reader.db"))
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	msg := store.Message{WorkspaceID: "T1", ChannelID: "C1", TS: "123.456", SourceName: "api-bot", SourceRank: 2, RawJSON: "{}", UpdatedAt: base, Files: []store.MessageFile{{FileID: "F1", Name: "file", RawJSON: "{}"}}}
+	require.NoError(t, destination.UpsertMessage(ctx, msg, nil))
+	msg.Files = []store.MessageFile{}
+	msg.UpdatedAt = base.Add(time.Minute)
+	require.NoError(t, destination.UpsertMessage(ctx, msg, nil))
+	publish := func() {
+		t.Helper()
+		_, err := Export(ctx, publisher, opts)
+		require.NoError(t, err)
+		_, err = Import(ctx, destination, opts)
+		require.NoError(t, err)
+	}
+	msg.DeletedTS = msg.TS
+	msg.UpdatedAt = base.Add(3 * time.Minute)
+	require.NoError(t, publisher.MarkMessageDeleted(ctx, msg, nil))
+	publish()
+	msg.DeletedTS = ""
+	msg.UpdatedAt = base.Add(4 * time.Minute)
+	msg.Files = []store.MessageFile{{FileID: "F1", Name: "file", RawJSON: "{}", UpdatedAt: base.Add(2 * time.Minute)}}
+	require.NoError(t, publisher.UpsertMessage(ctx, msg, nil))
+	publish()
+	var deleted bool
+	require.NoError(t, destination.DB().QueryRow("select deleted_at is not null from message_files where file_id='F1'").Scan(&deleted))
+	require.True(t, deleted)
+}
+
+func TestRestoreCarriesParentDeletionToOlderChildTombstones(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	reader := seedStore(t, filepath.Join(dir, "reader.db"))
+	publisher := seedStore(t, filepath.Join(dir, "publisher.db"))
+	opts := Options{RepoPath: filepath.Join(dir, "share"), Branch: "main"}
+	// A legacy snapshot can carry a complete child tombstone older than
+	// the parent deletion, with no additional replay clock.
+	_, err := publisher.DB().Exec(`
+ update message_mentions set deleted_at='2030-01-01T00:01:00Z',updated_at='2030-01-01T00:01:00Z',deletion_source='api-bot',deletion_reason='absent_from_authoritative_message_payload';
+ update messages set deleted_ts='123.456',updated_at='2030-01-01T00:03:00Z';`)
+	require.NoError(t, err)
+	_, err = Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Restore(ctx, reader, opts)
+	require.NoError(t, err)
+	_, err = publisher.DB().Exec(`
+ update messages set deleted_ts='',updated_at='2030-01-01T00:04:00Z';
+ update message_mentions set deleted_at=null,deletion_reason=null,deletion_source=null,updated_at='2030-01-01T00:02:00Z';`)
+	require.NoError(t, err)
+	_, err = Export(ctx, publisher, opts)
+	require.NoError(t, err)
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	var absent bool
+	require.NoError(t, reader.DB().QueryRow("select deleted_at is not null from message_mentions where target_id='U1'").Scan(&absent))
+	require.True(t, absent)
+}

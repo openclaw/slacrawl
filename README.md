@@ -245,7 +245,7 @@ slacrawl purge --older-than 90d
 slacrawl purge --older-than 90d --force --vacuum
 ```
 
-Use `slacrawl purge --dedupe-message-events` without a cutoff to preview repeated Slack API and Desktop events. Add `--force --vacuum` after backing up to remove repeats and reclaim space while keeping messages and real changes.
+Use `slacrawl purge --dedupe-message-events` without a cutoff to preview repeated Slack API and Desktop events. Add `--force --vacuum` after backing up to remove repeats and reclaim space while keeping messages and real changes. This also removes repeats caused by Slack regenerating block IDs. The private change journal stays intact.
 
 Threads are retained or removed as a unit based on the parent timestamp. See [Retention purge](docs/retention.md) for workspace scoping, message-event compaction, cached media, and git-backed archive behavior.
 

@@ -173,7 +173,7 @@ select e.channel_id,e.ts,e.source_name,
        case when e.id = (select max(i.id) from message_events i
                         where i.channel_id=e.channel_id and i.ts=e.ts and i.source_name=e.source_name)
             then e.event_type else '' end,
-       e.created_at,e.payload_json,0
+       e.created_at,'',e.payload_json,0
 from message_events e
 where e.id > ? and e.source_name in ('api-bot','api-user','desktop-indexeddb')
   and not exists (select 1 from messages m
@@ -184,7 +184,7 @@ where e.id > ? and e.source_name in ('api-bot','api-user','desktop-indexeddb')
 union all
 select m.channel_id,m.ts,m.source_name,
        case when coalesce(m.edited_ts,'')='' then 'message' else 'message_changed' end,
-       m.updated_at,m.raw_json,1
+       m.updated_at,`+ObservationTimeSQL("messages")+`,m.raw_json,1
 from messages m
 where m.source_name in ('api-bot','api-user','desktop-indexeddb')
   and coalesce(m.deleted_ts,'')=''`, priorID)
@@ -194,14 +194,14 @@ where m.source_name in ('api-bot','api-user','desktop-indexeddb')
 	defer rows.Close()
 	for rows.Next() {
 		var msg Message
-		var observed, kind string
+		var observed, replay, kind string
 		var canonical bool
-		if err := rows.Scan(&msg.ChannelID, &msg.TS, &msg.SourceName, &kind, &observed, &msg.RawJSON, &canonical); err != nil {
+		if err := rows.Scan(&msg.ChannelID, &msg.TS, &msg.SourceName, &kind, &observed, &replay, &msg.RawJSON, &canonical); err != nil {
 			return err
 		}
 		digest := sha256.Sum256([]byte(eventContent(msg.SourceName, msg.RawJSON)))
 		if canonical {
-			err = seedCanonicalObservation(ctx, tx, msg, kind, observed, digest, true)
+			err = seedCanonicalObservation(ctx, tx, msg, kind, LatestDBTime(observed, replay), digest, true)
 		} else {
 			// An imported change can fall between two observations that
 			// looked identical locally. Preserve the later observation time

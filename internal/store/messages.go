@@ -89,27 +89,50 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 		return false, err
 	}
 	params := messageParams(message)
-	var rows int64
-	var err error
-	if preserveHigherPriority {
-		rows, err = qtx.UpsertMessageByPriority(ctx, storedb.UpsertMessageByPriorityParams(params))
-	} else {
-		rows, err = qtx.UpsertMessage(ctx, params)
-	}
-	if err != nil {
+	// The caller holds BEGIN IMMEDIATE. Compare the row that would actually
+	// win, including priority and every projected field, before firing triggers.
+	old, err := qtx.GetStoredMessage(ctx, storedb.GetStoredMessageParams{ChannelID: message.ChannelID, Ts: message.TS})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if rows == 0 {
-		if err := rejectMessageWorkspaceCollision(ctx, qtx, message); err != nil {
-			return false, err
+	changed := true
+	if err == nil {
+		if old.WorkspaceID != message.WorkspaceID {
+			return false, &WorkspaceCollisionError{Entity: "message", ID: key, ExistingWorkspaceID: old.WorkspaceID, WorkspaceID: message.WorkspaceID}
 		}
-		if preserveHigherPriority {
+		if preserveHigherPriority && params.SourceRank > old.SourceRank {
 			return false, nil
 		}
-		return false, fmt.Errorf("message %q upsert affected no rows", key)
+		candidate := params
+		candidate.UpdatedAt = old.UpdatedAt
+		if candidate.SourceRank > old.SourceRank {
+			candidate.SourceRank, candidate.SourceName, candidate.RawJson = old.SourceRank, old.SourceName, old.RawJson
+		} else if candidate.SourceName == old.SourceName && candidate.RawJson != old.RawJson && eventContent(old.SourceName, candidate.RawJson) == eventContent(old.SourceName, old.RawJson) {
+			candidate.RawJson = old.RawJson
+		}
+		changed = candidate != storedb.UpsertMessageParams(old)
+	}
+	if changed {
+		rows, err := qtx.UpsertMessage(ctx, params)
+		if err != nil {
+			return false, err
+		}
+		if rows == 0 {
+			return false, fmt.Errorf("message %q upsert affected no rows", key)
+		}
+	} else {
+		if err := recordReplay(ctx, dbtx, "messages", params.UpdatedAt, message.ChannelID, message.TS); err != nil {
+			return false, err
+		}
+		// Upgraded archives can still lack the head normally seeded by the
+		// before-update trigger. Never replace an existing source's head here.
+		if _, err := dbtx.ExecContext(ctx, `insert into message_event_heads(channel_id,ts,event_type,source_name,payload_json)
+values(?,?,?,?,?) on conflict do nothing`, old.ChannelID, old.Ts, eventType(message), old.SourceName, old.RawJson); err != nil {
+			return false, err
+		}
 	}
 
-	if err := replaceMessageMentions(ctx, qtx, message, mentions); err != nil {
+	if err := replaceMessageMentions(ctx, dbtx, qtx, message, mentions); err != nil {
 		return false, err
 	}
 
@@ -147,8 +170,15 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 				file.FetchError = media.FetchError
 			}
 			message.Files[i] = file
-			if err := qtx.InsertMessageFile(ctx, insertMessageFileParams(file)); err != nil {
+			params := insertMessageFileParams(file)
+			rows, err := qtx.InsertMessageFile(ctx, params)
+			if err != nil {
 				return false, err
+			}
+			if rows == 0 {
+				if err := recordReplay(ctx, dbtx, "message_files", params.UpdatedAt, file.ChannelID, file.TS, file.FileID); err != nil {
+					return false, err
+				}
 			}
 		}
 		filesForSearch = message.Files
@@ -165,6 +195,9 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 		return false, err
 	}
 
+	if err := recordAbsentChildren(ctx, dbtx, message, message.Files != nil || message.DeletedTS != ""); err != nil {
+		return false, err
+	}
 	if err := appendMessageEvent(ctx, dbtx, qtx, message, formatDBTime(message.UpdatedAt)); err != nil {
 		return false, err
 	}
@@ -173,6 +206,13 @@ func upsertMessageInTransaction(ctx context.Context, dbtx storedb.DBTX, qtx *sto
 }
 
 func writeMessageFTS(ctx context.Context, writer storedb.DBTX, channelID, ts, content string) error {
+	var same bool
+	if err := writer.QueryRowContext(ctx, `select exists (
+ select 1 from messages m join message_fts f on f.rowid=m.rowid
+ where m.channel_id=? and m.ts=? and f.message_key=m.channel_id||'|'||m.ts and f.content=?
+)`, channelID, ts, content).Scan(&same); err != nil || same {
+		return err
+	}
 	result, err := writer.ExecContext(ctx, upsertMessageFTSRowSQL, content, channelID, ts)
 	if err != nil {
 		return err
@@ -278,7 +318,7 @@ func (s *Store) markMessageDeleted(ctx context.Context, message Message, mention
 	}
 	updatedAt := formatDBTime(message.UpdatedAt)
 	rows, err := qtx.MarkMessageDeleted(ctx, storedb.MarkMessageDeletedParams{
-		DeletedTs:   dbText(message.DeletedTS),
+		Deletion:    dbText(message.DeletedTS),
 		UpdatedAt:   updatedAt,
 		ChannelID:   message.ChannelID,
 		Ts:          message.TS,
@@ -289,7 +329,19 @@ func (s *Store) markMessageDeleted(ctx context.Context, message Message, mention
 	}
 	searchMessage := message
 	searchMessage.Files = nil
-	missing := rows == 0
+	missing := false
+	if rows == 0 {
+		_, err := qtx.GetMessageWorkspace(ctx, storedb.GetMessageWorkspaceParams{ChannelID: message.ChannelID, Ts: message.TS})
+		missing = errors.Is(err, sql.ErrNoRows)
+		if err != nil && !missing {
+			return false, err
+		}
+		if !missing {
+			if err := recordReplay(ctx, dbtx, "messages", updatedAt, message.ChannelID, message.TS); err != nil {
+				return false, err
+			}
+		}
+	}
 	if missing {
 		inserted, err := qtx.UpsertMessage(ctx, messageParams(message))
 		if err != nil {
@@ -312,22 +364,25 @@ func (s *Store) markMessageDeleted(ctx context.Context, message Message, mention
 		return false, err
 	}
 	if missing {
-		if err := replaceMessageMentions(ctx, qtx, message, mentions); err != nil {
+		if err := replaceMessageMentions(ctx, dbtx, qtx, message, mentions); err != nil {
 			return false, err
 		}
 	}
 	if _, err := dbtx.ExecContext(ctx, `
 update message_files
 set deleted_at = ?, deletion_source = ?, deletion_reason = 'parent_message_deleted', updated_at = ?
-where channel_id = ? and ts = ?
+where channel_id = ? and ts = ? and deleted_at is null
 `, updatedAt, message.SourceName, updatedAt, message.ChannelID, message.TS); err != nil {
 		return false, err
 	}
 	if _, err := dbtx.ExecContext(ctx, `
 update message_mentions
 set deleted_at = ?, deletion_source = ?, deletion_reason = 'parent_message_deleted', updated_at = ?
-where channel_id = ? and ts = ?
+where channel_id = ? and ts = ? and deleted_at is null
 `, updatedAt, message.SourceName, updatedAt, message.ChannelID, message.TS); err != nil {
+		return false, err
+	}
+	if err := recordAbsentChildren(ctx, dbtx, message, true); err != nil {
 		return false, err
 	}
 	if err := appendMessageEvent(ctx, dbtx, qtx, message, updatedAt); err != nil {
@@ -343,14 +398,14 @@ where channel_id = ? and ts = ?
 }
 
 func messageDeleteWins(ctx context.Context, dbtx storedb.DBTX, message Message) (bool, error) {
-	var workspaceID, updatedAt string
+	var workspaceID, updatedAt, replay string
 	var sourceRank int64
 	var deletedTS sql.NullString
 	err := dbtx.QueryRowContext(ctx, `
-select workspace_id, updated_at, source_rank, deleted_ts
+select workspace_id,updated_at, `+ObservationTimeSQL("messages")+`, source_rank, deleted_ts
 from messages
 where channel_id = ? and ts = ?
-`, message.ChannelID, message.TS).Scan(&workspaceID, &updatedAt, &sourceRank, &deletedTS)
+`, message.ChannelID, message.TS).Scan(&workspaceID, &updatedAt, &replay, &sourceRank, &deletedTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -361,7 +416,7 @@ where channel_id = ? and ts = ?
 		return false, &WorkspaceCollisionError{Entity: "message", ID: messageKey(message.ChannelID, message.TS), ExistingWorkspaceID: workspaceID, WorkspaceID: message.WorkspaceID}
 	}
 	incomingUpdatedAt := formatDBTime(message.UpdatedAt)
-	comparison := CompareDBTimes(incomingUpdatedAt, updatedAt)
+	comparison := CompareDBTimes(incomingUpdatedAt, LatestDBTime(updatedAt, replay))
 	if comparison != 0 {
 		return comparison > 0, nil
 	}
@@ -443,32 +498,45 @@ func rejectWorkspaceCollision(ctx context.Context, workspaceID, entity, id strin
 	return nil
 }
 
-func replaceMessageMentions(ctx context.Context, qtx *storedb.Queries, message Message, mentions []Mention) error {
-	if err := qtx.TombstoneMessageMentions(ctx, storedb.TombstoneMessageMentionsParams{
-		DeletedAt:      dbText(formatDBTime(message.UpdatedAt)),
-		DeletionSource: dbText(message.SourceName),
-		UpdatedAt:      formatDBTime(message.UpdatedAt),
-		ChannelID:      message.ChannelID,
-		Ts:             message.TS,
-	}); err != nil {
+func replaceMessageMentions(ctx context.Context, dbtx storedb.DBTX, qtx *storedb.Queries, message Message, mentions []Mention) error {
+	active, err := qtx.ActiveMessageMentions(ctx, storedb.ActiveMessageMentionsParams{ChannelID: message.ChannelID, Ts: message.TS})
+	if err != nil {
 		return err
 	}
-	seenMentions := map[string]struct{}{}
-	for _, mention := range mentions {
-		key := mention.Type + "|" + mention.TargetID + "|" + mention.DisplayText
-		if _, ok := seenMentions[key]; ok {
+	// Use the actual mention primary key. If several labels describe the
+	// same target, only the final label needs to be written.
+	incoming := make(map[storedb.ActiveMessageMentionsRow]string, len(mentions))
+	for _, m := range mentions {
+		incoming[storedb.ActiveMessageMentionsRow{MentionType: m.Type, TargetID: m.TargetID}] = m.DisplayText
+	}
+	now := formatDBTime(message.UpdatedAt)
+	for _, m := range active {
+		if _, ok := incoming[m]; ok {
 			continue
 		}
-		seenMentions[key] = struct{}{}
-		if err := qtx.UpsertMessageMention(ctx, storedb.UpsertMessageMentionParams{
-			ChannelID:   message.ChannelID,
-			Ts:          message.TS,
-			MentionType: mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: dbText(mention.DisplayText),
-			UpdatedAt:   formatDBTime(message.UpdatedAt),
+		if err := qtx.TombstoneMessageMention(ctx, storedb.TombstoneMessageMentionParams{
+			DeletedAt: dbText(now), DeletionSource: dbText(message.SourceName), UpdatedAt: now, ChannelID: message.ChannelID, Ts: message.TS, MentionType: m.MentionType, TargetID: m.TargetID,
 		}); err != nil {
 			return err
+		}
+	}
+	for _, m := range mentions {
+		key := storedb.ActiveMessageMentionsRow{MentionType: m.Type, TargetID: m.TargetID}
+		label, ok := incoming[key]
+		if !ok {
+			continue
+		}
+		delete(incoming, key)
+		rows, err := qtx.UpsertMessageMention(ctx, storedb.UpsertMessageMentionParams{
+			ChannelID: message.ChannelID, Ts: message.TS, MentionType: m.Type, TargetID: m.TargetID, DisplayText: dbText(label), UpdatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			if err := recordReplay(ctx, dbtx, "message_mentions", now, message.ChannelID, message.TS, m.Type, m.TargetID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -479,7 +547,7 @@ func tombstoneMissingMessageFiles(ctx context.Context, dbtx storedb.DBTX, messag
 	for _, file := range files {
 		active[file.FileID] = struct{}{}
 	}
-	rows, err := dbtx.QueryContext(ctx, `select file_id from message_files where channel_id = ? and ts = ?`, message.ChannelID, message.TS)
+	rows, err := dbtx.QueryContext(ctx, `select file_id from message_files where channel_id = ? and ts = ? and deleted_at is null`, message.ChannelID, message.TS)
 	if err != nil {
 		return err
 	}
@@ -662,7 +730,25 @@ func repeatedMessageEvent(ctx context.Context, dbtx storedb.DBTX, qtx *storedb.Q
 select event_type,content_hash from message_event_observations
 where channel_id=? and ts=? and source_name=?`, message.ChannelID, message.TS, message.SourceName).Scan(&kind, &saved)
 	if err == nil {
-		return kind == eventType(message) && bytes.Equal(saved, digest[:]), nil
+		if kind != eventType(message) {
+			return false, nil
+		}
+		if bytes.Equal(saved, digest[:]) {
+			return true, nil
+		}
+		// A pre-upgrade observation included generated block IDs. Trust a
+		// matching head only if it also proves the exact previous digest.
+		head, err := qtx.GetMessageEventHead(ctx, storedb.GetMessageEventHeadParams{
+			ChannelID: message.ChannelID, Ts: message.TS, EventType: kind, SourceName: message.SourceName,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		legacy := sha256.Sum256([]byte(normalizedEventContent(message.SourceName, head, false)))
+		return bytes.Equal(saved, legacy[:]) && same(head), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -696,7 +782,8 @@ insert into message_event_observations(channel_id,ts,source_name,event_type,obse
 select channel_id,ts,?,?,?,? from messages where channel_id=? and ts=?
 on conflict(channel_id,ts,source_name) do update set
   event_type=excluded.event_type,observed_at=excluded.observed_at,content_hash=excluded.content_hash
-where ? or rtrim(excluded.observed_at,'Z') >= rtrim(message_event_observations.observed_at,'Z')`,
+where (? or rtrim(excluded.observed_at,'Z') >= rtrim(message_event_observations.observed_at,'Z'))
+ and (event_type,observed_at,content_hash) is not (excluded.event_type,excluded.observed_at,excluded.content_hash)`,
 		source, kind, observed, digest[:], channel, ts, local)
 	return err
 }

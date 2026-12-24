@@ -39,4 +39,10 @@ func TestDesktopMessageEventReplay(t *testing.T) {
 	var kind string
 	require.NoError(t, st.DB().QueryRow("select event_type from message_events order by id desc limit 1").Scan(&kind))
 	require.Equal(t, "message_deleted", kind)
+	for range 2 {
+		write(`"text":"thread","reply_count":1,"latest_reply":"1710000061.000001"`, 5)
+	}
+	write(`"text":"thread","reply_count":2,"latest_reply":"1710000061.000001"`, 6)
+	write(`"text":"thread","reply_count":2,"latest_reply":"1710000062.000001"`, 7)
+
 }

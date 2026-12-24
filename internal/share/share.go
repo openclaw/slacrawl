@@ -303,6 +303,9 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	if err := store.BackfillDeletedSubordinates(ctx, tx); err != nil {
 		return Manifest{}, err
 	}
+	if err := store.ObserveDeletedParents(ctx, tx); err != nil {
+		return Manifest{}, err
+	}
 	if err := rebuildMessageEventHeads(ctx, tx, priorID); err != nil {
 		return Manifest{}, err
 	}
@@ -374,7 +377,8 @@ select channel_id, ts,
 from messages
 where true
 on conflict(channel_id, ts, event_type, source_name) do update set
-  payload_json = excluded.payload_json;
+  payload_json = excluded.payload_json
+where message_event_heads.payload_json is not excluded.payload_json;
 `); err != nil {
 		return fmt.Errorf("rebuild message event heads: %w", err)
 	}

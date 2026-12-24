@@ -15,6 +15,10 @@ func slackEventSource(source string) bool {
 // A comparison key, not an event ID. IDs must distinguish A -> B -> A on
 // share merge. Leave both archived payloads and the latest message intact.
 func eventContent(source, payload string) string {
+	return normalizedEventContent(source, payload, true)
+}
+
+func normalizedEventContent(source, payload string, ignoreBlockIDs bool) string {
 	if !slackEventSource(source) {
 		return payload
 	}
@@ -27,6 +31,9 @@ func eventContent(source, payload string) string {
 	decoder.UseNumber()
 	if decoder.Decode(&message) != nil || message == nil {
 		return payload
+	}
+	if ignoreBlockIDs {
+		stripBlockIDs(message, false)
 	}
 	for _, key := range []string{"last_read", "unread_count", "subscribed"} {
 		delete(message, key)
@@ -60,6 +67,37 @@ func eventContent(source, payload string) string {
 		return payload
 	}
 	return string(normalized)
+}
+
+// Slack assigns fresh IDs to anonymous blocks on each response. Do not
+// discard identifiers in application metadata or change the archived JSON.
+func stripBlockIDs(value any, inBlock bool) {
+	switch item := value.(type) {
+	case []any:
+		for _, child := range item {
+			stripBlockIDs(child, inBlock)
+		}
+	case map[string]any:
+		if inBlock {
+			if _, ok := item["block_id"].(string); ok {
+				delete(item, "block_id")
+			}
+		}
+		for key, child := range item {
+			switch key {
+			case "blocks", "attachments":
+				stripBlockIDs(child, true)
+			case "message", "previous_message", "root":
+				stripBlockIDs(child, false)
+			case "metadata", "event_payload":
+				continue
+			default:
+				if inBlock {
+					stripBlockIDs(child, true)
+				}
+			}
+		}
+	}
 }
 
 func sortEventSet(fields map[string]any, key string) {

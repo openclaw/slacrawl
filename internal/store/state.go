@@ -12,6 +12,14 @@ import (
 	"github.com/openclaw/slacrawl/internal/store/storedb"
 )
 
+// RecordDesktopSync keeps the last successful pass visible to status even
+// when none of the desktop summaries or read markers changed.
+func (s *Store) RecordDesktopSync(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `insert into desktop_sync_time(singleton, observed_at) values(1,?)
+ on conflict(singleton) do update set observed_at=excluded.observed_at`, formatDBTime(time.Now().UTC()))
+	return err
+}
+
 func (s *Store) SetSyncState(ctx context.Context, source, entityType, entityID, value string) error {
 	return s.q.SetSyncState(ctx, storedb.SetSyncStateParams{
 		SourceName: source,

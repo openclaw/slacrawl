@@ -143,7 +143,11 @@ func TestAPIThreadCoveragePublicationIsAtomic(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := openBatchTestStore(t)
-			seedAPIThreadCoverageMarker(t, st, "full")
+			initial := "full"
+			if mode == "clear" {
+				initial = "partial"
+			}
+			seedAPIThreadCoverageMarker(t, st, initial)
 			require.NoError(t, st.SetSyncState(ctx, "api-user", "thread_skip", "T1|legacy", "local"))
 			publication := APIThreadCoveragePublication{FullEligible: true, CleanupWorkspaceID: "T1"}
 			switch mode {

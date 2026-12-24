@@ -51,15 +51,25 @@ the command. Vacuum runs separately after commit.
 
 The comparison used here and during sync ignores JSON object key order,
 reaction and reactor order, reply-user order, thread read and subscription
-state, and recognized signature parameters on Slack file URLs. Changes
-to text, edit metadata, attachment content, reaction counts or members
-still produce events. Unrecognized sources are outside this cleanup.
-The latest message can still refresh its raw metadata on sync. A local
+state, and recognized signature parameters on Slack file URLs. Slack can
+assign a fresh `block_id` on every fetch. The comparison ignores that field
+in blocks, including nested blocks and attachments. This also applies to
+author-supplied block IDs. Interactive action IDs still count. Changes to text, edit
+metadata, actions, attachments, reaction counts or members, `latest_reply`
+and `reply_count` still produce events. Unrecognized sources are outside
+this cleanup. Sync keeps the original raw bytes for an unchanged message.
+A local
 digest and observation time per source keep an older imported snapshot
 from replacing the last comparison point after cleanup. These are private
 to the local database and excluded from published snapshots. If legacy
 history conflicts with the current message or has ambiguous order, the
 next sync can record one fresh observation before suppressing repeats.
+
+This command leaves the private `native_changes` journal intact. Vacuum
+records the start and end of its search-index rebuild. Never delete journal
+entries manually. A reader needs its exact cursor anchor and an unbroken
+sequence of changes. New syncs skip unchanged archive rows. History attempts,
+workspace success markers and pending thread jobs still record progress.
 
 Merge outstanding history before cleanup. A later merge cannot reconstruct
 an observation removed as redundant if it brings a previously unseen

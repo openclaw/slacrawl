@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Sync: skip repeated API and Desktop events, track Desktop reactions and deletions, and preview old repeats with `purge --dedupe-message-events`. Thanks to the archive operator who reported the growth.
+- Sync: keep databases and shares smaller by skipping unchanged rows and generated Slack block IDs while tracking Desktop reactions and deletions. Clean old events with `slacrawl purge --dedupe-message-events --force --vacuum`. Thanks to the archive operator who reported the growth.
 
 - Desktop: detect Windows installer and Microsoft Store Slack cache directories when the path is blank in source builds. Thanks @vkehfdl1 (#299).
 

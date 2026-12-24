@@ -39,13 +39,14 @@ func shouldMergeSnapshotRow(ctx context.Context, tx *sql.Tx, table string, row m
 			return false, err
 		}
 	}
+	version := "updated_at," + store.ObservationTimeSQL(table)
 	switch table {
 	case "workspaces":
-		key = mergeKey{query: `select updated_at, 0 from workspaces where id = ?`, args: []any{importValue(row["id"])}}
+		key = mergeKey{query: `select ` + version + `, 0 from workspaces where id = ?`, args: []any{importValue(row["id"])}}
 	case "channels":
-		key = mergeKey{query: `select updated_at, is_archived from channels where id = ?`, args: []any{importValue(row["id"])}, tombstone: "is_archived"}
+		key = mergeKey{query: `select ` + version + `, is_archived from channels where id = ?`, args: []any{importValue(row["id"])}, tombstone: "is_archived"}
 	case "users":
-		key = mergeKey{query: `select updated_at, is_deleted from users where id = ?`, args: []any{importValue(row["id"])}, tombstone: "is_deleted"}
+		key = mergeKey{query: `select ` + version + `, is_deleted from users where id = ?`, args: []any{importValue(row["id"])}, tombstone: "is_deleted"}
 	case "messages":
 		allowed, err := store.MessageAllowedByRetention(ctx, tx, store.Message{
 			WorkspaceID: snapshotStringValue(row["workspace_id"]),
@@ -61,17 +62,17 @@ func shouldMergeSnapshotRow(ctx context.Context, tx *sql.Tx, table string, row m
 			state.retentionRejectedMessages[messageKey] = struct{}{}
 			return false, nil
 		}
-		key = mergeKey{query: `select updated_at, trim(coalesce(deleted_ts, '')) <> '' from messages where channel_id = ? and ts = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"])}, tombstone: "deleted_ts"}
+		key = mergeKey{query: `select ` + version + `, trim(coalesce(deleted_ts, '')) <> '' from messages where channel_id = ? and ts = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"])}, tombstone: "deleted_ts"}
 	case "message_files":
-		key = mergeKey{query: `select updated_at, deleted_at is not null from message_files where channel_id = ? and ts = ? and file_id = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"]), importValue(row["file_id"])}, tombstone: "deleted_at"}
+		key = mergeKey{query: `select ` + version + `, deleted_at is not null from message_files where channel_id = ? and ts = ? and file_id = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"]), importValue(row["file_id"])}, tombstone: "deleted_at"}
 	case "message_mentions":
-		key = mergeKey{query: `select updated_at, deleted_at is not null from message_mentions where channel_id = ? and ts = ? and mention_type = ? and target_id = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"]), importValue(row["mention_type"]), importValue(row["target_id"])}, tombstone: "deleted_at"}
+		key = mergeKey{query: `select ` + version + `, deleted_at is not null from message_mentions where channel_id = ? and ts = ? and mention_type = ? and target_id = ?`, args: []any{importValue(row["channel_id"]), importValue(row["ts"]), importValue(row["mention_type"]), importValue(row["target_id"])}, tombstone: "deleted_at"}
 	default:
 		return true, nil
 	}
-	var localUpdated string
+	var localUpdated, replay string
 	var localTombstone bool
-	err := tx.QueryRowContext(ctx, key.query, key.args...).Scan(&localUpdated, &localTombstone)
+	err := tx.QueryRowContext(ctx, key.query, key.args...).Scan(&localUpdated, &replay, &localTombstone)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -79,7 +80,7 @@ func shouldMergeSnapshotRow(ctx context.Context, tx *sql.Tx, table string, row m
 		return false, fmt.Errorf("read existing %s merge version: %w", table, err)
 	}
 	incomingUpdated := snapshotStringValue(row["updated_at"])
-	comparison := store.CompareDBTimes(incomingUpdated, localUpdated)
+	comparison := store.CompareDBTimes(incomingUpdated, store.LatestDBTime(localUpdated, replay))
 	if comparison != 0 {
 		apply := comparison > 0
 		if table == "messages" && !apply {
@@ -162,13 +163,13 @@ func messageSnapshotKey(row map[string]any) string {
 func subordinateAllowedByParent(ctx context.Context, tx *sql.Tx, row map[string]any) (bool, error) {
 	channelID := snapshotStringValue(row["channel_id"])
 	ts := snapshotStringValue(row["ts"])
-	var parentUpdated string
+	var parentUpdated, replay string
 	var parentDeleted bool
 	err := tx.QueryRowContext(ctx, `
-select updated_at, trim(coalesce(deleted_ts, '')) <> ''
+select updated_at,`+store.ObservationTimeSQL("messages")+`, trim(coalesce(deleted_ts, '')) <> ''
 from messages
 where channel_id = ? and ts = ?
-`, channelID, ts).Scan(&parentUpdated, &parentDeleted)
+`, channelID, ts).Scan(&parentUpdated, &replay, &parentDeleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -178,7 +179,7 @@ where channel_id = ? and ts = ?
 	if !parentDeleted {
 		return true, nil
 	}
-	comparison := store.CompareDBTimes(snapshotStringValue(row["updated_at"]), parentUpdated)
+	comparison := store.CompareDBTimes(snapshotStringValue(row["updated_at"]), store.LatestDBTime(parentUpdated, replay))
 	return comparison > 0 || (comparison == 0 && snapshotTombstoneValue(row["deleted_at"])), nil
 }
 
