@@ -19,6 +19,58 @@ slacrawl purge --before 2026-01-01T12:00:00Z
 Dates without a time use midnight UTC. Relative durations accept Go duration
 syntax such as `2160h` plus the `Nd` day shorthand.
 
+## Remove repeated events without purging messages
+
+Use this separate mode on an existing schema 9 local archive to preview the number
+of redundant Slack API and Desktop IndexedDB observations. Omit
+`--workspace` for the whole archive.
+
+```bash
+slacrawl --json purge --dedupe-message-events
+slacrawl purge --dedupe-message-events --workspace T01234567
+```
+
+Stop writers, take a consistent SQLite backup and review
+`compacted_message_events`. Apply the same selection with `--force`.
+Include `--vacuum` to return unused pages to the filesystem. Allow up to
+twice the archive size in free space and stop other readers for vacuum.
+
+```bash
+slacrawl purge --dedupe-message-events --force --vacuum
+```
+
+This mode takes no cutoff, media flags or event limit. It scans in insertion
+order and keeps the first event in each run of equivalent snapshots for
+a channel, timestamp and source. A different event type or content starts
+a new run, so an edit that reverts survives. If observation times go
+backwards, for example after a share merge, cleanup skips that entire
+message and source. The retained IDs, payloads and
+timestamps stay intact. Messages, retention floors and cached files are
+never purged. Deletion commits in one transaction. If interrupted, rerun
+the command. Vacuum runs separately after commit.
+
+The comparison used here and during sync ignores JSON object key order,
+reaction and reactor order, reply-user order, thread read and subscription
+state, and recognized signature parameters on Slack file URLs. Changes
+to text, edit metadata, attachment content, reaction counts or members
+still produce events. Unrecognized sources are outside this cleanup.
+The latest message can still refresh its raw metadata on sync. A local
+digest and observation time per source keep an older imported snapshot
+from replacing the last comparison point after cleanup. These are private
+to the local database and excluded from published snapshots. If legacy
+history conflicts with the current message or has ambiguous order, the
+next sync can record one fresh observation before suppressing repeats.
+
+Merge outstanding history before cleanup. A later merge cannot reconstruct
+an observation removed as redundant if it brings a previously unseen
+change between two identical observations. Retain the backup for that case.
+
+Clean the publisher before its next snapshot. A new subscriber gets the
+smaller history. Existing readers can run the same cleanup locally after
+updating. A normal merge preserves their extra rows. Use `update --restore`
+only if replacing local-only data is intended. Earlier Git commits keep
+their original snapshots.
+
 ## Safety
 
 By default, purge reports affected messages, related rows and unreferenced
@@ -43,7 +95,7 @@ slacrawl purge --workspace T01234567 --older-than 90d --force
 
 Retained messages can also accumulate historical snapshots. Add
 `--keep-message-events N` to preview keeping only the newest `N` events for
-each message, event type, and source.
+each message, event type, and source in local insertion order.
 
 ```bash
 slacrawl --json purge --older-than 90d --keep-message-events 5

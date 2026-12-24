@@ -346,6 +346,8 @@ slacrawl purge --workspace T01234567 --before 2026-01-01
 slacrawl purge --older-than 90d --force --vacuum
 ```
 
+Use `slacrawl purge --dedupe-message-events` on its own for an event-only preview. Add `--force` to remove consecutive repeats and optionally `--vacuum` to reclaim disk space.
+
 See [Retention purge](retention.md) for thread behavior, event compaction, cached media, and restore semantics.
 
 ## Git snapshots

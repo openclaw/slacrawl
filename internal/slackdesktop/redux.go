@@ -103,6 +103,7 @@ type ReduxMessage struct {
 	Text         string       `json:"text"`
 	Blocks       any          `json:"blocks,omitempty"`
 	Attachments  any          `json:"attachments,omitempty"`
+	Reactions    any          `json:"reactions,omitempty"`
 	ReplyCount   int          `json:"reply_count"`
 	LatestReply  string       `json:"latest_reply"`
 	Hidden       bool         `json:"hidden"`
@@ -241,6 +242,7 @@ func ingestPreparedReduxStates(ctx context.Context, st *store.Store, states []pr
 					ReplyCount:     message.ReplyCount,
 					LatestReply:    message.LatestReply,
 					EditedTS:       editedTS(message),
+					DeletedTS:      reduxDeletedTS(message),
 					SourceRank:     3,
 					SourceName:     indexedDBSourceName,
 					RawJSON:        store.MarshalRaw(message),
@@ -605,6 +607,13 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func reduxDeletedTS(message ReduxMessage) string {
+	if message.Hidden && message.Subtype == "tombstone" {
+		return message.TS
+	}
+	return ""
+}
+
 func normalizeReduxMessage(message ReduxMessage) string {
 	msg := slack.Message{Msg: slack.Msg{
 		Text:            message.Text,
@@ -612,9 +621,7 @@ func normalizeReduxMessage(message ReduxMessage) string {
 		ThreadTimestamp: message.ThreadTS,
 		SubType:         message.Subtype,
 	}}
-	if message.Hidden && message.Subtype == "tombstone" {
-		msg.DeletedTimestamp = message.TS
-	}
+	msg.DeletedTimestamp = reduxDeletedTS(message)
 	if message.Blocks == nil && message.Attachments == nil {
 		return search.NormalizeMessage(msg)
 	}

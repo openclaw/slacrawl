@@ -19,6 +19,32 @@ const (
 	searchIndexMaintenanceEntityID   = "rowid_rebuild_pending"
 )
 
+const messageEventObservations = `
+create table if not exists message_event_observations (
+  channel_id text not null,
+  ts text not null,
+  source_name text not null,
+  event_type text not null,
+  observed_at text not null,
+  content_hash blob not null,
+  primary key (channel_id, ts, source_name),
+  foreign key (channel_id, ts) references messages(channel_id, ts) on delete cascade
+) without rowid;
+`
+
+const messageEventLookupSchema = messageEventObservations + `
+create trigger if not exists invalidate_older_message_observation
+after insert on message_events
+begin
+  delete from message_event_observations
+  where channel_id = new.channel_id and ts = new.ts and source_name = new.source_name
+    and rtrim(observed_at, 'Z') < rtrim(new.created_at, 'Z');
+end;
+
+create index if not exists idx_message_events_observed
+on message_events(channel_id, ts, source_name, rtrim(created_at, 'Z') desc, id desc);
+`
+
 const messageEventHeadsTableSchema = `
 create table if not exists message_event_heads (
   channel_id text not null,
@@ -177,7 +203,7 @@ create unique index if not exists idx_message_events_identity
 on message_events(event_key);
 create index if not exists idx_message_events_channel_ts
 on message_events(channel_id, ts);
-` + messageEventHeadsSchema + `
+` + messageEventLookupSchema + messageEventHeadsSchema + `
 create table if not exists sync_state (
   source_name text not null,
   entity_type text not null,
@@ -404,6 +430,9 @@ func migrateSchema(db *sql.DB, currentVersion int) error {
 	}
 	if currentVersion != schemaVersion {
 		return fmt.Errorf("no migration path from sqlite schema version %d to %d", currentVersion, schemaVersion)
+	}
+	if _, err := tx.Exec(messageEventLookupSchema); err != nil {
+		return fmt.Errorf("index message observations: %w", err)
 	}
 	if err := validateCurrentSchema(tx); err != nil {
 		return err

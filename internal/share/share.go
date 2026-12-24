@@ -277,6 +277,10 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 			}
 		}
 	}
+	var priorID int64
+	if err := tx.QueryRowContext(ctx, "select coalesce(max(id),0) from message_events").Scan(&priorID); err != nil {
+		return Manifest{}, err
+	}
 	mergeState := &mergeImportState{
 		rejectedMessages:          map[string]struct{}{},
 		retentionRejectedMessages: map[string]struct{}{},
@@ -299,7 +303,7 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	if err := store.BackfillDeletedSubordinates(ctx, tx); err != nil {
 		return Manifest{}, err
 	}
-	if err := rebuildMessageEventHeads(ctx, tx); err != nil {
+	if err := rebuildMessageEventHeads(ctx, tx, priorID); err != nil {
 		return Manifest{}, err
 	}
 	var mediaManifest *MediaManifest
@@ -341,7 +345,7 @@ func importLocked(ctx context.Context, s *store.Store, opts Options, restore boo
 	return manifest, nil
 }
 
-func rebuildMessageEventHeads(ctx context.Context, tx *sql.Tx) error {
+func rebuildMessageEventHeads(ctx context.Context, tx *sql.Tx, priorID int64) error {
 	if _, err := tx.ExecContext(ctx, `
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
 select e.channel_id, e.ts, e.event_type, e.source_name, e.payload_json
@@ -374,7 +378,7 @@ on conflict(channel_id, ts, event_type, source_name) do update set
 `); err != nil {
 		return fmt.Errorf("rebuild message event heads: %w", err)
 	}
-	return nil
+	return store.SeedMessageObservations(ctx, tx, priorID)
 }
 
 func validateManifest(ctx context.Context, db *sql.DB, repoPath string, manifest Manifest) error {

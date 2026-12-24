@@ -44,17 +44,26 @@ func (a *command) runPurge(ctx context.Context) error {
 	force := fs.Bool("force", false, "execute deletion instead of previewing")
 	keepMedia := fs.Bool("keep-media", false, "retain unreferenced cached media files")
 	keepMessageEvents := fs.Int("keep-message-events", 0, "keep newest message events per source and type")
+	dedupe := fs.Bool("dedupe-message-events", false, "remove repeated events only, without a message cutoff")
 	vacuum := fs.Bool("vacuum", false, "compact the SQLite database after deletion")
 	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if (*before == "") == (*olderThan == "") {
-		return errors.New("exactly one of --before or --older-than is required")
 	}
 	if *vacuum && !*force {
 		return errors.New("--vacuum requires --force")
 	}
 	workspace := strings.TrimSpace(*workspaceID)
+	if *dedupe {
+		for _, name := range []string{"before", "older-than", "keep-media", "keep-message-events"} {
+			if flagWasSet(fs, name) {
+				return fmt.Errorf("cannot combine --dedupe-message-events with --%s", name)
+			}
+		}
+		return a.dedupeEvents(ctx, workspace, *force, *vacuum)
+	}
+	if (*before == "") == (*olderThan == "") {
+		return errors.New("exactly one of --before or --older-than is required")
+	}
 	if flagWasSet(fs, "keep-message-events") && *keepMessageEvents <= 0 {
 		return errors.New("--keep-message-events must be greater than zero")
 	}
@@ -186,6 +195,40 @@ func (a *command) runPurge(ctx context.Context) error {
 	return nil
 }
 
+func (a *command) dedupeEvents(ctx context.Context, workspace string, force, vacuum bool) error {
+	if a.configErr != nil {
+		return a.configErr
+	}
+	if a.cfg.Remote.Mode == "cloud" {
+		return errors.New("local archive access is disabled in cloud mode")
+	}
+	st, err := store.OpenEventMaintenance(ctx, a.cfg.DBPath, force)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	count, err := st.DedupeMessageEvents(ctx, workspace, force)
+	if err != nil {
+		return fmt.Errorf("deduplicate message events: %w", err)
+	}
+	if vacuum {
+		if err := st.Vacuum(ctx); err != nil {
+			return fmt.Errorf("event cleanup committed; vacuum database: %w", err)
+		}
+	}
+	response := struct {
+		WorkspaceID            string `json:"workspace_id,omitempty"`
+		DryRun                 bool   `json:"dry_run"`
+		CompactedMessageEvents int64  `json:"compacted_message_events"`
+		Vacuumed               bool   `json:"vacuumed"`
+	}{workspace, !force, count, vacuum}
+	err = a.writeOutput("Duplicate message events", response, a.format, true)
+	if err != nil && force {
+		return fmt.Errorf("event cleanup committed; write output: %w", err)
+	}
+	return err
+}
+
 func mergePurgeMedia(selected []store.PurgeMedia, cached []media.CachedFile) []store.PurgeMedia {
 	byPath := make(map[string]store.PurgeMedia, len(cached))
 	add := func(item store.PurgeMedia) {
@@ -268,9 +311,10 @@ func purgeResponseFromStore(cutoff time.Time, workspaceID string, dryRun, keepMe
 func printPurgeUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage:
   slacrawl purge (--before <time> | --older-than <duration>) [flags]
+  slacrawl purge --dedupe-message-events [--workspace <id>] [--force [--vacuum]]
 
-Preview is the default. Pass --force to delete matching messages and all
-message-owned database rows in one transaction.
+Preview is the default. With a cutoff, --force deletes matching messages
+and their related rows. Event deduplication never removes messages.
 
 Flags:
   -before string       RFC3339 timestamp or YYYY-MM-DD cutoff
@@ -278,6 +322,8 @@ Flags:
   -workspace string    limit purge to one workspace
   -force               execute deletion
   -keep-media          retain unreferenced cached media files
+  -dedupe-message-events
+                       remove consecutive equivalent events only
   -keep-message-events int
                        keep newest events per message, source, and type
   -vacuum              compact the database after deletion; requires --force

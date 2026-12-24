@@ -94,7 +94,7 @@ func (a *App) printHelp() {
 	b.WriteString("  export     Prepare, build, or verify an offline projection.\n")
 	b.WriteString("  delivery   Initialize, stage, or deliver a private seed or changes.\n")
 	b.WriteString("  acquire    Collect channel creations through the PostgreSQL API.\n")
-	b.WriteString("  purge      Preview or delete messages older than a cutoff.\n")
+	b.WriteString("  purge      Preview or remove old messages or repeated events.\n")
 	b.WriteString("  tail       Listen for live events through Socket Mode.\n")
 	b.WriteString("  watch      Refresh desktop-local state on an interval.\n")
 	b.WriteString("  status     Show workspace and sync coverage.\n")

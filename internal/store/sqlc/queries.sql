@@ -192,6 +192,14 @@ select payload_json
 from message_event_heads
 where channel_id = ? and ts = ? and event_type = ? and source_name = ?;
 
+-- name: GetLatestMessageEvent :one
+select e.event_type, e.payload_json, e.id,
+       cast((select max(i.id) from message_events i
+        where i.channel_id = e.channel_id and i.ts = e.ts and i.source_name = e.source_name) as integer) as last_id
+from message_events e
+where e.channel_id = ? and e.ts = ? and e.source_name = ?
+order by rtrim(e.created_at, 'Z') desc, e.id desc limit 1;
+
 -- name: UpsertMessageEventHead :exec
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
 values (?, ?, ?, ?, ?)
