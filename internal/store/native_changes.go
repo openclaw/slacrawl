@@ -305,6 +305,9 @@ func initializeNativeChanges(db *sql.DB, fresh bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := installObservationClocks(tx); err != nil {
+		return err
+	}
 	if err := ensureNativeChanges(context.Background(), tx); err != nil {
 		return err
 	}

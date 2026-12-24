@@ -117,6 +117,14 @@ A private per-source observation stores the latest local observation time,
 event type and content digest across duplicate suppression, cleanup and
 ownership changes. It follows the message on deletion and is not journaled.
 
+Sync compares native values before updating rows. An unchanged message
+retains its original raw payload even if Slack generated new block IDs.
+Mentions and files reconcile separately by key. Private `row_observations`
+retain the observation time of an unchanged row for delete arbitration and
+Git merge ordering. The existing snapshot `updated_at` field carries that
+time. The private table and Desktop success clock stay out of snapshots
+and the native journal. A real row replacement clears its private clock.
+
 ### Native change journal
 
 Schema 9 journals committed inserts, updates and hard deletes for `workspaces`,
@@ -161,7 +169,8 @@ This foundation does not implement capture, delivery cursors, an outbox, HTTP
 workers or compaction. No timer or row deletion runs. Seven-day retention is a
 proposal only; activation needs a measured storage budget and an explicit gap
 reconciliation contract. Journal writes add SQLite/WAL storage proportional to
-actual native changes, including routine acquisition timestamp updates. It does
+actual native changes, including history attempts, completions and the
+acquisition and retirement of each pending thread generation. It does
 not establish acquisition completeness, current freshness or successful delivery.
 
 ### Bounded local native capture

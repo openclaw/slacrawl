@@ -16,10 +16,25 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/openclaw/slacrawl/internal/store"
 )
 
 func exportTable(ctx context.Context, db *sql.DB, dataDir, table string) (TableManifest, error) {
-	rows, err := db.QueryContext(ctx, "select * from "+quoteIdent(table)) //nolint:gosec // Table names are emitted through quoteIdent from export metadata.
+	// Preserve the existing share version contract even when a replay
+	// refreshed only the publisher's private observation clock.
+	projection := "*"
+	version := store.ObservationTimeSQL(table)
+	if version != "" {
+		var installed bool
+		if err := db.QueryRowContext(ctx, `select exists(select 1 from sqlite_schema where type='table' and name='row_observations')`).Scan(&installed); err != nil {
+			return TableManifest{}, err
+		}
+		if installed {
+			projection += ", " + version + " as share_version"
+		}
+	}
+	rows, err := db.QueryContext(ctx, "select "+projection+" from "+quoteIdent(table)) //nolint:gosec // Table names are emitted through quoteIdent from export metadata.
 	if err != nil {
 		return TableManifest{}, fmt.Errorf("query %s: %w", table, err)
 	}
@@ -44,6 +59,9 @@ func exportTable(ctx context.Context, db *sql.DB, dataDir, table string) (TableM
 	for i := range values {
 		ptrs[i] = &values[i]
 	}
+	if projection != "*" {
+		columns = columns[:len(columns)-1]
+	}
 	count := 0
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
@@ -52,6 +70,9 @@ func exportTable(ctx context.Context, db *sql.DB, dataDir, table string) (TableM
 		row := make(map[string]any, len(columns))
 		for i, column := range columns {
 			row[column] = exportValue(values[i])
+		}
+		if projection != "*" {
+			row["updated_at"] = store.LatestDBTime(snapshotStringValue(row["updated_at"]), snapshotStringValue(values[len(columns)]))
 		}
 		if isLocalSyncProgress(table, row) {
 			continue

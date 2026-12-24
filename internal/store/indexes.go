@@ -54,7 +54,8 @@ set deleted_at = coalesce(nullif(deleted_at, ''), (
       select m.updated_at from messages m
       where m.channel_id = message_files.channel_id and m.ts = message_files.ts
     ), updated_at)
-where exists (
+where (coalesce(deleted_at,'')='' or coalesce(deletion_source,'')='' or coalesce(deletion_reason,'')='')
+  and exists (
   select 1 from messages m
   where m.channel_id = message_files.channel_id and m.ts = message_files.ts
     and trim(coalesce(m.deleted_ts, '')) <> ''
@@ -74,7 +75,8 @@ set deleted_at = coalesce(nullif(deleted_at, ''), (
       select m.updated_at from messages m
       where m.channel_id = message_mentions.channel_id and m.ts = message_mentions.ts
     ), updated_at)
-where exists (
+where (coalesce(deleted_at,'')='' or coalesce(deletion_source,'')='' or coalesce(deletion_reason,'')='')
+  and exists (
   select 1 from messages m
   where m.channel_id = message_mentions.channel_id and m.ts = message_mentions.ts
     and trim(coalesce(m.deleted_ts, '')) <> ''

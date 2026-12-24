@@ -10,6 +10,44 @@ import (
 	"database/sql"
 )
 
+const activeMessageMentions = `-- name: ActiveMessageMentions :many
+select mention_type, target_id from message_mentions
+where channel_id = ? and ts = ? and deleted_at is null
+`
+
+type ActiveMessageMentionsParams struct {
+	ChannelID string `json:"channel_id"`
+	Ts        string `json:"ts"`
+}
+
+type ActiveMessageMentionsRow struct {
+	MentionType string `json:"mention_type"`
+	TargetID    string `json:"target_id"`
+}
+
+func (q *Queries) ActiveMessageMentions(ctx context.Context, arg ActiveMessageMentionsParams) ([]ActiveMessageMentionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, activeMessageMentions, arg.ChannelID, arg.Ts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ActiveMessageMentionsRow
+	for rows.Next() {
+		var i ActiveMessageMentionsRow
+		if err := rows.Scan(&i.MentionType, &i.TargetID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const archiveCounts = `-- name: ArchiveCounts :one
 select
   (select count(*) from workspaces) as workspaces,
@@ -262,6 +300,41 @@ func (q *Queries) GetMessageWorkspace(ctx context.Context, arg GetMessageWorkspa
 	return workspace_id, err
 }
 
+const getStoredMessage = `-- name: GetStoredMessage :one
+select channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id, text, normalized_text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank, source_name, raw_json, updated_at from messages where channel_id = ? and ts = ?
+`
+
+type GetStoredMessageParams struct {
+	ChannelID string `json:"channel_id"`
+	Ts        string `json:"ts"`
+}
+
+func (q *Queries) GetStoredMessage(ctx context.Context, arg GetStoredMessageParams) (Message, error) {
+	row := q.db.QueryRowContext(ctx, getStoredMessage, arg.ChannelID, arg.Ts)
+	var i Message
+	err := row.Scan(
+		&i.ChannelID,
+		&i.Ts,
+		&i.WorkspaceID,
+		&i.UserID,
+		&i.Subtype,
+		&i.ClientMsgID,
+		&i.ThreadTs,
+		&i.ParentUserID,
+		&i.Text,
+		&i.NormalizedText,
+		&i.ReplyCount,
+		&i.LatestReply,
+		&i.EditedTs,
+		&i.DeletedTs,
+		&i.SourceRank,
+		&i.SourceName,
+		&i.RawJson,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getSyncState = `-- name: GetSyncState :one
 select value from sync_state
 where source_name = ? and entity_type = ? and entity_id = ?
@@ -317,7 +390,7 @@ func (q *Queries) InsertMessageEvent(ctx context.Context, arg InsertMessageEvent
 	return err
 }
 
-const insertMessageFile = `-- name: InsertMessageFile :exec
+const insertMessageFile = `-- name: InsertMessageFile :execrows
 insert into message_files (
   workspace_id, channel_id, ts, file_id, user_id, name, title, mimetype, filetype,
   pretty_type, mode, size, url_private, url_private_download, permalink, is_public,
@@ -351,6 +424,29 @@ on conflict(channel_id, ts, file_id) do update set
   deletion_reason=null,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
+where (message_files.workspace_id is not excluded.workspace_id or
+    message_files.user_id is not excluded.user_id or
+    message_files.name is not excluded.name or
+    message_files.title is not excluded.title or
+    message_files.mimetype is not excluded.mimetype or
+    message_files.filetype is not excluded.filetype or
+    message_files.pretty_type is not excluded.pretty_type or
+    message_files.mode is not excluded.mode or
+    message_files.size is not excluded.size or
+    message_files.url_private is not excluded.url_private or
+    message_files.url_private_download is not excluded.url_private_download or
+    message_files.permalink is not excluded.permalink or
+    message_files.is_public is not excluded.is_public or
+    message_files.plain_text is not excluded.plain_text or
+    message_files.preview_plain_text is not excluded.preview_plain_text or
+    message_files.media_path is not excluded.media_path or
+    message_files.content_sha256 is not excluded.content_sha256 or
+    message_files.content_size is not excluded.content_size or
+    message_files.fetched_at is not excluded.fetched_at or
+    message_files.fetch_status is not excluded.fetch_status or
+    message_files.fetch_error is not excluded.fetch_error or
+    message_files.raw_json is not excluded.raw_json or
+    message_files.deleted_at is not null or message_files.deletion_source is not null or message_files.deletion_reason is not null)
 `
 
 type InsertMessageFileParams struct {
@@ -382,8 +478,8 @@ type InsertMessageFileParams struct {
 	UpdatedAt          string         `json:"updated_at"`
 }
 
-func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFileParams) error {
-	_, err := q.db.ExecContext(ctx, insertMessageFile,
+func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFileParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertMessageFile,
 		arg.WorkspaceID,
 		arg.ChannelID,
 		arg.Ts,
@@ -411,7 +507,10 @@ func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFilePa
 		arg.RawJson,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const lastSyncAt = `-- name: LastSyncAt :one
@@ -717,19 +816,20 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUse
 
 const markMessageDeleted = `-- name: MarkMessageDeleted :execrows
 update messages
-set deleted_ts = ?,
-    updated_at = ?,
+set deleted_ts = ?1,
+    updated_at = ?2,
     normalized_text = case
       when instr(normalized_text, '[deleted]') > 0 then normalized_text
       when trim(normalized_text) = '' then '[deleted]'
       else trim(normalized_text || ' [deleted]')
     end
-where channel_id = ? and ts = ?
-  and workspace_id = ?
+where channel_id = ?3 and ts = ?4
+  and workspace_id = ?5
+  and (deleted_ts is not ?1 or instr(normalized_text, '[deleted]') = 0)
 `
 
 type MarkMessageDeletedParams struct {
-	DeletedTs   sql.NullString `json:"deleted_ts"`
+	Deletion    sql.NullString `json:"deletion"`
 	UpdatedAt   string         `json:"updated_at"`
 	ChannelID   string         `json:"channel_id"`
 	Ts          string         `json:"ts"`
@@ -738,7 +838,7 @@ type MarkMessageDeletedParams struct {
 
 func (q *Queries) MarkMessageDeleted(ctx context.Context, arg MarkMessageDeletedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markMessageDeleted,
-		arg.DeletedTs,
+		arg.Deletion,
 		arg.UpdatedAt,
 		arg.ChannelID,
 		arg.Ts,
@@ -802,6 +902,7 @@ values (?, ?, ?, ?, ?)
 on conflict(source_name, entity_type, entity_id) do update set
   value=excluded.value,
   updated_at=excluded.updated_at
+where sync_state.value is not excluded.value
 `
 
 type SetSyncStateParams struct {
@@ -834,27 +935,31 @@ func (q *Queries) ThreadCoverageState(ctx context.Context) (string, error) {
 	return value, err
 }
 
-const tombstoneMessageMentions = `-- name: TombstoneMessageMentions :exec
+const tombstoneMessageMention = `-- name: TombstoneMessageMention :exec
 update message_mentions
 set deleted_at = ?, deletion_source = ?, deletion_reason = 'absent_from_authoritative_message_payload', updated_at = ?
-where channel_id = ? and ts = ?
+where channel_id = ? and ts = ? and mention_type = ? and target_id = ? and deleted_at is null
 `
 
-type TombstoneMessageMentionsParams struct {
+type TombstoneMessageMentionParams struct {
 	DeletedAt      sql.NullString `json:"deleted_at"`
 	DeletionSource sql.NullString `json:"deletion_source"`
 	UpdatedAt      string         `json:"updated_at"`
 	ChannelID      string         `json:"channel_id"`
 	Ts             string         `json:"ts"`
+	MentionType    string         `json:"mention_type"`
+	TargetID       string         `json:"target_id"`
 }
 
-func (q *Queries) TombstoneMessageMentions(ctx context.Context, arg TombstoneMessageMentionsParams) error {
-	_, err := q.db.ExecContext(ctx, tombstoneMessageMentions,
+func (q *Queries) TombstoneMessageMention(ctx context.Context, arg TombstoneMessageMentionParams) error {
+	_, err := q.db.ExecContext(ctx, tombstoneMessageMention,
 		arg.DeletedAt,
 		arg.DeletionSource,
 		arg.UpdatedAt,
 		arg.ChannelID,
 		arg.Ts,
+		arg.MentionType,
+		arg.TargetID,
 	)
 	return err
 }
@@ -947,6 +1052,15 @@ on conflict(id) do update set
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
 where channels.workspace_id = excluded.workspace_id
+  and (channels.name is not excluded.name or
+    channels.kind is not excluded.kind or
+    channels.topic is not excluded.topic or
+    channels.purpose is not excluded.purpose or
+    channels.is_private is not excluded.is_private or
+    channels.is_archived is not excluded.is_archived or
+    channels.is_shared is not excluded.is_shared or
+    channels.is_general is not excluded.is_general or
+    channels.raw_json is not excluded.raw_json)
 `
 
 type UpsertChannelParams struct {
@@ -1068,86 +1182,12 @@ func (q *Queries) UpsertMessage(ctx context.Context, arg UpsertMessageParams) (i
 	return result.RowsAffected()
 }
 
-const upsertMessageByPriority = `-- name: UpsertMessageByPriority :execrows
-insert into messages (
-  channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id,
-  text, normalized_text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank,
-  source_name, raw_json, updated_at
-) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-on conflict(channel_id, ts) do update set
-  workspace_id=excluded.workspace_id,
-  user_id=excluded.user_id,
-  subtype=excluded.subtype,
-  client_msg_id=excluded.client_msg_id,
-  thread_ts=excluded.thread_ts,
-  parent_user_id=excluded.parent_user_id,
-  text=excluded.text,
-  normalized_text=excluded.normalized_text,
-  reply_count=excluded.reply_count,
-  latest_reply=excluded.latest_reply,
-  edited_ts=excluded.edited_ts,
-  deleted_ts=excluded.deleted_ts,
-  source_rank=excluded.source_rank,
-  source_name=excluded.source_name,
-  raw_json=excluded.raw_json,
-  updated_at=excluded.updated_at
-where messages.workspace_id = excluded.workspace_id
-  and excluded.source_rank <= messages.source_rank
-`
-
-type UpsertMessageByPriorityParams struct {
-	ChannelID      string         `json:"channel_id"`
-	Ts             string         `json:"ts"`
-	WorkspaceID    string         `json:"workspace_id"`
-	UserID         sql.NullString `json:"user_id"`
-	Subtype        sql.NullString `json:"subtype"`
-	ClientMsgID    sql.NullString `json:"client_msg_id"`
-	ThreadTs       sql.NullString `json:"thread_ts"`
-	ParentUserID   sql.NullString `json:"parent_user_id"`
-	Text           string         `json:"text"`
-	NormalizedText string         `json:"normalized_text"`
-	ReplyCount     int64          `json:"reply_count"`
-	LatestReply    sql.NullString `json:"latest_reply"`
-	EditedTs       sql.NullString `json:"edited_ts"`
-	DeletedTs      sql.NullString `json:"deleted_ts"`
-	SourceRank     int64          `json:"source_rank"`
-	SourceName     string         `json:"source_name"`
-	RawJson        string         `json:"raw_json"`
-	UpdatedAt      string         `json:"updated_at"`
-}
-
-func (q *Queries) UpsertMessageByPriority(ctx context.Context, arg UpsertMessageByPriorityParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, upsertMessageByPriority,
-		arg.ChannelID,
-		arg.Ts,
-		arg.WorkspaceID,
-		arg.UserID,
-		arg.Subtype,
-		arg.ClientMsgID,
-		arg.ThreadTs,
-		arg.ParentUserID,
-		arg.Text,
-		arg.NormalizedText,
-		arg.ReplyCount,
-		arg.LatestReply,
-		arg.EditedTs,
-		arg.DeletedTs,
-		arg.SourceRank,
-		arg.SourceName,
-		arg.RawJson,
-		arg.UpdatedAt,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const upsertMessageEventHead = `-- name: UpsertMessageEventHead :exec
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
 values (?, ?, ?, ?, ?)
 on conflict(channel_id, ts, event_type, source_name) do update set
   payload_json = excluded.payload_json
+where message_event_heads.payload_json is not excluded.payload_json
 `
 
 type UpsertMessageEventHeadParams struct {
@@ -1169,7 +1209,7 @@ func (q *Queries) UpsertMessageEventHead(ctx context.Context, arg UpsertMessageE
 	return err
 }
 
-const upsertMessageMention = `-- name: UpsertMessageMention :exec
+const upsertMessageMention = `-- name: UpsertMessageMention :execrows
 insert into message_mentions (channel_id, ts, mention_type, target_id, display_text, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(channel_id, ts, mention_type, target_id) do update set
@@ -1178,6 +1218,8 @@ on conflict(channel_id, ts, mention_type, target_id) do update set
   deletion_source=null,
   deletion_reason=null,
   updated_at=excluded.updated_at
+where (message_mentions.display_text is not excluded.display_text or
+    message_mentions.deleted_at is not null or message_mentions.deletion_source is not null or message_mentions.deletion_reason is not null)
 `
 
 type UpsertMessageMentionParams struct {
@@ -1189,8 +1231,8 @@ type UpsertMessageMentionParams struct {
 	UpdatedAt   string         `json:"updated_at"`
 }
 
-func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMentionParams) error {
-	_, err := q.db.ExecContext(ctx, upsertMessageMention,
+func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMentionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, upsertMessageMention,
 		arg.ChannelID,
 		arg.Ts,
 		arg.MentionType,
@@ -1198,7 +1240,10 @@ func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMen
 		arg.DisplayText,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const upsertUser = `-- name: UpsertUser :execrows
@@ -1214,6 +1259,13 @@ on conflict(id) do update set
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
 where users.workspace_id = excluded.workspace_id
+  and (users.name is not excluded.name or
+    users.real_name is not excluded.real_name or
+    users.display_name is not excluded.display_name or
+    users.title is not excluded.title or
+    users.is_bot is not excluded.is_bot or
+    users.is_deleted is not excluded.is_deleted or
+    users.raw_json is not excluded.raw_json)
 `
 
 type UpsertUserParams struct {
@@ -1248,7 +1300,7 @@ func (q *Queries) UpsertUser(ctx context.Context, arg UpsertUserParams) (int64, 
 	return result.RowsAffected()
 }
 
-const upsertWorkspace = `-- name: UpsertWorkspace :exec
+const upsertWorkspace = `-- name: UpsertWorkspace :execrows
 insert into workspaces (id, name, domain, enterprise_id, raw_json, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(id) do update set
@@ -1257,6 +1309,10 @@ on conflict(id) do update set
   enterprise_id=excluded.enterprise_id,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
+where (workspaces.name is not excluded.name or
+    workspaces.domain is not excluded.domain or
+    workspaces.enterprise_id is not excluded.enterprise_id or
+    workspaces.raw_json is not excluded.raw_json)
 `
 
 type UpsertWorkspaceParams struct {
@@ -1268,8 +1324,8 @@ type UpsertWorkspaceParams struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
-func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams) error {
-	_, err := q.db.ExecContext(ctx, upsertWorkspace,
+func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, upsertWorkspace,
 		arg.ID,
 		arg.Name,
 		arg.Domain,
@@ -1277,5 +1333,8 @@ func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams
 		arg.RawJson,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

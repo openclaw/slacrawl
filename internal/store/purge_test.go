@@ -828,3 +828,24 @@ func requireTableCount(t *testing.T, st *Store, table string, want int64) {
 	require.NoError(t, err)
 	require.Equal(t, want, rows[0]["n"])
 }
+
+func TestPurgeKeepsReobservedUntimedDraft(t *testing.T) {
+	st := openBatchTestStore(t)
+	ctx := t.Context()
+	cutoff := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	draft := Message{ChannelID: "C1", TS: "draft:local", WorkspaceID: "T1", SourceName: "desktop-draft", SourceRank: 3, Text: "unfinished", RawJSON: "{}", UpdatedAt: cutoff.Add(-time.Hour)}
+	require.NoError(t, st.UpsertMessage(ctx, draft, nil))
+	head := journalHead(t, st)
+	draft.UpdatedAt = cutoff.Add(time.Minute)
+	require.NoError(t, st.UpsertMessage(ctx, draft, nil))
+	require.Equal(t, head, journalHead(t, st))
+	for _, apply := range []bool{false, true} {
+		report, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff, Delete: apply})
+		require.NoError(t, err)
+		require.Zero(t, report.Messages)
+	}
+	requireTableCount(t, st, "messages", 1)
+	report, err := st.PurgeMessages(ctx, PurgeOptions{Before: cutoff.Add(time.Hour), Delete: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, report.Messages)
+}

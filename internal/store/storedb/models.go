@@ -3,3 +3,28 @@
 //   sqlc v1.31.1
 
 package storedb
+
+import (
+	"database/sql"
+)
+
+type Message struct {
+	ChannelID      string         `json:"channel_id"`
+	Ts             string         `json:"ts"`
+	WorkspaceID    string         `json:"workspace_id"`
+	UserID         sql.NullString `json:"user_id"`
+	Subtype        sql.NullString `json:"subtype"`
+	ClientMsgID    sql.NullString `json:"client_msg_id"`
+	ThreadTs       sql.NullString `json:"thread_ts"`
+	ParentUserID   sql.NullString `json:"parent_user_id"`
+	Text           string         `json:"text"`
+	NormalizedText string         `json:"normalized_text"`
+	ReplyCount     int64          `json:"reply_count"`
+	LatestReply    sql.NullString `json:"latest_reply"`
+	EditedTs       sql.NullString `json:"edited_ts"`
+	DeletedTs      sql.NullString `json:"deleted_ts"`
+	SourceRank     int64          `json:"source_rank"`
+	SourceName     string         `json:"source_name"`
+	RawJson        string         `json:"raw_json"`
+	UpdatedAt      string         `json:"updated_at"`
+}

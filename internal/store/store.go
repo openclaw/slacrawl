@@ -141,7 +141,13 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) UpsertWorkspace(ctx context.Context, workspace Workspace) error {
-	return s.q.UpsertWorkspace(ctx, storedb.UpsertWorkspaceParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertWorkspace(ctx, storedb.UpsertWorkspaceParams{
 		ID:           workspace.ID,
 		Name:         workspace.Name,
 		Domain:       dbText(workspace.Domain),
@@ -149,6 +155,15 @@ func (s *Store) UpsertWorkspace(ctx context.Context, workspace Workspace) error 
 		RawJson:      workspace.RawJSON,
 		UpdatedAt:    formatDBTime(workspace.UpdatedAt),
 	})
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		if err := recordReplay(ctx, tx, "workspaces", formatDBTime(workspace.UpdatedAt), workspace.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // EnsureWorkspace inserts sparse provider metadata without replacing richer data
@@ -167,7 +182,13 @@ on conflict(id) do nothing
 }
 
 func (s *Store) UpsertChannel(ctx context.Context, channel Channel) error {
-	rows, err := s.q.UpsertChannel(ctx, storedb.UpsertChannelParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertChannel(ctx, storedb.UpsertChannelParams{
 		ID:          channel.ID,
 		WorkspaceID: channel.WorkspaceID,
 		Name:        channel.Name,
@@ -185,31 +206,34 @@ func (s *Store) UpsertChannel(ctx context.Context, channel Channel) error {
 		return err
 	}
 	if rows == 0 {
-		existing, err := getChannelWorkspaceKind(ctx, s.db, channel.ID)
+		existing, err := getChannelWorkspaceKind(ctx, tx, channel.ID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("channel %q upsert affected no rows", channel.ID)
 			}
 			return err
 		}
+		if existing.WorkspaceID == channel.WorkspaceID {
+			if err := recordReplay(ctx, tx, "channels", formatDBTime(channel.UpdatedAt), channel.ID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		if isDesktopHintKind(channel.Kind) {
 			return nil
 		}
 		if isDesktopHintKind(existing.Kind) && strings.HasPrefix(channel.Kind, "desktop_") {
-			return s.replaceChannel(ctx, channel)
+			if err := replaceChannel(ctx, tx, channel); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 		if strings.HasPrefix(existing.Kind, "desktop_") && strings.HasPrefix(channel.Kind, "desktop_") {
 			return nil
 		}
-		if existing.WorkspaceID != channel.WorkspaceID {
-			return &WorkspaceCollisionError{Entity: "channel", ID: channel.ID, ExistingWorkspaceID: existing.WorkspaceID, WorkspaceID: channel.WorkspaceID}
-		}
-		if err := rejectWorkspaceCollision(ctx, channel.WorkspaceID, "channel", channel.ID, s.q.GetChannelWorkspace); err != nil {
-			return err
-		}
-		return fmt.Errorf("channel %q upsert affected no rows", channel.ID)
+		return &WorkspaceCollisionError{Entity: "channel", ID: channel.ID, ExistingWorkspaceID: existing.WorkspaceID, WorkspaceID: channel.WorkspaceID}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // EnsureChannel inserts lower-fidelity provider metadata without replacing an
@@ -256,8 +280,8 @@ func (s *Store) ChannelWorkspaceID(ctx context.Context, channelID string) (strin
 	return s.q.GetChannelWorkspace(ctx, channelID)
 }
 
-func (s *Store) replaceChannel(ctx context.Context, channel Channel) error {
-	_, err := s.db.ExecContext(ctx, `
+func replaceChannel(ctx context.Context, tx *sql.Tx, channel Channel) error {
+	_, err := tx.ExecContext(ctx, `
 update channels
 set workspace_id = ?, name = ?, kind = ?, topic = ?, purpose = ?, is_private = ?, is_archived = ?, is_shared = ?, is_general = ?, raw_json = ?, updated_at = ?
 where id = ?
@@ -275,7 +299,13 @@ func isDesktopHintKind(kind string) bool {
 }
 
 func (s *Store) UpsertUser(ctx context.Context, user User) error {
-	rows, err := s.q.UpsertUser(ctx, storedb.UpsertUserParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertUser(ctx, storedb.UpsertUserParams{
 		ID:          user.ID,
 		WorkspaceID: user.WorkspaceID,
 		Name:        user.Name,
@@ -291,12 +321,14 @@ func (s *Store) UpsertUser(ctx context.Context, user User) error {
 		return err
 	}
 	if rows == 0 {
-		if err := rejectWorkspaceCollision(ctx, user.WorkspaceID, "user", user.ID, s.q.GetUserWorkspace); err != nil {
+		if err := rejectWorkspaceCollision(ctx, user.WorkspaceID, "user", user.ID, q.GetUserWorkspace); err != nil {
 			return err
 		}
-		return fmt.Errorf("user %q upsert affected no rows", user.ID)
+		if err := recordReplay(ctx, tx, "users", formatDBTime(user.UpdatedAt), user.ID); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) UserWorkspaceID(ctx context.Context, userID string) (string, error) {
@@ -325,6 +357,8 @@ on conflict(id) do update set
   updated_at = excluded.updated_at
 where users.workspace_id = excluded.workspace_id
   and users.raw_json = '`+PlaceholderUserRawJSON+`'
+  and (users.name, users.real_name, users.display_name, users.title, users.is_bot, users.is_deleted, users.raw_json)
+   is not (excluded.name, excluded.real_name, excluded.display_name, excluded.title, excluded.is_bot, excluded.is_deleted, excluded.raw_json)
 `, user.ID, user.WorkspaceID, user.Name, dbText(user.RealName), dbText(user.DisplayName), dbText(user.Title), boolInt(user.IsBot), boolInt(user.IsDeleted), user.RawJSON, formatDBTime(user.UpdatedAt))
 	if err != nil {
 		return err

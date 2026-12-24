@@ -84,6 +84,16 @@ pragma journal_mode = wal;
 pragma busy_timeout = 5000;
 `
 
+const localSyncSchema = `
+create table if not exists desktop_sync_time (
+ singleton integer primary key check(singleton=1),
+ observed_at text not null
+);
+create trigger if not exists reset_desktop_sync_time after delete on sync_state
+when old.source_name='desktop' and old.entity_type='root_state' and old.entity_id='path'
+begin delete from desktop_sync_time; end;
+`
+
 const schema = schemaPragmas + schemaObjects
 
 const schemaObjects = `

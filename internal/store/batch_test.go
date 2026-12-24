@@ -350,7 +350,8 @@ end;
 	result, err := st.ApplyWriteBatch(ctx, WriteBatch{Messages: replayWrites})
 	require.NoError(t, err)
 	require.Equal(t, 5, result.MessagesWritten)
-	assertBatchCount(t, st, `select count(*) from batch_message_updates where count = 5`, 1)
+	// The mention-only change and stale head repair need no parent update.
+	assertBatchCount(t, st, `select count(*) from batch_message_updates where count = 3`, 1)
 	assertBatchFTSContent(t, st, "C1|1.000001", "changed-message")
 	assertBatchCount(t, st, `select count(*) from message_mentions where channel_id = 'C1' and ts = '2.000001' and target_id = 'U2' and display_text = 'two'`, 1)
 	assertBatchCount(t, st, `select count(*) from message_event_heads where channel_id = 'C1' and ts = '3.000001' and payload_json = '{"text":"message-2"}'`, 1)

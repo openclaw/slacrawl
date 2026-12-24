@@ -69,6 +69,20 @@ func readStatus(ctx context.Context, dbtx storedb.DBTX, includeFacts bool) (Stat
 	if err != nil {
 		return Status{}, APIThreadCoverageFacts{}, err
 	}
+	// Read-only archives may predate the private Desktop clock.
+	var hasClock bool
+	if err := dbtx.QueryRowContext(ctx, `select exists(select 1 from sqlite_schema where type='table' and name='desktop_sync_time')`).Scan(&hasClock); err != nil {
+		return Status{}, APIThreadCoverageFacts{}, err
+	}
+	if hasClock {
+		var desktop string
+		if err := dbtx.QueryRowContext(ctx, `select coalesce(max(observed_at),'') from desktop_sync_time`).Scan(&desktop); err != nil {
+			return Status{}, APIThreadCoverageFacts{}, err
+		}
+		if CompareDBTimes(desktop, lastSync) > 0 {
+			lastSync = desktop
+		}
+	}
 	status.LastSyncAt = parseDBTime(lastSync)
 
 	status.ThreadState = "partial"

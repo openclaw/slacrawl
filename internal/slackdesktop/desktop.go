@@ -45,6 +45,18 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 	source.IndexedDB = extracted.IndexedDB
 
 	now := time.Now().UTC()
+	// Do not overwrite a decoded channel or member with a local hint just
+	// to write the richer record back later in this same pass.
+	decodedUsers := map[[2]string]bool{}
+	decodedChannels := map[[2]string]bool{}
+	for _, state := range prepared.redux {
+		for _, member := range state.members {
+			decodedUsers[[2]string{cmp.Or(member.TeamID, state.workspaceID), member.ID}] = true
+		}
+		for _, channel := range state.channels {
+			decodedChannels[[2]string{channel.workspaceID, channel.value.ID}] = true
+		}
+	}
 	statusByWorkspaceUser := map[string][]CustomStatus{}
 	for _, status := range extracted.Statuses {
 		key := status.WorkspaceID + ":" + status.UserID
@@ -69,7 +81,7 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		}); err != nil {
 			return Source{}, err
 		}
-		if team.UserID != "" {
+		if team.UserID != "" && !decodedUsers[[2]string{teamID, team.UserID}] {
 			if err := upsertDesktopUser(ctx, st, store.User{
 				ID:          team.UserID,
 				WorkspaceID: teamID,
@@ -171,6 +183,9 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		}
 	}
 	for _, channel := range channelHints {
+		if decodedChannels[[2]string{channel.WorkspaceID, channel.ID}] {
+			continue
+		}
 		if err := st.UpsertChannel(ctx, channel); err != nil {
 			return Source{}, err
 		}
@@ -211,10 +226,13 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 	}
 	// Separate workspace keys from arbitrary legacy channel-only keys. Users
 	// and calls still share the existing per-workspace/channel overwrite order.
+	markers := map[[2]string]string{}
 	for _, record := range prepared.markers {
-		marker := record.value
-		key, _ := json.Marshal([2]string{record.workspaceID, marker.ChannelID})
-		if err := st.SetSyncState(ctx, sourceName, "read_marker_v1", string(key), marker.TS); err != nil {
+		markers[[2]string{record.workspaceID, record.value.ChannelID}] = record.value.TS
+	}
+	for identity, ts := range markers {
+		key, _ := json.Marshal(identity)
+		if err := st.SetSyncState(ctx, sourceName, "read_marker_v1", string(key), ts); err != nil {
 			return Source{}, err
 		}
 	}
@@ -235,6 +253,9 @@ func Ingest(ctx context.Context, st *store.Store, sourcePath string, opts Ingest
 		}
 	}
 
+	if err := st.RecordDesktopSync(ctx); err != nil {
+		return Source{}, err
+	}
 	return source, nil
 }
 
