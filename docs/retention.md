@@ -4,7 +4,8 @@
 Threads use their parent timestamp, so an expired parent and all of its replies
 are purged together even when a reply itself is newer than the cutoff.
 Unsent desktop drafts are independent records and use their own draft timestamp
-or last update time, including drafts that reply to an expired thread.
+or, if missing, their latest observation time, including unchanged replays.
+This also applies to drafts that reply to an expired thread.
 Legacy draft update times stored at whole-second precision are retained when
 they fall within the cutoff second rather than risking deletion of a newer draft.
 
