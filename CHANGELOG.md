@@ -2,12 +2,22 @@
 
 ## Unreleased
 
-- Sync: keep databases and shares smaller by skipping unchanged rows and generated Slack block IDs while tracking Desktop reactions and deletions. Clean old events with `slacrawl purge --dedupe-message-events --force --vacuum`. Thanks to the archive operator who reported the growth.
+## 0.14.0 - 2026-12-24
 
-- Desktop: detect Windows installer and Microsoft Store Slack cache directories when the path is blank in source builds. Thanks @vkehfdl1 (#299).
+**Highlights:** Slack sync no longer adds tens of thousands of repeated events a day when Slack generates new block IDs on every fetch.
 
-- Text output: show control characters in names and messages as codes and keep labels on one line.
+Cleanup reduced one test archive from about 751,000 events to 21,000 and from 2.6 GB to 1.1 GB. All messages stayed identical.
 
+Stop `slacrawl watch` and all sync jobs until cleanup finishes. If you share an archive, merge outstanding history first.
+Back up the archive before cleanup and keep the backup. A later merge cannot recover removed events.
+
+Close other readers and allow up to twice the archive size in free space.
+
+Preview with `slacrawl purge --dedupe-message-events`. To remove repeats and reclaim disk space, run `slacrawl purge --dedupe-message-events --force --vacuum`.
+
+- Sync skips unchanged rows and ignores generated block IDs to keep archives and shares smaller. It still tracks Slack Desktop reactions and deletions.
+- Windows source builds find Slack caches for both the installer and Microsoft Store versions when the path is blank. Thanks @vkehfdl1 (#299).
+- Text output shows control characters in names and messages as codes and keeps labels on one line.
 - With CrawlKit 0.20.1, `slacrawl tui` keeps your selection on refresh and shows the controls in shorter terminals.
 
 ## 0.13.2 - 2026-12-22
