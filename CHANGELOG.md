@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop checking cached files as soon as `files --missing` has found the requested number of results. (#357)
+
 ## 0.14.0 - 2026-12-24
 
 **Highlights:** Slack sync no longer adds tens of thousands of repeated events a day when Slack generates new block IDs on every fetch.

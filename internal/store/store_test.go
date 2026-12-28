@@ -11,6 +11,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFilesMatchingMediaPathStopsAtLimit(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "files.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	_, err = s.DB().ExecContext(t.Context(), `
+insert into message_files(workspace_id, channel_id, ts, file_id, media_path, raw_json, updated_at) values
+('T1', 'C1', '123.45', 'F3', 'later', '{}', ''),
+('T1', 'C1', '123.45', 'F2', 'missing', '{}', ''),
+('T1', 'C1', '123.45', 'F1', 'cached', '{}', '')`)
+	require.NoError(t, err)
+	var checked []string
+	rows, err := s.FilesMatchingMediaPath(t.Context(), FileListOptions{Limit: 1}, func(path string) bool {
+		checked = append(checked, path)
+		return path != "cached"
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"cached", "missing"}, checked)
+	require.Len(t, rows, 1)
+	require.Equal(t, "F2", rows[0].FileID)
+}
+
 func TestStoreRoundTrip(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	s, err := Open(dbPath)
