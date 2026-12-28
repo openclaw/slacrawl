@@ -256,7 +256,7 @@ func selectUntimestampedPurgeDrafts(ctx context.Context, tx *sql.Tx, before time
 		args = append(args, workspaceID)
 	}
 	rows, err := tx.QueryContext(ctx, `
-select workspace_id, channel_id, ts, updated_at
+select workspace_id, channel_id, ts, updated_at, `+ObservationTimeSQL("messages")+`
 from messages
 where ts like 'draft:%'
   and not (`+timestampedDraftSQL+`)
@@ -271,11 +271,12 @@ where ts like 'draft:%'
 	}
 	var selected []draftKey
 	for rows.Next() {
-		var workspaceID, channelID, ts, updatedAtValue string
-		if err := rows.Scan(&workspaceID, &channelID, &ts, &updatedAtValue); err != nil {
+		var workspaceID, channelID, ts, updatedAtValue, replay string
+		if err := rows.Scan(&workspaceID, &channelID, &ts, &updatedAtValue, &replay); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("read untimestamped purge draft: %w", err)
 		}
+		updatedAtValue = LatestDBTime(updatedAtValue, replay)
 		updatedAt, err := time.Parse(time.RFC3339Nano, updatedAtValue)
 		if err != nil {
 			_ = rows.Close()

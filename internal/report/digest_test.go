@@ -3,7 +3,6 @@ package report
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,10 +12,7 @@ import (
 )
 
 func TestBuildDigest(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "digest.db")
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
@@ -31,28 +27,19 @@ func TestBuildDigest(t *testing.T) {
 	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U1", WorkspaceID: "T1", Name: "alice", DisplayName: "Alice", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U2", WorkspaceID: "T1", Name: "bob", RealName: "Bob", RawJSON: "{}", UpdatedAt: now}))
 
-	// C1: 3 messages from Alice within the 7d window, one thread parent
 	addMsg(t, ctx, st, "C1", tsEpoch(earlier, 100), "T1", "U1", "", "hello team")
 	addMsg(t, ctx, st, "C1", tsEpoch(earlier, 200), "T1", "U1", tsEpoch(earlier, 200), "thread parent")
 	addMsg(t, ctx, st, "C1", tsEpoch(earlier.Add(time.Hour), 300), "T1", "U2", tsEpoch(earlier, 200), "replying")
 
-	// Mention of U2 inside C1 during window
-	addMsgWithMentions(t, ctx, st, "C1", tsEpoch(earlier.Add(2*time.Hour), 400), "T1", "U1", "", "yo <@U2>", []store.Mention{
-		{Type: "user", TargetID: "U2", DisplayText: "Bob"},
-	})
+	addMsg(t, ctx, st, "C1", tsEpoch(earlier.Add(2*time.Hour), 400), "T1", "U1", "", "yo <@U2>", store.Mention{Type: "user", TargetID: "U2", DisplayText: "Bob"})
 
-	// C2: 1 message from Bob in window
 	addMsg(t, ctx, st, "C2", tsEpoch(earlier.Add(3*time.Hour), 500), "T1", "U2", "", "ops only")
 
-	// Future message in the same second as Now - should be excluded from the advertised window
-	addMsgWithMentions(t, ctx, st, "C1", tsEpoch(now, 500000), "T1", "U2", "", "future ping <@U2>", []store.Mention{
-		{Type: "user", TargetID: "U2", DisplayText: "Bob"},
-	})
+	// The upper bound falls inside this second.
+	addMsg(t, ctx, st, "C1", tsEpoch(now, 500000), "T1", "U2", "", "future ping <@U2>", store.Mention{Type: "user", TargetID: "U2", DisplayText: "Bob"})
 
-	// C3: old message (outside 7d window) - should not appear in digest
 	addMsg(t, ctx, st, "C3", tsEpoch(stale, 600), "T1", "U1", "", "old news")
 
-	// Draft message - should be ignored
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{
 		ChannelID:      "C2",
 		TS:             "draft:" + tsEpoch(earlier, 999) + ":C2",
@@ -71,7 +58,7 @@ func TestBuildDigest(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "7d", d.WindowLabel)
 		require.Equal(t, 1, d.TopN)
-		// C3 has only a message 20d ago; it must not appear in the 7d digest
+
 		require.Len(t, d.Channels, 2)
 		require.Equal(t, "C1", d.Channels[0].ChannelID)
 		require.Equal(t, "engineering", d.Channels[0].ChannelName)
@@ -81,14 +68,14 @@ func TestBuildDigest(t *testing.T) {
 		require.Equal(t, "C2", d.Channels[1].ChannelID)
 		require.Equal(t, 1, d.Channels[1].Messages)
 		require.Equal(t, 0, d.Channels[1].Threads)
-		// Top poster of C1 is Alice with 3 messages
+
 		require.Len(t, d.Channels[0].TopPosters, 1)
 		require.Equal(t, "Alice", d.Channels[0].TopPosters[0].Name)
 		require.Equal(t, 3, d.Channels[0].TopPosters[0].Count)
-		// Top mention of C1 is Bob (single mention)
+
 		require.Len(t, d.Channels[0].TopMentions, 1)
 		require.Equal(t, "Bob", d.Channels[0].TopMentions[0].Name)
-		// Totals
+
 		require.Equal(t, 5, d.Totals.Messages)
 		require.Equal(t, 1, d.Totals.Threads)
 		require.Equal(t, 2, d.Totals.Channels)
@@ -99,7 +86,7 @@ func TestBuildDigest(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, d.Channels, 1)
 		require.Equal(t, "C1", d.Channels[0].ChannelID)
-		// With TopN=5 we still see only the two actual posters
+
 		require.Len(t, d.Channels[0].TopPosters, 2)
 	})
 
@@ -131,10 +118,7 @@ func TestBuildDigest(t *testing.T) {
 }
 
 func TestBuildDigestCountsActiveAuthorsPerWorkspace(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "digest-authors.db")
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
@@ -173,30 +157,11 @@ func TestHumanDuration(t *testing.T) {
 	}
 }
 
-// tsEpoch renders a Slack-style message TS in the form "SECONDS.MICROSECONDS".
 func tsEpoch(at time.Time, micros int) string {
 	return fmt.Sprintf("%d.%06d", at.UTC().Unix(), micros)
 }
 
-//nolint:unparam // shared test helper keeps workspace explicit across report tests.
-func addMsg(t *testing.T, ctx context.Context, st *store.Store, channelID, ts, workspaceID, userID, threadTS, text string) {
-	t.Helper()
-	require.NoError(t, st.UpsertMessage(ctx, store.Message{
-		ChannelID:      channelID,
-		TS:             ts,
-		WorkspaceID:    workspaceID,
-		UserID:         userID,
-		ThreadTS:       threadTS,
-		Text:           text,
-		NormalizedText: text,
-		SourceRank:     2,
-		SourceName:     "api-bot",
-		RawJSON:        "{}",
-		UpdatedAt:      time.Unix(0, 0).UTC(),
-	}, nil))
-}
-
-func addMsgWithMentions(t *testing.T, ctx context.Context, st *store.Store, channelID, ts, workspaceID, userID, threadTS, text string, mentions []store.Mention) {
+func addMsg(t *testing.T, ctx context.Context, st *store.Store, channelID, ts, workspaceID, userID, threadTS, text string, mentions ...store.Mention) {
 	t.Helper()
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{
 		ChannelID:      channelID,

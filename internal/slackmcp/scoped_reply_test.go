@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The competing owner runs inside the tools/call callback. This composes the
-// real acquisition/write owners without claiming two concurrent whole Syncs.
+// The competing writer takes ownership during tools/call.
 func TestMCPScopedRepliesRejectSupersededResponses(t *testing.T) {
 	for _, provider := range []providerKind{providerCodex, providerReference} {
 		for _, completed := range []bool{false, true} {
@@ -155,13 +153,7 @@ func TestMCPScopedReplyOutcomesKeepOwnedLifecycle(t *testing.T) {
 func scopedReplyStores(t *testing.T) (*store.Store, *store.Store, store.MCPHistoryWork, store.ThreadWork) {
 	t.Helper()
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "scoped-replies.db")
-	st, err := store.Open(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	other, err := store.Open(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, other.Close()) })
+	st, other := overlapMCPStores(t)
 	now := time.Unix(1710000000, 0).UTC()
 	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{ID: "TLOCAL", Name: "fixture", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "TLOCAL", Name: "fixture", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))

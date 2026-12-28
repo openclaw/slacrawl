@@ -32,3 +32,21 @@ func TestParseThreadMessagesAllowsParentOnlyPayload(t *testing.T) {
 	require.Equal(t, "1778016984.861209", thread.Parent.TS)
 	require.Empty(t, thread.Replies)
 }
+
+func TestChannelAndThreadMessageFooters(t *testing.T) {
+	const body = `note\nThread: draft subject\nThread: 2 replies (latest: 101.1)\nFiles: a, b\nReactions: one, two\n`
+	channel, err := parseChannelMessages(`{"messages":"Channel: demo (C1)\n\n=== Message from Ada (U1) at noon === \nMessage TS: 100.1\n` + body + `"}`)
+	require.NoError(t, err)
+	require.Len(t, channel.Messages, 1)
+	thread, err := parseThreadMessages(`{"messages":"From: Bob (U2)\nTime: morning\nMessage TS: 99.1\nroot\n\n=== THREAD REPLIES\n\n--- Reply 1 ---\nFrom: Ada (U1)\nTime: noon\nMessage TS: 100.1\n`+body+`"}`, "C1")
+	require.NoError(t, err)
+	require.Len(t, thread.Replies, 1)
+	want := MessageRecord{
+		ChannelID: "C1", ChannelName: "demo", TS: "100.1", OccurredAt: "noon",
+		AuthorName: "Ada", AuthorID: "U1", Text: "note\nThread: draft subject",
+		ReplyCount: 2, LatestReply: "101.1", FileSummaries: []string{"a", "b"}, Reactions: []string{"one", "two"},
+	}
+	require.Equal(t, want, channel.Messages[0])
+	want.ChannelName, want.ThreadTS = "", "99.1"
+	require.Equal(t, want, thread.Replies[0])
+}

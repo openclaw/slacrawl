@@ -3,13 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -79,8 +76,7 @@ func TestMCPSlicedReturnedRootEvidenceFromCLI(t *testing.T) {
 				err = (&App{Stdout: &stdout, Stderr: &stderr}).Run(ctx, args)
 				require.NoError(t, err)
 				require.NotEmpty(t, stdout.String())
-				calls, serverErrors := fixture.observed()
-				require.Empty(t, serverErrors)
+				calls := fixture.observed()
 				want := []mcpCoverageCall{{"slack_list_channels", map[string]any{"limit": float64(20)}}, {"slack_get_channel_history", map[string]any{"channel_id": "C123", "limit": float64(501)}}}
 				if mode != "child-only" && mode != "priority-child" {
 					want = append(want, mcpCoverageCall{"slack_get_thread_replies", map[string]any{"channel_id": "C123", "thread_ts": mcpWorkNewRoot}})
@@ -221,8 +217,7 @@ func TestMCPSlicedRepliesOwnSelectedJobsFromCLI(t *testing.T) {
 					require.Equal(t, expected, mcpWorkPending(t, st), "errors retain even selected roots not reached; complete/empty replies retire their exact jobs")
 					require.Equal(t, beforeAPI, apiKeyRows(t, st, "select * from sync_state where source_name='api-user' order by entity_type,entity_id"))
 					require.Equal(t, beforeRoot, apiKeyRows(t, st, "select * from messages where ts='"+mcpWorkRoot+"'"))
-					calls, serverErrors := fixture.observed()
-					require.Empty(t, serverErrors)
+					calls := fixture.observed()
 					want := []mcpCoverageCall{
 						{"slack_list_channels", map[string]any{"limit": float64(20)}},
 						{"slack_get_channel_history", map[string]any{"channel_id": "C123", "limit": float64(501)}},
@@ -250,7 +245,7 @@ func TestMCPNoToolReconcilesMergedTombstonesFromCLI(t *testing.T) {
 		for _, mode := range []string{"deleted_ts", "subtype", "live", "fresh", "history-error", "since", "full-since"} {
 			t.Run(source+"/"+mode, func(t *testing.T) {
 				ctx := context.Background()
-				fixture := &mcpReconcileFixture{noTool: true, historyError: mode == "history-error"}
+				fixture := &mcpReconcileFixture{mcpGateway: mcpGateway{noTool: true}, historyError: mode == "history-error"}
 				cfg, path := mcpReconcileConfig(t, fixture)
 				st, err := store.Open(cfg.DBPath)
 				require.NoError(t, err)
@@ -298,7 +293,7 @@ func TestMCPNoToolReconcilesMergedTombstonesFromCLI(t *testing.T) {
 					args = append(args, "--full")
 				}
 				for attempt := 0; attempt < 2; attempt++ {
-					fixture.resetCalls()
+					fixture.begin(attempt)
 					var stdout, stderr bytes.Buffer
 					runErr := (&App{Stdout: &stdout, Stderr: &stderr}).Run(ctx, args)
 					failed := mode == "live" || mode == "history-error"
@@ -310,8 +305,7 @@ func TestMCPNoToolReconcilesMergedTombstonesFromCLI(t *testing.T) {
 						require.NoError(t, runErr)
 					}
 					require.Equal(t, !failed, stdout.Len() != 0)
-					calls, serverErrors := fixture.observed()
-					require.Empty(t, serverErrors)
+					calls := fixture.observed()
 					require.Equal(t, []mcpCoverageCall{{"slack_list_channels", map[string]any{"limit": float64(20)}}, {"slack_get_channel_history", map[string]any{"channel_id": "C123", "limit": float64(501)}}}, calls)
 					st, err = store.OpenReadOnly(cfg.DBPath)
 					require.NoError(t, err)
@@ -347,135 +341,58 @@ func mcpReconcileCatalog(t *testing.T, st *store.Store, now time.Time) {
 func mcpReconcileConfig(t *testing.T, fixture *mcpReconcileFixture) (config.Config, string) {
 	t.Helper()
 	cfg, path := userPrimaryConfig(t)
-	cfg.Slack.Bot.Enabled, cfg.Slack.User.Enabled, cfg.Slack.App.Enabled = false, false, false
 	cfg.Sync.IncludeDMs = new(false)
-	server := httptest.NewServer(http.HandlerFunc(fixture.serveHTTP))
-	t.Cleanup(server.Close)
-	cfg.Slack.MCP.Enabled, cfg.Slack.MCP.Transport, cfg.Slack.MCP.BaseURL = true, "http", server.URL
-	cfg.Slack.MCP.TokenEnv, cfg.Slack.MCP.AccountIDEnv = "SLACRAWL_RECONCILE_TOKEN", "SLACRAWL_RECONCILE_ACCOUNT"
-	cfg.Slack.MCP.ConnectorID = ""
+	fixture.start(t, &cfg, fixture.respond)
 	cfg.Slack.MCP.PageSize, cfg.Slack.MCP.SearchLimit, cfg.Slack.MCP.MaxPages = 501, 20, 1
-	t.Setenv(cfg.Slack.MCP.TokenEnv, "synthetic-reconcile-token")
-	t.Setenv(cfg.Slack.MCP.AccountIDEnv, "")
 	require.NoError(t, cfg.Save(path))
 	return cfg, path
 }
 
 type mcpReconcileFixture struct {
-	mu                   sync.Mutex
-	messages             []map[string]any
-	noTool, historyError bool
-	reply                func(string) map[string]any
-	calls                []mcpCoverageCall
-	errors               []string
+	mcpGateway
+	messages     []map[string]any
+	historyError bool
+	reply        func(string) map[string]any
 }
 
-func (f *mcpReconcileFixture) observed() ([]mcpCoverageCall, []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]mcpCoverageCall{}, f.calls...), append([]string{}, f.errors...)
-}
+func (f *mcpReconcileFixture) respond(w http.ResponseWriter, r *http.Request, call mcpCoverageCall) map[string]any {
 
-func (f *mcpReconcileFixture) resetCalls() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = nil
-}
-
-func (f *mcpReconcileFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID     json.RawMessage
-		Method string
-		Params struct {
-			Name      string
-			Arguments map[string]any
+	payload := map[string]any{"ok": true}
+	switch call.Name {
+	case "slack_list_channels":
+		payload["channels"] = []map[string]any{{"id": "C123", "name": "fixture", "is_channel": true}}
+	case "slack_get_channel_history":
+		if call.Args["limit"] != float64(501) {
+			f.reject(w, "history page size")
+			return nil
 		}
-	}
-	fail := func(reason string) {
 		f.mu.Lock()
-		f.errors = append(f.errors, reason)
+		messages := f.messages
 		f.mu.Unlock()
-		http.Error(w, "synthetic fixture rejected request", http.StatusBadRequest)
-	}
-	if r.Header.Get("Authorization") != "Bearer synthetic-reconcile-token" {
-		fail("unexpected credential")
-		return
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		fail("invalid JSON")
-		return
-	}
-	var result any
-	switch req.Method {
-	case "initialize":
-		result = map[string]any{"protocolVersion": "2025-03-26"}
-	case "notifications/initialized":
-		w.WriteHeader(http.StatusAccepted)
-		return
-	case "tools/list":
-		names := []string{"slack_list_channels", "slack_get_users", "slack_get_channel_history"}
-		if !f.noTool {
-			names = append(names, "slack_get_thread_replies")
+		if messages == nil {
+			messages = []map[string]any{}
 		}
-		tools := []map[string]any{}
-		for _, name := range names {
-			tools = append(tools, map[string]any{"name": name})
+		payload["messages"] = messages
+		if f.historyError {
+			payload["ok"], payload["error"] = false, "synthetic_history_error"
 		}
-		result = map[string]any{"tools": tools}
-	case "tools/call":
+	case "slack_get_thread_replies":
+		root, _ := call.Args["thread_ts"].(string)
 		f.mu.Lock()
-		f.calls = append(f.calls, mcpCoverageCall{req.Params.Name, req.Params.Arguments})
+		reply := f.reply
 		f.mu.Unlock()
-		payload := map[string]any{"ok": true}
-		switch req.Params.Name {
-		case "slack_list_channels":
-			payload["channels"] = []map[string]any{{"id": "C123", "name": "fixture", "is_channel": true}}
-		case "slack_get_channel_history":
-			if req.Params.Arguments["limit"] != float64(501) {
-				fail("history page size")
-				return
-			}
-			f.mu.Lock()
-			messages := f.messages
-			f.mu.Unlock()
-			if messages == nil {
-				messages = []map[string]any{}
-			}
-			payload["messages"] = messages
-			if f.historyError {
-				payload["ok"], payload["error"] = false, "synthetic_history_error"
-			}
-		case "slack_get_thread_replies":
-			root, _ := req.Params.Arguments["thread_ts"].(string)
-			f.mu.Lock()
-			reply := f.reply
-			f.mu.Unlock()
-			if reply != nil {
-				payload = reply(root)
-				break
-			}
-			if root != mcpWorkRoot && root != mcpWorkNewRoot {
-				fail("unexpected thread")
-				return
-			}
-			payload["messages"] = []map[string]any{mcpWorkMessage(root, "", false), mcpWorkMessage("1710001003.000000", root, false)}
-		default:
-			fail("unexpected tool")
-			return
+		if reply != nil {
+			payload = reply(root)
+			break
 		}
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			fail("marshal response")
-			return
+		if root != mcpWorkRoot && root != mcpWorkNewRoot {
+			f.reject(w, "unexpected thread")
+			return nil
 		}
-		result = map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}
+		payload["messages"] = []map[string]any{mcpWorkMessage(root, "", false), mcpWorkMessage("1710001003.000000", root, false)}
 	default:
-		fail("unexpected method")
-		return
+		f.reject(w, "unexpected tool")
+		return nil
 	}
-	if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
-		f.mu.Lock()
-		f.errors = append(f.errors, "response write")
-		f.mu.Unlock()
-	}
+	return payload
 }

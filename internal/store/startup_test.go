@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -59,6 +60,26 @@ where name not like 'sqlite_%' and name <> ?`, tc.table).Scan(&objects))
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestStatusCountsDistinctTables(t *testing.T) {
+	st := openBatchTestStore(t)
+	ctx := t.Context()
+	now := time.Unix(100, 0)
+	seedBatchCatalog(t, st, "T1", "C1", "U1", now)
+	require.NoError(t, st.UpsertChannel(ctx, Channel{ID: "C2", WorkspaceID: "T1", UpdatedAt: now}))
+	for _, id := range []string{"U2", "U3"} {
+		require.NoError(t, st.UpsertUser(ctx, User{ID: id, WorkspaceID: "T1", UpdatedAt: now}))
+	}
+	for i := range 4 {
+		require.NoError(t, st.UpsertMessage(ctx, batchMessage("C1", fmt.Sprintf("%d.000001", i+1), "T1", "example", now), nil))
+	}
+	got, err := st.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, got.Workspaces)
+	require.Equal(t, 2, got.Channels)
+	require.Equal(t, 3, got.Users)
+	require.Equal(t, 4, got.Messages)
 }
 
 func BenchmarkStoreStartup(b *testing.B) {

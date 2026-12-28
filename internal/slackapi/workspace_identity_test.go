@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -23,10 +22,8 @@ func TestSyncRejectsSecondaryWorkspaceMismatch(t *testing.T) {
 	for _, workspaceID := range []string{"", "T123"} {
 		t.Run("requested="+workspaceID, func(t *testing.T) {
 			server := newMismatchedUserSlackServer(t)
-			defer server.Close()
-			client := NewWithOptions(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+			client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			err := client.Sync(context.Background(), st, SyncOptions{WorkspaceID: workspaceID})
 			require.ErrorContains(t, err, "user token: authenticated workspace T999 does not match requested workspace T123")
 			require.Equal(t, 2, server.calls("auth.test"))
@@ -38,10 +35,8 @@ func TestSyncRejectsSecondaryWorkspaceMismatch(t *testing.T) {
 
 func TestRepairRejectsSecondaryWorkspaceMismatch(t *testing.T) {
 	server := newMismatchedUserSlackServer(t)
-	defer server.Close()
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}).WithDMPolicy(admission.Exclude)
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	err := client.repairWorkspace(context.Background(), st, "T123")
 	require.ErrorContains(t, err, "user token: authenticated workspace T999 does not match requested workspace T123")
 	require.Equal(t, 1, server.calls("auth.test"))
@@ -51,8 +46,7 @@ func TestRepairRejectsSecondaryWorkspaceMismatch(t *testing.T) {
 
 func TestDoctorRejectsSecondaryWorkspaceMismatch(t *testing.T) {
 	server := newMismatchedUserSlackServer(t)
-	defer server.Close()
-	client := NewWithOptions(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"}, server.URL()+"/", server.Client())
+	client := server.client(config.Tokens{Bot: "xoxb-test", User: "xoxp-test"})
 	diag, err := client.Doctor(context.Background())
 	require.NoError(t, err)
 	require.True(t, diag.UserConfigured)
@@ -75,10 +69,7 @@ func assertNoWorkspaceDataRequests(t *testing.T, server *mockSlackServer) {
 
 func assertEmptyWorkspaceArchive(t *testing.T, st *store.Store) {
 	t.Helper()
-	for _, table := range []string{
-		"workspaces", "channels", "users", "messages", "message_files", "message_events",
-		"message_event_heads", "message_mentions", "message_fts", "embedding_jobs", "sync_state",
-	} {
+	for _, table := range admissionTables {
 		rows, err := st.QueryReadOnly(context.Background(), "select * from "+table)
 		require.NoError(t, err)
 		require.Empty(t, rows, table)
@@ -87,16 +78,11 @@ func assertEmptyWorkspaceArchive(t *testing.T, st *store.Store) {
 
 func newMismatchedUserSlackServer(t *testing.T) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		mock.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth.test":
 			teamID := "T123"
-			if mustFormValues(r).Get("token") == "xoxp-test" || strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "xoxp-test" {
+			if r.Form.Get("token") == "xoxp-test" || strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "xoxp-test" {
 				teamID = "T999"
 			}
 			// The same Enterprise Grid organization does not make teams interchangeable.
@@ -112,8 +98,7 @@ func newMismatchedUserSlackServer(t *testing.T) *mockSlackServer {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 var unboundWorkspaceAuth = []struct{ name, payload string }{
@@ -131,7 +116,6 @@ func TestSyncRequiresBoundPrimaryWorkspace(t *testing.T) {
 			for _, requested := range []string{"", "T123"} {
 				t.Run(response.name+"/"+primary+"/requested="+requested, func(t *testing.T) {
 					st := mustStore(t)
-					defer func() { require.NoError(t, st.Close()) }()
 					before := seedWorkspaceIdentityArchive(t, st)
 					tokens := config.Tokens{User: "fixture-user"}
 					if primary == "bot" {
@@ -159,7 +143,6 @@ func TestOptionalUserRequiresBoundWorkspace(t *testing.T) {
 		for _, repair := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/repair=%t", response.name, repair), func(t *testing.T) {
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				before := seedWorkspaceIdentityArchive(t, st)
 				var calls []string
 				client := primaryOwnerClient(t, config.Tokens{Bot: "fixture-bot", User: "fixture-user"}, func(r *http.Request, form url.Values) (any, error) {
@@ -191,7 +174,6 @@ func TestTailRequiresBoundWorkspaceBeforeRunner(t *testing.T) {
 	for _, response := range unboundWorkspaceAuth {
 		t.Run(response.name, func(t *testing.T) {
 			st := mustStore(t)
-			defer func() { require.NoError(t, st.Close()) }()
 			before := seedWorkspaceIdentityArchive(t, st)
 			calls := 0
 			client := primaryOwnerClient(t, config.Tokens{Bot: "fixture-bot", App: "fixture-app"}, func(r *http.Request, form url.Values) (any, error) {
@@ -297,7 +279,6 @@ func TestBoundWorkspaceIdentityControls(t *testing.T) {
 					}
 				}).WithDMPolicy(admission.Include)
 				st := mustStore(t)
-				defer func() { require.NoError(t, st.Close()) }()
 				require.NoError(t, client.Sync(ctx, st, SyncOptions{WorkspaceID: requested}))
 				require.Equal(t, []map[string]any{{"id": "T123", "enterprise_id": enterpriseID}}, repairKeyRows(t, st, "select id,enterprise_id from workspaces"))
 				catalogs = nil

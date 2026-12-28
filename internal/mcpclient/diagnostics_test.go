@@ -49,9 +49,10 @@ func TestResponseDiagnosticsExcludeServerContent(t *testing.T) {
 					require.NoError(t, err)
 				} else {
 					var err error
+					t.Setenv("MCP_DIAGNOSTIC_RESPONSE", tc.response)
 					client, err = NewStdio(ctx, StdioOptions{
 						Command: os.Args[0], Args: []string{"-test.run=^TestDiagnosticsStdioHelper$"},
-						Env: []string{"MCP_DIAGNOSTIC_RESPONSE=" + tc.response},
+						EnvAllowlist: []string{"MCP_DIAGNOSTIC_RESPONSE"},
 					})
 					require.NoError(t, err)
 				}

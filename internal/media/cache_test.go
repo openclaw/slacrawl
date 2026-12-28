@@ -23,7 +23,6 @@ func TestFetchStoresFileMediaWithToken(t *testing.T) {
 	ctx := context.Background()
 	body := []byte("file bytes")
 	st := seedFileStore(t, "https://files.slack.com/file.png")
-	defer func() { require.NoError(t, st.Close()) }()
 
 	now := time.Date(2026, 5, 15, 10, 0, 0, 0, time.UTC)
 	stats, err := Fetch(ctx, st, FetchOptions{
@@ -52,7 +51,6 @@ func TestFetchStoresFileMediaWithToken(t *testing.T) {
 func TestFetchSkipsTooLargeFile(t *testing.T) {
 	ctx := context.Background()
 	st := seedFileStore(t, "https://files.example/large.bin")
-	defer func() { require.NoError(t, st.Close()) }()
 
 	stats, err := Fetch(ctx, st, FetchOptions{
 		CacheDir: t.TempDir(),
@@ -74,11 +72,7 @@ func TestFetchStoresFileWhenMaxBytesIsUnbounded(t *testing.T) {
 	ctx := context.Background()
 	body := []byte("file bytes")
 	st := seedFileStore(t, "https://files.example/file.png")
-	defer func() { require.NoError(t, st.Close()) }()
 
-	// math.MaxInt64 is the natural way to ask for "no cap". Incrementing it for
-	// the over-limit probe wrapped negative, so io.LimitReader returned EOF
-	// immediately and every attachment was recorded as a fetched empty file.
 	stats, err := Fetch(ctx, st, FetchOptions{
 		CacheDir: t.TempDir(),
 		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -102,13 +96,10 @@ func TestFetchStoresFileWhenMaxBytesIsUnbounded(t *testing.T) {
 func TestReadLimitDoesNotOverflow(t *testing.T) {
 	require.Equal(t, int64(5), readLimit(4))
 	require.Equal(t, int64(math.MaxInt64), readLimit(math.MaxInt64))
-	require.Positive(t, readLimit(math.MaxInt64))
 }
 
 func TestFileMediaPathKeepsExtensionForNonLatinNames(t *testing.T) {
 	hash := strings.Repeat("a", 64)
-	// safeFilename strips non-ASCII runes, so "写真.png" survived only as "png"
-	// and the cached file lost the extension anything content-types by.
 	require.Equal(t, ".png", filepath.Ext(fileMediaPath(hash, "写真.png", "image/png")))
 	require.Equal(t, ".pdf", filepath.Ext(fileMediaPath(hash, "отчёт.pdf", "application/pdf")))
 	require.Equal(t, ".png", filepath.Ext(fileMediaPath(hash, "photo.png", "image/png")), "ASCII names keep working")
@@ -120,39 +111,66 @@ func TestClampErrorKeepsValidUTF8(t *testing.T) {
 	require.True(t, utf8.ValidString(clamped), "a clamped error must not be cut mid-rune")
 }
 
-func TestFetchRefusesTokenOnNonSlackURL(t *testing.T) {
-	ctx := context.Background()
-	st := seedFileStore(t, "https://files.example/file.png")
-	defer func() { require.NoError(t, st.Close()) }()
-
-	stats, err := Fetch(ctx, st, FetchOptions{
-		CacheDir: t.TempDir(),
-		Token:    "xoxp-test",
-		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			t.Fatal("unexpected HTTP request")
-			return nil, nil
-		})},
-		StatusUpdate: true,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 1, stats.Failed)
+func TestFetchValidatesTargetBeforeRequest(t *testing.T) {
+	for _, tc := range []struct{ url, token string }{
+		{"https://files.example/file.png", "xoxp-test"},
+		{"https://files.slack.com/file.png", ""},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			st := seedFileStore(t, tc.url)
+			stats, err := Fetch(t.Context(), st, FetchOptions{
+				CacheDir: t.TempDir(), Token: tc.token, StatusUpdate: true,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					t.Fatal("unexpected HTTP request")
+					return nil, nil
+				})},
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.Failed)
+			rows, err := st.Files(t.Context(), store.FileListOptions{})
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, "failed", rows[0].FetchStatus)
+		})
+	}
 }
 
-func TestFetchRequiresTokenForSlackURL(t *testing.T) {
-	ctx := context.Background()
-	st := seedFileStore(t, "https://files.slack.com/file.png")
-	defer func() { require.NoError(t, st.Close()) }()
-
-	stats, err := Fetch(ctx, st, FetchOptions{
-		CacheDir: t.TempDir(),
-		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			t.Fatal("unexpected HTTP request")
-			return nil, nil
-		})},
-		StatusUpdate: true,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 1, stats.Failed)
+func TestFetchTriesDistinctFallbackOnlyAfterError(t *testing.T) {
+	const primary = "https://files.example/download"
+	const fallback = "https://files.example/private"
+	for _, tc := range []struct {
+		name   string
+		url    string
+		status int
+		want   []string
+		reason string
+		fails  bool
+	}{
+		{"fallback", fallback, 404, []string{primary, fallback}, "", false},
+		{"duplicate", " " + primary, 404, []string{primary}, "", true},
+		{"over limit", fallback, 200, []string{primary}, "too_large", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			opts := FetchOptions{CacheDir: t.TempDir(), MaxBytes: 1, HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests = append(requests, r.URL.String())
+				resp := testHTTPResponse(r, []byte("a"), 1)
+				if r.URL.String() == primary {
+					resp.StatusCode = tc.status
+					resp.ContentLength = 2
+				}
+				return resp, nil
+			})}}
+			result, err := fetchOne(t.Context(), opts, store.FileRow{URLPrivateDownload: primary, URLPrivate: tc.url})
+			if tc.fails {
+				require.ErrorContains(t, err, "HTTP 404")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, requests)
+			require.Equal(t, tc.reason, result.reason)
+		})
+	}
 }
 
 func TestFetchValidatesRedirectTargets(t *testing.T) {
@@ -185,7 +203,6 @@ func TestFetchValidatesRedirectTargets(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := seedFileStore(t, tc.initial)
-			defer func() { require.NoError(t, st.Close()) }()
 
 			requests := []string{}
 			stats, err := Fetch(ctx, st, FetchOptions{
@@ -226,6 +243,7 @@ func seedFileStore(t *testing.T, url string) *store.Store {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "slacrawl.db"))
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	now := time.Date(2026, 5, 15, 9, 0, 0, 0, time.UTC)
 	require.NoError(t, st.UpsertMessage(context.Background(), store.Message{
 		WorkspaceID:    "T1",

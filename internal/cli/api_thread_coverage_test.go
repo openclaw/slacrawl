@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -62,16 +63,10 @@ func TestStatusProjectsRetainedAPIHistoryReadOnly(t *testing.T) {
 						require.Equal(t, want, report["thread_state"])
 						require.NotContains(t, report, "api_thread_coverage")
 					case "text":
-						display := want
-						if display == "" {
-							display = "-"
-						}
+						display := cmp.Or(want, "-")
 						require.Contains(t, output.String(), "thread state "+display)
 					case "log":
-						display := want
-						if display == "" {
-							display = "-"
-						}
+						display := cmp.Or(want, "-")
 						require.Contains(t, output.String(), "thread_state=\""+display+"\"")
 					}
 				}

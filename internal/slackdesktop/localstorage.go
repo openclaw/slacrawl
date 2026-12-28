@@ -2,9 +2,12 @@ package slackdesktop
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -47,21 +50,10 @@ func LoadRootState(path string) (RootStateData, error) {
 	}, nil
 }
 
-type localStorageData struct {
-	Summary     LocalStorageSummary
-	LocalConfig LocalConfig
-	Drafts      []Draft
-	Activity    map[string]ActivitySession
-	Recent      map[string][]string
-	ReadMarkers []ReadMarker
-	Statuses    []CustomStatusRecord
-	Expandables []ExpandableRecord
-}
-
-func ParseLocalStorage(path string) (localStorageData, error) {
+func ParseLocalStorage(path string) (ExtractedData, error) {
 	db, err := leveldb.OpenFile(path, &opt.Options{ReadOnly: true})
 	if err != nil {
-		return localStorageData{}, err
+		return ExtractedData{}, err
 	}
 	defer func() { _ = db.Close() }()
 
@@ -175,7 +167,7 @@ func ParseLocalStorage(path string) (localStorageData, error) {
 						ChannelID:   channelID,
 						TS:          ts,
 						Reason:      call.Reason,
-						PersistKey:  fallback(call.PersistKey, persistKey),
+						PersistKey:  cmp.Or(call.PersistKey, persistKey),
 					})
 				}
 			}
@@ -196,36 +188,14 @@ func ParseLocalStorage(path string) (localStorageData, error) {
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return localStorageData{}, err
+		return ExtractedData{}, err
 	}
 
 	for teamID := range recent {
 		sort.Strings(recent[teamID])
 	}
 
-	recentCount := 0
-	for _, ids := range recent {
-		recentCount += len(ids)
-	}
-	customStatusCount := 0
-	for _, record := range statuses {
-		customStatusCount += len(record.Statuses)
-	}
-	expandableCount := 0
-	for _, record := range expand {
-		expandableCount += len(record.Keys)
-	}
-
-	return localStorageData{
-		Summary: LocalStorageSummary{
-			WorkspaceCount:     len(configData.Teams),
-			DraftCount:         len(drafts),
-			ActivityTeamCount:  len(activity),
-			RecentChannelCount: recentCount,
-			ReadMarkerCount:    len(markers),
-			CustomStatusCount:  customStatusCount,
-			ExpandableCount:    expandableCount,
-		},
+	return ExtractedData{
 		LocalConfig: configData,
 		Drafts:      drafts,
 		Activity:    activity,
@@ -255,11 +225,9 @@ func ScanIndexedDB(path string) (IndexedDBSummary, error) {
 	defer iter.Release()
 	for iter.Next() {
 		key := cleanKey(iter.Key())
-		if !strings.Contains(key, "#objectStore-") {
-			continue
+		if idx := strings.Index(key, "#objectStore-"); idx >= 0 {
+			stores[key[idx+1:]] = struct{}{}
 		}
-		idx := strings.Index(key, "#objectStore-")
-		stores[key[idx+1:]] = struct{}{}
 	}
 	if err := iter.Error(); err != nil {
 		return IndexedDBSummary{}, err
@@ -277,11 +245,7 @@ func formatDecodeFailures(failures map[string]int) string {
 	if len(failures) == 0 {
 		return "unknown failure"
 	}
-	stages := make([]string, 0, len(failures))
-	for stage := range failures {
-		stages = append(stages, stage)
-	}
-	sort.Strings(stages)
+	stages := slices.Sorted(maps.Keys(failures))
 	parts := make([]string, 0, len(stages))
 	for _, stage := range stages {
 		parts = append(parts, fmt.Sprintf("%s=%d", stage, failures[stage]))

@@ -33,23 +33,9 @@ func Discover(path string) (Source, error) {
 }
 
 func Inspect(ctx context.Context, path string) (Source, error) {
-	source, err := Discover(path)
-	if err != nil {
-		return Source{}, err
-	}
-	if !source.Available {
-		return source, nil
-	}
-
-	snapshot, err := SnapshotPath(path)
-	if err != nil {
-		return Source{}, err
-	}
-	defer func() { _ = os.RemoveAll(filepath.Dir(snapshot.Root)) }()
-
-	extracted, err := Extract(ctx, snapshot.Root)
-	if err != nil {
-		return Source{}, err
+	source, extracted, err := readSnapshot(ctx, path)
+	if err != nil || !source.Available {
+		return source, err
 	}
 	source.Summary = extracted.RootState.Summary
 	source.Local = localSummary(extracted)
@@ -57,10 +43,27 @@ func Inspect(ctx context.Context, path string) (Source, error) {
 	return source, nil
 }
 
-func SnapshotPath(path string) (snapshot Snapshot, err error) {
+func readSnapshot(ctx context.Context, path string) (Source, ExtractedData, error) {
+	source, err := Discover(path)
+	if err != nil || !source.Available {
+		return source, ExtractedData{}, err
+	}
+	snapshot, err := copySnapshot(path)
+	if err != nil {
+		return Source{}, ExtractedData{}, err
+	}
+	defer func() { _ = os.RemoveAll(filepath.Dir(snapshot)) }()
+	data, err := extract(ctx, snapshot)
+	if err != nil {
+		return Source{}, ExtractedData{}, err
+	}
+	return source, data, nil
+}
+
+func copySnapshot(path string) (string, error) {
 	root, err := makeSnapshotTempDir("", "slacrawl-desktop-*")
 	if err != nil {
-		return Snapshot{}, err
+		return "", err
 	}
 	keepSnapshot := false
 	defer func() {
@@ -71,16 +74,16 @@ func SnapshotPath(path string) (snapshot Snapshot, err error) {
 
 	target := filepath.Join(root, "Slack")
 	if err := os.MkdirAll(target, 0o750); err != nil {
-		return Snapshot{}, err
+		return "", err
 	}
 	sourceRoot, err := os.OpenRoot(path)
 	if err != nil {
-		return Snapshot{}, err
+		return "", err
 	}
 	defer func() { _ = sourceRoot.Close() }()
 	targetRoot, err := os.OpenRoot(target)
 	if err != nil {
-		return Snapshot{}, err
+		return "", err
 	}
 	defer func() { _ = targetRoot.Close() }()
 
@@ -97,17 +100,17 @@ func SnapshotPath(path string) (snapshot Snapshot, err error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return Snapshot{}, err
+			return "", err
 		}
 		if err := copyPath(sourceRoot, targetRoot, relative); err != nil {
-			return Snapshot{}, err
+			return "", err
 		}
 	}
 	keepSnapshot = true
-	return Snapshot{Root: target}, nil
+	return target, nil
 }
 
-func Extract(ctx context.Context, path string) (ExtractedData, error) {
+func extract(ctx context.Context, path string) (ExtractedData, error) {
 	root, err := LoadRootState(filepath.Join(path, rootStateFile))
 	if err != nil && !os.IsNotExist(err) {
 		return ExtractedData{}, err
@@ -126,27 +129,11 @@ func Extract(ctx context.Context, path string) (ExtractedData, error) {
 	if err != nil {
 		return ExtractedData{}, err
 	}
-	indexed.NodeAvailable = decodeSummary.NodeAvailable
-	indexed.BlobFileCount = decodeSummary.BlobFileCount
-	indexed.CandidateCount = decodeSummary.CandidateCount
-	indexed.DecodedBlobCount = decodeSummary.DecodedBlobCount
-	indexed.DecodedStateCount = decodeSummary.DecodedStateCount
-	indexed.DecodeFailureCount = decodeSummary.DecodeFailureCount
-	indexed.DecodeFailures = decodeSummary.DecodeFailures
-	indexed.V8Versions = decodeSummary.V8Versions
-
-	return ExtractedData{
-		RootState:   root,
-		LocalConfig: local.LocalConfig,
-		Drafts:      local.Drafts,
-		Activity:    local.Activity,
-		Recent:      local.Recent,
-		ReadMarkers: local.ReadMarkers,
-		Statuses:    local.Statuses,
-		Expandables: local.Expandables,
-		ReduxStates: reduxStates,
-		IndexedDB:   indexed,
-	}, nil
+	decodeSummary.ObjectStores = indexed.ObjectStores
+	local.RootState = root
+	local.ReduxStates = reduxStates
+	local.IndexedDB = decodeSummary
+	return local, nil
 }
 
 func copyPath(srcRoot *os.Root, dstRoot *os.Root, relative string) error {

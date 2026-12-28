@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -46,11 +45,9 @@ func TestAPIExcludesDMsBeforePersistence(t *testing.T) {
 				channels = append(channels, channel)
 			}
 			server := admissionServer(t, channels, nil)
-			defer server.Close()
 			var logs bytes.Buffer
-			client := NewWithOptions(config.Tokens{Bot: "fixture", User: "fixture-user"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
+			client := server.client(config.Tokens{Bot: "fixture", User: "fixture-user"}).WithDMPolicy(admission.Exclude).WithLogger(testProgressLogger(&logs))
 			st := mustStore(t)
-			defer st.Close()
 			var err error
 			if tc.repair {
 				err = client.repairWorkspace(context.Background(), st, "T123")
@@ -85,11 +82,9 @@ func TestAPIConversationTypesAndSelection(t *testing.T) {
 				unknown := maps.Clone(flags)
 				unknown["id"], unknown["name"] = "CUNKNOWN", "unknown-canary"
 				server := admissionServer(t, []map[string]any{{"id": "CPUBLIC", "is_channel": true}, unknown}, nil)
-				defer server.Close()
 				var logs bytes.Buffer
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
 				st := mustStore(t)
-				defer st.Close()
 				err := client.Sync(context.Background(), st, SyncOptions{Concurrency: 2})
 				if policy == admission.Exclude {
 					require.ErrorContains(t, err, "unknown or conflicting conversation type")
@@ -108,10 +103,8 @@ func TestAPIConversationTypesAndSelection(t *testing.T) {
 		t.Run(fmt.Sprint(opts), func(t *testing.T) {
 			// Invalid, unselected metadata must not widen an explicit sync scope.
 			server := admissionServer(t, []map[string]any{{"id": "CPUBLIC", "is_channel": true}, {"id": "CUNKNOWN", "name": "unknown-canary", "context_team_id": "TOTHER"}}, nil)
-			defer server.Close()
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(admission.Exclude)
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(admission.Exclude)
 			st := mustStore(t)
-			defer st.Close()
 			require.NoError(t, client.Sync(context.Background(), st, opts))
 			require.Equal(t, 1, server.calls("conversations.history"))
 			assertAdmissionCanariesAbsent(t, st, "", "unknown-canary", "CUNKNOWN", "TOTHER")
@@ -135,11 +128,9 @@ func TestAPIRejectsConversationIdentityBeforePersistence(t *testing.T) {
 					channel["latest"] = latest
 				}
 				server := admissionServer(t, []map[string]any{channel}, nil)
-				defer server.Close()
 				var logs bytes.Buffer
-				client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
+				client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
 				st := mustStore(t)
-				defer st.Close()
 				err := client.Sync(context.Background(), st, SyncOptions{})
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "identity-canary")
@@ -180,12 +171,10 @@ func TestAPIRejectsWholeMessagePageBeforePersistence(t *testing.T) {
 						}
 						return true
 					})
-					defer server.Close()
 					var logs bytes.Buffer
-					client := NewWithOptions(config.Tokens{Bot: "fixture", User: "fixture-user"}, server.URL()+"/", server.Client()).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
+					client := server.client(config.Tokens{Bot: "fixture", User: "fixture-user"}).WithDMPolicy(policy).WithLogger(testProgressLogger(&logs))
 					client.now = func() time.Time { return time.Unix(1710000200, 0).UTC() }
 					st := mustStore(t)
-					defer st.Close()
 					oldLatest := "1709900000.000000"
 					require.NoError(t, seedAPIHistory(context.Background(), st, SourceBot, "T123", "C123", "", store.APIHistoryState{Complete: true, Latest: oldLatest}))
 					err := client.Sync(context.Background(), st, SyncOptions{})
@@ -229,10 +218,8 @@ func TestAPIAcceptsSharedMessageIdentity(t *testing.T) {
 				writeAdmissionJSON(t, w, map[string]any{"ok": true, "messages": []any{message}})
 				return true
 			})
-			defer server.Close()
 			st := mustStore(t)
-			defer st.Close()
-			client := NewWithOptions(config.Tokens{Bot: "fixture"}, server.URL()+"/", server.Client()).WithDMPolicy(policy)
+			client := server.client(config.Tokens{Bot: "fixture"}).WithDMPolicy(policy)
 			require.NoError(t, client.Sync(context.Background(), st, SyncOptions{}))
 			rows, err := st.QueryReadOnly(context.Background(), "select channel_id, workspace_id from messages")
 			require.NoError(t, err)
@@ -260,13 +247,7 @@ func conflictMessageChannel(message map[string]any, field string) {
 
 func admissionServer(t *testing.T, channels []map[string]any, handle func(http.ResponseWriter, *http.Request) bool) *mockSlackServer {
 	t.Helper()
-	mock := &mockSlackServer{counts: map[string]int{}}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mock.mu.Lock()
-		mock.counts[r.URL.Path]++
-		mock.mu.Unlock()
-		require.NoError(t, r.ParseForm())
-		w.Header().Set("Content-Type", "application/json")
+	return serveSlack(t, func(_ *mockSlackServer, w http.ResponseWriter, r *http.Request) {
 		if handle != nil && handle(w, r) {
 			return
 		}
@@ -287,8 +268,7 @@ func admissionServer(t *testing.T, channels []map[string]any, handle func(http.R
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)
 		}
-	}))
-	return mock
+	})
 }
 
 func writeAdmissionJSON(t *testing.T, w http.ResponseWriter, value any) {

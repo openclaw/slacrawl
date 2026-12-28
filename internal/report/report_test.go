@@ -12,10 +12,7 @@ import (
 )
 
 func TestBuildReport(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "report.db")
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
@@ -75,4 +72,12 @@ func TestBuildReport(t *testing.T) {
 	require.NotEmpty(t, report.TopChannels)
 	require.NotEmpty(t, report.TopAuthors)
 	require.NotEmpty(t, report.BusiestDays)
+}
+
+func reportStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "archive.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	return st
 }

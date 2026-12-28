@@ -10,6 +10,71 @@ import (
 	"database/sql"
 )
 
+const activeMessageMentions = `-- name: ActiveMessageMentions :many
+select mention_type, target_id from message_mentions
+where channel_id = ? and ts = ? and deleted_at is null
+`
+
+type ActiveMessageMentionsParams struct {
+	ChannelID string `json:"channel_id"`
+	Ts        string `json:"ts"`
+}
+
+type ActiveMessageMentionsRow struct {
+	MentionType string `json:"mention_type"`
+	TargetID    string `json:"target_id"`
+}
+
+func (q *Queries) ActiveMessageMentions(ctx context.Context, arg ActiveMessageMentionsParams) ([]ActiveMessageMentionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, activeMessageMentions, arg.ChannelID, arg.Ts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ActiveMessageMentionsRow
+	for rows.Next() {
+		var i ActiveMessageMentionsRow
+		if err := rows.Scan(&i.MentionType, &i.TargetID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const archiveCounts = `-- name: ArchiveCounts :one
+select
+  (select count(*) from workspaces) as workspaces,
+  (select count(*) from channels) as channels,
+  (select count(*) from users) as users,
+  (select count(*) from messages) as messages
+`
+
+type ArchiveCountsRow struct {
+	Workspaces int64 `json:"workspaces"`
+	Channels   int64 `json:"channels"`
+	Users      int64 `json:"users"`
+	Messages   int64 `json:"messages"`
+}
+
+func (q *Queries) ArchiveCounts(ctx context.Context) (ArchiveCountsRow, error) {
+	row := q.db.QueryRowContext(ctx, archiveCounts)
+	var i ArchiveCountsRow
+	err := row.Scan(
+		&i.Workspaces,
+		&i.Channels,
+		&i.Users,
+		&i.Messages,
+	)
+	return i, err
+}
+
 const channelSyncCursors = `-- name: ChannelSyncCursors :many
 select c.id,
        cast(coalesce(max(case when m.ts not like 'draft:%' then m.ts end), '') as text) as latest_ts,
@@ -73,28 +138,6 @@ func (q *Queries) ChannelSyncCursors(ctx context.Context, workspaceID string) ([
 	return items, nil
 }
 
-const countChannels = `-- name: CountChannels :one
-select count(*) from channels
-`
-
-func (q *Queries) CountChannels(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countChannels)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
-const countMessages = `-- name: CountMessages :one
-select count(*) from messages
-`
-
-func (q *Queries) CountMessages(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countMessages)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const countSyncStateByType = `-- name: CountSyncStateByType :one
 select count(*)
 from sync_state
@@ -108,28 +151,6 @@ type CountSyncStateByTypeParams struct {
 
 func (q *Queries) CountSyncStateByType(ctx context.Context, arg CountSyncStateByTypeParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countSyncStateByType, arg.SourceName, arg.EntityType)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
-const countUsers = `-- name: CountUsers :one
-select count(*) from users
-`
-
-func (q *Queries) CountUsers(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countUsers)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
-const countWorkspaces = `-- name: CountWorkspaces :one
-select count(*) from workspaces
-`
-
-func (q *Queries) CountWorkspaces(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countWorkspaces)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -159,20 +180,6 @@ func (q *Queries) DeleteAPIThreadSkipsIfNoPending(ctx context.Context, arg Delet
 	return err
 }
 
-const deleteMessageFiles = `-- name: DeleteMessageFiles :exec
-delete from message_files where channel_id = ? and ts = ?
-`
-
-type DeleteMessageFilesParams struct {
-	ChannelID string `json:"channel_id"`
-	Ts        string `json:"ts"`
-}
-
-func (q *Queries) DeleteMessageFiles(ctx context.Context, arg DeleteMessageFilesParams) error {
-	_, err := q.db.ExecContext(ctx, deleteMessageFiles, arg.ChannelID, arg.Ts)
-	return err
-}
-
 const deleteSyncState = `-- name: DeleteSyncState :exec
 delete from sync_state
 where source_name = ? and entity_type = ? and entity_id = ?
@@ -189,21 +196,6 @@ func (q *Queries) DeleteSyncState(ctx context.Context, arg DeleteSyncStateParams
 	return err
 }
 
-const deleteSyncStateByType = `-- name: DeleteSyncStateByType :exec
-delete from sync_state
-where source_name = ? and entity_type = ?
-`
-
-type DeleteSyncStateByTypeParams struct {
-	SourceName string `json:"source_name"`
-	EntityType string `json:"entity_type"`
-}
-
-func (q *Queries) DeleteSyncStateByType(ctx context.Context, arg DeleteSyncStateByTypeParams) error {
-	_, err := q.db.ExecContext(ctx, deleteSyncStateByType, arg.SourceName, arg.EntityType)
-	return err
-}
-
 const getChannelWorkspace = `-- name: GetChannelWorkspace :one
 select workspace_id from channels where id = ?
 `
@@ -213,6 +205,40 @@ func (q *Queries) GetChannelWorkspace(ctx context.Context, id string) (string, e
 	var workspace_id string
 	err := row.Scan(&workspace_id)
 	return workspace_id, err
+}
+
+const getLatestMessageEvent = `-- name: GetLatestMessageEvent :one
+select e.event_type, e.payload_json, e.id,
+       cast((select max(i.id) from message_events i
+        where i.channel_id = e.channel_id and i.ts = e.ts and i.source_name = e.source_name) as integer) as last_id
+from message_events e
+where e.channel_id = ? and e.ts = ? and e.source_name = ?
+order by rtrim(e.created_at, 'Z') desc, e.id desc limit 1
+`
+
+type GetLatestMessageEventParams struct {
+	ChannelID  string `json:"channel_id"`
+	Ts         string `json:"ts"`
+	SourceName string `json:"source_name"`
+}
+
+type GetLatestMessageEventRow struct {
+	EventType   string `json:"event_type"`
+	PayloadJson string `json:"payload_json"`
+	ID          int64  `json:"id"`
+	LastID      int64  `json:"last_id"`
+}
+
+func (q *Queries) GetLatestMessageEvent(ctx context.Context, arg GetLatestMessageEventParams) (GetLatestMessageEventRow, error) {
+	row := q.db.QueryRowContext(ctx, getLatestMessageEvent, arg.ChannelID, arg.Ts, arg.SourceName)
+	var i GetLatestMessageEventRow
+	err := row.Scan(
+		&i.EventType,
+		&i.PayloadJson,
+		&i.ID,
+		&i.LastID,
+	)
+	return i, err
 }
 
 const getMessageEventHead = `-- name: GetMessageEventHead :one
@@ -274,6 +300,41 @@ func (q *Queries) GetMessageWorkspace(ctx context.Context, arg GetMessageWorkspa
 	return workspace_id, err
 }
 
+const getStoredMessage = `-- name: GetStoredMessage :one
+select channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id, text, normalized_text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank, source_name, raw_json, updated_at from messages where channel_id = ? and ts = ?
+`
+
+type GetStoredMessageParams struct {
+	ChannelID string `json:"channel_id"`
+	Ts        string `json:"ts"`
+}
+
+func (q *Queries) GetStoredMessage(ctx context.Context, arg GetStoredMessageParams) (Message, error) {
+	row := q.db.QueryRowContext(ctx, getStoredMessage, arg.ChannelID, arg.Ts)
+	var i Message
+	err := row.Scan(
+		&i.ChannelID,
+		&i.Ts,
+		&i.WorkspaceID,
+		&i.UserID,
+		&i.Subtype,
+		&i.ClientMsgID,
+		&i.ThreadTs,
+		&i.ParentUserID,
+		&i.Text,
+		&i.NormalizedText,
+		&i.ReplyCount,
+		&i.LatestReply,
+		&i.EditedTs,
+		&i.DeletedTs,
+		&i.SourceRank,
+		&i.SourceName,
+		&i.RawJson,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getSyncState = `-- name: GetSyncState :one
 select value from sync_state
 where source_name = ? and entity_type = ? and entity_id = ?
@@ -329,7 +390,7 @@ func (q *Queries) InsertMessageEvent(ctx context.Context, arg InsertMessageEvent
 	return err
 }
 
-const insertMessageFile = `-- name: InsertMessageFile :exec
+const insertMessageFile = `-- name: InsertMessageFile :execrows
 insert into message_files (
   workspace_id, channel_id, ts, file_id, user_id, name, title, mimetype, filetype,
   pretty_type, mode, size, url_private, url_private_download, permalink, is_public,
@@ -363,6 +424,29 @@ on conflict(channel_id, ts, file_id) do update set
   deletion_reason=null,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
+where (message_files.workspace_id is not excluded.workspace_id or
+    message_files.user_id is not excluded.user_id or
+    message_files.name is not excluded.name or
+    message_files.title is not excluded.title or
+    message_files.mimetype is not excluded.mimetype or
+    message_files.filetype is not excluded.filetype or
+    message_files.pretty_type is not excluded.pretty_type or
+    message_files.mode is not excluded.mode or
+    message_files.size is not excluded.size or
+    message_files.url_private is not excluded.url_private or
+    message_files.url_private_download is not excluded.url_private_download or
+    message_files.permalink is not excluded.permalink or
+    message_files.is_public is not excluded.is_public or
+    message_files.plain_text is not excluded.plain_text or
+    message_files.preview_plain_text is not excluded.preview_plain_text or
+    message_files.media_path is not excluded.media_path or
+    message_files.content_sha256 is not excluded.content_sha256 or
+    message_files.content_size is not excluded.content_size or
+    message_files.fetched_at is not excluded.fetched_at or
+    message_files.fetch_status is not excluded.fetch_status or
+    message_files.fetch_error is not excluded.fetch_error or
+    message_files.raw_json is not excluded.raw_json or
+    message_files.deleted_at is not null or message_files.deletion_source is not null or message_files.deletion_reason is not null)
 `
 
 type InsertMessageFileParams struct {
@@ -394,8 +478,8 @@ type InsertMessageFileParams struct {
 	UpdatedAt          string         `json:"updated_at"`
 }
 
-func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFileParams) error {
-	_, err := q.db.ExecContext(ctx, insertMessageFile,
+func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFileParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertMessageFile,
 		arg.WorkspaceID,
 		arg.ChannelID,
 		arg.Ts,
@@ -423,13 +507,17 @@ func (q *Queries) InsertMessageFile(ctx context.Context, arg InsertMessageFilePa
 		arg.RawJson,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const lastSyncAt = `-- name: LastSyncAt :one
 select cast(coalesce(max(updated_at), '') as text) as updated_at
 from sync_state
 where source_name not in ('doctor', 'retention')
+  and not (entity_type = 'catalog_turn_v1' and source_name in ('api-bot', 'api-user'))
   and not (entity_type = 'thread_pending_v1' and source_name in ('api-user', 'mcp'))
   and not (source_name = 'mcp' and entity_type = 'history_work_v1')
 `
@@ -616,463 +704,6 @@ func (q *Queries) ListMentions(ctx context.Context, arg ListMentionsParams) ([]L
 	return items, nil
 }
 
-const listMessagesAll = `-- name: ListMessagesAll :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-order by ts desc
-limit ?1
-`
-
-type ListMessagesAllRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesAll(ctx context.Context, limit int64) ([]ListMessagesAllRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesAll, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesAllRow
-	for rows.Next() {
-		var i ListMessagesAllRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByChannel = `-- name: ListMessagesByChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = ?1
-order by ts desc
-limit ?2
-`
-
-type ListMessagesByChannelParams struct {
-	ChannelID string `json:"channel_id"`
-	Limit     int64  `json:"limit"`
-}
-
-type ListMessagesByChannelRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByChannel(ctx context.Context, arg ListMessagesByChannelParams) ([]ListMessagesByChannelRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByChannel, arg.ChannelID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByChannelRow
-	for rows.Next() {
-		var i ListMessagesByChannelRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByChannelUser = `-- name: ListMessagesByChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = ?1
-  and user_id = ?2
-order by ts desc
-limit ?3
-`
-
-type ListMessagesByChannelUserParams struct {
-	ChannelID string         `json:"channel_id"`
-	UserID    sql.NullString `json:"user_id"`
-	Limit     int64          `json:"limit"`
-}
-
-type ListMessagesByChannelUserRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByChannelUser(ctx context.Context, arg ListMessagesByChannelUserParams) ([]ListMessagesByChannelUserRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByChannelUser, arg.ChannelID, arg.UserID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByChannelUserRow
-	for rows.Next() {
-		var i ListMessagesByChannelUserRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByUser = `-- name: ListMessagesByUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where user_id = ?1
-order by ts desc
-limit ?2
-`
-
-type ListMessagesByUserParams struct {
-	UserID sql.NullString `json:"user_id"`
-	Limit  int64          `json:"limit"`
-}
-
-type ListMessagesByUserRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByUser(ctx context.Context, arg ListMessagesByUserParams) ([]ListMessagesByUserRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByUser, arg.UserID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByUserRow
-	for rows.Next() {
-		var i ListMessagesByUserRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByWorkspace = `-- name: ListMessagesByWorkspace :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = ?1
-order by ts desc
-limit ?2
-`
-
-type ListMessagesByWorkspaceParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	Limit       int64  `json:"limit"`
-}
-
-type ListMessagesByWorkspaceRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByWorkspace(ctx context.Context, arg ListMessagesByWorkspaceParams) ([]ListMessagesByWorkspaceRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByWorkspace, arg.WorkspaceID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByWorkspaceRow
-	for rows.Next() {
-		var i ListMessagesByWorkspaceRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByWorkspaceChannel = `-- name: ListMessagesByWorkspaceChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = ?1
-  and channel_id = ?2
-order by ts desc
-limit ?3
-`
-
-type ListMessagesByWorkspaceChannelParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	ChannelID   string `json:"channel_id"`
-	Limit       int64  `json:"limit"`
-}
-
-type ListMessagesByWorkspaceChannelRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByWorkspaceChannel(ctx context.Context, arg ListMessagesByWorkspaceChannelParams) ([]ListMessagesByWorkspaceChannelRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByWorkspaceChannel, arg.WorkspaceID, arg.ChannelID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByWorkspaceChannelRow
-	for rows.Next() {
-		var i ListMessagesByWorkspaceChannelRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByWorkspaceChannelUser = `-- name: ListMessagesByWorkspaceChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = ?1
-  and channel_id = ?2
-  and user_id = ?3
-order by ts desc
-limit ?4
-`
-
-type ListMessagesByWorkspaceChannelUserParams struct {
-	WorkspaceID string         `json:"workspace_id"`
-	ChannelID   string         `json:"channel_id"`
-	UserID      sql.NullString `json:"user_id"`
-	Limit       int64          `json:"limit"`
-}
-
-type ListMessagesByWorkspaceChannelUserRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByWorkspaceChannelUser(ctx context.Context, arg ListMessagesByWorkspaceChannelUserParams) ([]ListMessagesByWorkspaceChannelUserRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByWorkspaceChannelUser,
-		arg.WorkspaceID,
-		arg.ChannelID,
-		arg.UserID,
-		arg.Limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByWorkspaceChannelUserRow
-	for rows.Next() {
-		var i ListMessagesByWorkspaceChannelUserRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMessagesByWorkspaceUser = `-- name: ListMessagesByWorkspaceUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = ?1
-  and user_id = ?2
-order by ts desc
-limit ?3
-`
-
-type ListMessagesByWorkspaceUserParams struct {
-	WorkspaceID string         `json:"workspace_id"`
-	UserID      sql.NullString `json:"user_id"`
-	Limit       int64          `json:"limit"`
-}
-
-type ListMessagesByWorkspaceUserRow struct {
-	WorkspaceID    string `json:"workspace_id"`
-	ChannelID      string `json:"channel_id"`
-	Ts             string `json:"ts"`
-	UserID         string `json:"user_id"`
-	Text           string `json:"text"`
-	NormalizedText string `json:"normalized_text"`
-	ThreadTs       string `json:"thread_ts"`
-	Subtype        string `json:"subtype"`
-}
-
-func (q *Queries) ListMessagesByWorkspaceUser(ctx context.Context, arg ListMessagesByWorkspaceUserParams) ([]ListMessagesByWorkspaceUserRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMessagesByWorkspaceUser, arg.WorkspaceID, arg.UserID, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMessagesByWorkspaceUserRow
-	for rows.Next() {
-		var i ListMessagesByWorkspaceUserRow
-		if err := rows.Scan(
-			&i.WorkspaceID,
-			&i.ChannelID,
-			&i.Ts,
-			&i.UserID,
-			&i.Text,
-			&i.NormalizedText,
-			&i.ThreadTs,
-			&i.Subtype,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listSyncState = `-- name: ListSyncState :many
 select source_name, entity_type, entity_id, value
 from sync_state
@@ -1185,19 +816,20 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUse
 
 const markMessageDeleted = `-- name: MarkMessageDeleted :execrows
 update messages
-set deleted_ts = ?,
-    updated_at = ?,
+set deleted_ts = ?1,
+    updated_at = ?2,
     normalized_text = case
       when instr(normalized_text, '[deleted]') > 0 then normalized_text
       when trim(normalized_text) = '' then '[deleted]'
       else trim(normalized_text || ' [deleted]')
     end
-where channel_id = ? and ts = ?
-  and workspace_id = ?
+where channel_id = ?3 and ts = ?4
+  and workspace_id = ?5
+  and (deleted_ts is not ?1 or instr(normalized_text, '[deleted]') = 0)
 `
 
 type MarkMessageDeletedParams struct {
-	DeletedTs   sql.NullString `json:"deleted_ts"`
+	Deletion    sql.NullString `json:"deletion"`
 	UpdatedAt   string         `json:"updated_at"`
 	ChannelID   string         `json:"channel_id"`
 	Ts          string         `json:"ts"`
@@ -1206,7 +838,7 @@ type MarkMessageDeletedParams struct {
 
 func (q *Queries) MarkMessageDeleted(ctx context.Context, arg MarkMessageDeletedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markMessageDeleted,
-		arg.DeletedTs,
+		arg.Deletion,
 		arg.UpdatedAt,
 		arg.ChannelID,
 		arg.Ts,
@@ -1270,6 +902,7 @@ values (?, ?, ?, ?, ?)
 on conflict(source_name, entity_type, entity_id) do update set
   value=excluded.value,
   updated_at=excluded.updated_at
+where sync_state.value is not excluded.value
 `
 
 type SetSyncStateParams struct {
@@ -1302,27 +935,31 @@ func (q *Queries) ThreadCoverageState(ctx context.Context) (string, error) {
 	return value, err
 }
 
-const tombstoneMessageMentions = `-- name: TombstoneMessageMentions :exec
+const tombstoneMessageMention = `-- name: TombstoneMessageMention :exec
 update message_mentions
 set deleted_at = ?, deletion_source = ?, deletion_reason = 'absent_from_authoritative_message_payload', updated_at = ?
-where channel_id = ? and ts = ?
+where channel_id = ? and ts = ? and mention_type = ? and target_id = ? and deleted_at is null
 `
 
-type TombstoneMessageMentionsParams struct {
+type TombstoneMessageMentionParams struct {
 	DeletedAt      sql.NullString `json:"deleted_at"`
 	DeletionSource sql.NullString `json:"deletion_source"`
 	UpdatedAt      string         `json:"updated_at"`
 	ChannelID      string         `json:"channel_id"`
 	Ts             string         `json:"ts"`
+	MentionType    string         `json:"mention_type"`
+	TargetID       string         `json:"target_id"`
 }
 
-func (q *Queries) TombstoneMessageMentions(ctx context.Context, arg TombstoneMessageMentionsParams) error {
-	_, err := q.db.ExecContext(ctx, tombstoneMessageMentions,
+func (q *Queries) TombstoneMessageMention(ctx context.Context, arg TombstoneMessageMentionParams) error {
+	_, err := q.db.ExecContext(ctx, tombstoneMessageMention,
 		arg.DeletedAt,
 		arg.DeletionSource,
 		arg.UpdatedAt,
 		arg.ChannelID,
 		arg.Ts,
+		arg.MentionType,
+		arg.TargetID,
 	)
 	return err
 }
@@ -1415,6 +1052,15 @@ on conflict(id) do update set
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
 where channels.workspace_id = excluded.workspace_id
+  and (channels.name is not excluded.name or
+    channels.kind is not excluded.kind or
+    channels.topic is not excluded.topic or
+    channels.purpose is not excluded.purpose or
+    channels.is_private is not excluded.is_private or
+    channels.is_archived is not excluded.is_archived or
+    channels.is_shared is not excluded.is_shared or
+    channels.is_general is not excluded.is_general or
+    channels.raw_json is not excluded.raw_json)
 `
 
 type UpsertChannelParams struct {
@@ -1536,86 +1182,12 @@ func (q *Queries) UpsertMessage(ctx context.Context, arg UpsertMessageParams) (i
 	return result.RowsAffected()
 }
 
-const upsertMessageByPriority = `-- name: UpsertMessageByPriority :execrows
-insert into messages (
-  channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id,
-  text, normalized_text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank,
-  source_name, raw_json, updated_at
-) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-on conflict(channel_id, ts) do update set
-  workspace_id=excluded.workspace_id,
-  user_id=excluded.user_id,
-  subtype=excluded.subtype,
-  client_msg_id=excluded.client_msg_id,
-  thread_ts=excluded.thread_ts,
-  parent_user_id=excluded.parent_user_id,
-  text=excluded.text,
-  normalized_text=excluded.normalized_text,
-  reply_count=excluded.reply_count,
-  latest_reply=excluded.latest_reply,
-  edited_ts=excluded.edited_ts,
-  deleted_ts=excluded.deleted_ts,
-  source_rank=excluded.source_rank,
-  source_name=excluded.source_name,
-  raw_json=excluded.raw_json,
-  updated_at=excluded.updated_at
-where messages.workspace_id = excluded.workspace_id
-  and excluded.source_rank <= messages.source_rank
-`
-
-type UpsertMessageByPriorityParams struct {
-	ChannelID      string         `json:"channel_id"`
-	Ts             string         `json:"ts"`
-	WorkspaceID    string         `json:"workspace_id"`
-	UserID         sql.NullString `json:"user_id"`
-	Subtype        sql.NullString `json:"subtype"`
-	ClientMsgID    sql.NullString `json:"client_msg_id"`
-	ThreadTs       sql.NullString `json:"thread_ts"`
-	ParentUserID   sql.NullString `json:"parent_user_id"`
-	Text           string         `json:"text"`
-	NormalizedText string         `json:"normalized_text"`
-	ReplyCount     int64          `json:"reply_count"`
-	LatestReply    sql.NullString `json:"latest_reply"`
-	EditedTs       sql.NullString `json:"edited_ts"`
-	DeletedTs      sql.NullString `json:"deleted_ts"`
-	SourceRank     int64          `json:"source_rank"`
-	SourceName     string         `json:"source_name"`
-	RawJson        string         `json:"raw_json"`
-	UpdatedAt      string         `json:"updated_at"`
-}
-
-func (q *Queries) UpsertMessageByPriority(ctx context.Context, arg UpsertMessageByPriorityParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, upsertMessageByPriority,
-		arg.ChannelID,
-		arg.Ts,
-		arg.WorkspaceID,
-		arg.UserID,
-		arg.Subtype,
-		arg.ClientMsgID,
-		arg.ThreadTs,
-		arg.ParentUserID,
-		arg.Text,
-		arg.NormalizedText,
-		arg.ReplyCount,
-		arg.LatestReply,
-		arg.EditedTs,
-		arg.DeletedTs,
-		arg.SourceRank,
-		arg.SourceName,
-		arg.RawJson,
-		arg.UpdatedAt,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const upsertMessageEventHead = `-- name: UpsertMessageEventHead :exec
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
 values (?, ?, ?, ?, ?)
 on conflict(channel_id, ts, event_type, source_name) do update set
   payload_json = excluded.payload_json
+where message_event_heads.payload_json is not excluded.payload_json
 `
 
 type UpsertMessageEventHeadParams struct {
@@ -1637,7 +1209,7 @@ func (q *Queries) UpsertMessageEventHead(ctx context.Context, arg UpsertMessageE
 	return err
 }
 
-const upsertMessageMention = `-- name: UpsertMessageMention :exec
+const upsertMessageMention = `-- name: UpsertMessageMention :execrows
 insert into message_mentions (channel_id, ts, mention_type, target_id, display_text, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(channel_id, ts, mention_type, target_id) do update set
@@ -1646,6 +1218,8 @@ on conflict(channel_id, ts, mention_type, target_id) do update set
   deletion_source=null,
   deletion_reason=null,
   updated_at=excluded.updated_at
+where (message_mentions.display_text is not excluded.display_text or
+    message_mentions.deleted_at is not null or message_mentions.deletion_source is not null or message_mentions.deletion_reason is not null)
 `
 
 type UpsertMessageMentionParams struct {
@@ -1657,8 +1231,8 @@ type UpsertMessageMentionParams struct {
 	UpdatedAt   string         `json:"updated_at"`
 }
 
-func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMentionParams) error {
-	_, err := q.db.ExecContext(ctx, upsertMessageMention,
+func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMentionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, upsertMessageMention,
 		arg.ChannelID,
 		arg.Ts,
 		arg.MentionType,
@@ -1666,7 +1240,10 @@ func (q *Queries) UpsertMessageMention(ctx context.Context, arg UpsertMessageMen
 		arg.DisplayText,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const upsertUser = `-- name: UpsertUser :execrows
@@ -1682,6 +1259,13 @@ on conflict(id) do update set
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
 where users.workspace_id = excluded.workspace_id
+  and (users.name is not excluded.name or
+    users.real_name is not excluded.real_name or
+    users.display_name is not excluded.display_name or
+    users.title is not excluded.title or
+    users.is_bot is not excluded.is_bot or
+    users.is_deleted is not excluded.is_deleted or
+    users.raw_json is not excluded.raw_json)
 `
 
 type UpsertUserParams struct {
@@ -1716,7 +1300,7 @@ func (q *Queries) UpsertUser(ctx context.Context, arg UpsertUserParams) (int64, 
 	return result.RowsAffected()
 }
 
-const upsertWorkspace = `-- name: UpsertWorkspace :exec
+const upsertWorkspace = `-- name: UpsertWorkspace :execrows
 insert into workspaces (id, name, domain, enterprise_id, raw_json, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(id) do update set
@@ -1725,6 +1309,10 @@ on conflict(id) do update set
   enterprise_id=excluded.enterprise_id,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
+where (workspaces.name is not excluded.name or
+    workspaces.domain is not excluded.domain or
+    workspaces.enterprise_id is not excluded.enterprise_id or
+    workspaces.raw_json is not excluded.raw_json)
 `
 
 type UpsertWorkspaceParams struct {
@@ -1736,8 +1324,8 @@ type UpsertWorkspaceParams struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
-func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams) error {
-	_, err := q.db.ExecContext(ctx, upsertWorkspace,
+func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, upsertWorkspace,
 		arg.ID,
 		arg.Name,
 		arg.Domain,
@@ -1745,5 +1333,8 @@ func (q *Queries) UpsertWorkspace(ctx context.Context, arg UpsertWorkspaceParams
 		arg.RawJson,
 		arg.UpdatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

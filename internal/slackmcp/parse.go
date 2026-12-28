@@ -46,13 +46,6 @@ type MessageRecord struct {
 	FileSummaries []string `json:"file_summaries,omitempty"`
 }
 
-type messageMetadata struct {
-	ReplyCount  int
-	LatestReply string
-	Reactions   []string
-	Files       []string
-}
-
 var (
 	identityRE          = regexp.MustCompile(`^(?P<name>.+?) \((?:ID: )?(?:<@)?(?P<id>[A-Z0-9]+)(?:\|[^>]+)?(?:>)?\)\s*$`)
 	linkRE              = regexp.MustCompile(`\((https?://[^)]+)\)`)
@@ -118,7 +111,7 @@ func parseChannelMessages(raw string) (channelPage, error) {
 	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
 		return channelPage{}, errors.New("decode Slack MCP channel payload: invalid response")
 	}
-	header := firstLine(envelope.Messages)
+	header, _, _ := strings.Cut(envelope.Messages, "\n")
 	matches := readChannelHeaderRE.FindStringSubmatch(header)
 	if matches == nil {
 		return channelPage{}, errors.New("parse Slack MCP channel header: invalid response")
@@ -128,11 +121,10 @@ func parseChannelMessages(raw string) (channelPage, error) {
 		ChannelName: matches[1],
 		NextCursor:  extractCursor(envelope.PaginationInfo),
 	}
-	start := strings.Index(envelope.Messages, "=== Message from ")
-	if start < 0 {
+	_, body, ok := strings.Cut(envelope.Messages, "=== Message from ")
+	if !ok {
 		return result, nil
 	}
-	body := strings.TrimPrefix(envelope.Messages[start:], "=== Message from ")
 	for _, block := range strings.Split(body, "\n\n=== Message from ") {
 		header, remainder, ok := strings.Cut(block, " === \nMessage TS: ")
 		if !ok {
@@ -146,21 +138,10 @@ func parseChannelMessages(raw string) (channelPage, error) {
 		if !ok {
 			return channelPage{}, errors.New("parse Slack MCP message time: invalid response")
 		}
-		name, id := parseNameID(identity)
-		text, metadata := splitMessageBodyAndMetadata(messageBody)
-		result.Messages = append(result.Messages, MessageRecord{
-			ChannelID:     result.ChannelID,
-			ChannelName:   result.ChannelName,
-			TS:            strings.TrimSpace(ts),
-			AuthorID:      id,
-			AuthorName:    firstNonEmpty(name, identity),
-			OccurredAt:    occurredAt,
-			Text:          text,
-			ReplyCount:    metadata.ReplyCount,
-			LatestReply:   metadata.LatestReply,
-			Reactions:     metadata.Reactions,
-			FileSummaries: metadata.Files,
-		})
+		message := parseMessageBody(identity, occurredAt, strings.TrimSpace(ts), messageBody)
+		message.ChannelID = result.ChannelID
+		message.ChannelName = result.ChannelName
+		result.Messages = append(result.Messages, message)
 	}
 	return result, nil
 }
@@ -171,15 +152,11 @@ func parseThreadMessages(raw, channelID string) (threadPage, error) {
 		return threadPage{}, errors.New("decode Slack MCP thread payload: invalid response")
 	}
 	parentPart, repliesPart, ok := strings.Cut(envelope.Messages, "\n\n=== THREAD REPLIES")
-	if !ok {
-		parent, err := parseThreadMessage(envelope.Messages, channelID, "")
-		if err != nil {
-			return threadPage{}, errors.New("Slack MCP thread payload missing replies separator")
-		}
-		return threadPage{Parent: &parent, NextCursor: extractCursor(envelope.PaginationInfo)}, nil
-	}
 	parent, err := parseThreadMessage(parentPart, channelID, "")
 	if err != nil {
+		if !ok {
+			return threadPage{}, errors.New("Slack MCP thread payload missing replies separator")
+		}
 		return threadPage{}, err
 	}
 	var replies []MessageRecord
@@ -210,21 +187,10 @@ func parseThreadMessage(raw, channelID, threadTS string) (MessageRecord, error) 
 	if occurredAt == "" || ts == "" {
 		return MessageRecord{}, errors.New("Slack MCP thread message missing required fields")
 	}
-	name, id := parseNameID(from)
-	text, metadata := splitMessageBodyAndMetadata(collectAfterMessageTS(lines))
-	return MessageRecord{
-		ChannelID:     channelID,
-		TS:            ts,
-		ThreadTS:      threadTS,
-		AuthorID:      id,
-		AuthorName:    firstNonEmpty(name, from),
-		OccurredAt:    occurredAt,
-		Text:          text,
-		ReplyCount:    metadata.ReplyCount,
-		LatestReply:   metadata.LatestReply,
-		Reactions:     metadata.Reactions,
-		FileSummaries: metadata.Files,
-	}, nil
+	message := parseMessageBody(from, occurredAt, ts, collectAfterMessageTS(lines))
+	message.ChannelID = channelID
+	message.ThreadTS = threadTS
+	return message, nil
 }
 
 func channelKind(fields map[string]string) (string, bool) {
@@ -304,15 +270,9 @@ func parseMarkdownLink(value string) string {
 
 func permalinkChannelID(value string) string {
 	link := parseMarkdownLink(value)
-	index := strings.Index(link, "/archives/")
-	if index < 0 {
-		return ""
-	}
-	rest := link[index+len("/archives/"):]
-	if id, _, ok := strings.Cut(rest, "/"); ok {
-		return id
-	}
-	return rest
+	_, rest, _ := strings.Cut(link, "/archives/")
+	id, _, _ := strings.Cut(rest, "/")
+	return id
 }
 
 func extractCursor(value string) string {
@@ -323,33 +283,33 @@ func extractCursor(value string) string {
 	return matches[1]
 }
 
-func splitMessageBodyAndMetadata(raw string) (string, messageMetadata) {
-	lines := strings.Split(raw, "\n")
-	metadata := messageMetadata{}
+func parseMessageBody(from, occurredAt, ts, body string) MessageRecord {
+	name, id := parseNameID(from)
+	message := MessageRecord{TS: ts, AuthorID: id, AuthorName: firstNonEmpty(name, from), OccurredAt: occurredAt}
+	lines := strings.Split(body, "\n")
+footers:
 	for len(lines) > 0 {
 		last := strings.TrimSpace(lines[len(lines)-1])
 		switch {
 		case last == "":
-			lines = lines[:len(lines)-1]
 		case strings.HasPrefix(last, "Files: "):
-			metadata.Files = splitMetadataList(strings.TrimPrefix(last, "Files: "))
-			lines = lines[:len(lines)-1]
+			message.FileSummaries = splitMetadataList(strings.TrimPrefix(last, "Files: "))
 		case strings.HasPrefix(last, "Reactions: "):
-			metadata.Reactions = splitMetadataList(strings.TrimPrefix(last, "Reactions: "))
-			lines = lines[:len(lines)-1]
+			message.Reactions = splitMetadataList(strings.TrimPrefix(last, "Reactions: "))
 		case strings.HasPrefix(last, "Thread: "):
 			matches := threadFooterRE.FindStringSubmatch(strings.TrimPrefix(last, "Thread: "))
 			if matches == nil {
-				return strings.TrimSpace(strings.Join(lines, "\n")), metadata
+				break footers
 			}
-			metadata.ReplyCount, _ = strconv.Atoi(matches[1])
-			metadata.LatestReply = matches[2]
-			lines = lines[:len(lines)-1]
+			message.ReplyCount, _ = strconv.Atoi(matches[1])
+			message.LatestReply = matches[2]
 		default:
-			return strings.TrimSpace(strings.Join(lines, "\n")), metadata
+			break footers
 		}
+		lines = lines[:len(lines)-1]
 	}
-	return "", metadata
+	message.Text = strings.TrimSpace(strings.Join(lines, "\n"))
+	return message
 }
 
 func splitMetadataList(value string) []string {
@@ -387,17 +347,10 @@ func fieldValue(lines []string, prefix string) string {
 	return ""
 }
 
-func firstLine(value string) string {
-	if line, _, ok := strings.Cut(value, "\n"); ok {
-		return line
-	}
-	return value
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""

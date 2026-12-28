@@ -2,7 +2,6 @@ package report
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,9 +10,7 @@ import (
 )
 
 func TestReportsRespectMicrosecondWindowBoundaries(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "archive.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 500000500, time.UTC)
 	for _, channel := range []string{"C-quiet", "C-window", "C-boundary"} {
@@ -25,7 +22,7 @@ func TestReportsRespectMicrosecondWindowBoundaries(t *testing.T) {
 	addMsg(t, ctx, st, "C-boundary", slackTSBoundary(now.Add(-30*24*time.Hour)), "T1", "U1", "", "just outside lookback")
 	since := now.Add(-time.Hour)
 	for _, ts := range []time.Time{since.Truncate(time.Microsecond), since.Truncate(time.Microsecond).Add(time.Microsecond), now.Truncate(time.Microsecond), now.Truncate(time.Microsecond).Add(time.Microsecond)} {
-		addMsgWithMentions(t, ctx, st, "C-window", slackTSBoundary(ts), "T1", "U1", "", "window message", []store.Mention{{Type: "user", TargetID: "U2"}})
+		addMsg(t, ctx, st, "C-window", slackTSBoundary(ts), "T1", "U1", "", "window message", store.Mention{Type: "user", TargetID: "U2"})
 	}
 
 	t.Run("quiet ignores future messages", func(t *testing.T) {
@@ -54,9 +51,7 @@ func TestReportsRespectMicrosecondWindowBoundaries(t *testing.T) {
 }
 
 func TestDigestCountsThreadRootsByChannelAndMetadata(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "archive.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, st.Close()) }()
+	st := reportStore(t)
 	ctx := context.Background()
 	now := time.Date(2026, 4, 22, 12, 0, 0, 0, time.UTC)
 	ts := slackTSBoundary(now.Add(-time.Hour))

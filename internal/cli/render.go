@@ -72,9 +72,12 @@ func (a *App) printHelp() {
 	b.WriteString("  --config <path>   Override config path.\n")
 	b.WriteString("  --format <kind>   Output format: text, json, log.\n")
 	b.WriteString("  --json            Compatibility alias for --format json.\n")
+	b.WriteString("  --version         Print the installed version.\n")
+	b.WriteString("  --help, -h        Show help for the selected command.\n")
 	b.WriteString("  --no-color        Disable ANSI color in text output.\n\n")
 	b.WriteString(colorize(ansiCyan, "Commands:"))
 	b.WriteByte('\n')
+	b.WriteString("  version    Print the installed version.\n")
 	b.WriteString("  remote     Log in with a GitHub token, inspect identity or archive status.\n")
 	b.WriteString("  metadata   Print crawlkit control metadata.\n")
 	b.WriteString("  check-update Check for a newer slacrawl release.\n")
@@ -91,7 +94,7 @@ func (a *App) printHelp() {
 	b.WriteString("  export     Prepare, build, or verify an offline projection.\n")
 	b.WriteString("  delivery   Initialize, stage, or deliver a private seed or changes.\n")
 	b.WriteString("  acquire    Collect channel creations through the PostgreSQL API.\n")
-	b.WriteString("  purge      Preview or delete messages older than a cutoff.\n")
+	b.WriteString("  purge      Preview or remove old messages or repeated events.\n")
 	b.WriteString("  tail       Listen for live events through Socket Mode.\n")
 	b.WriteString("  watch      Refresh desktop-local state on an interval.\n")
 	b.WriteString("  status     Show workspace and sync coverage.\n")
@@ -150,7 +153,7 @@ func writeBanner(w *strings.Builder, title string) {
 }
 
 func renderBlock(w *strings.Builder, title string, value any) {
-	normalized := normalizeValue(value)
+	normalized := escapeValue(normalizeValue(value))
 	if renderSpecialBlock(w, title, normalized) {
 		return
 	}
@@ -403,7 +406,7 @@ func keyRank(key string) int {
 func humanize(value string) string {
 	value = strings.ReplaceAll(value, "_", " ")
 	value = strings.ReplaceAll(value, "-", " ")
-	return value
+	return escapeLine(value)
 }
 
 func indent(depth int) string {

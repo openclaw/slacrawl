@@ -8,6 +8,21 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 
 `--json` is an alias for `--format json`. Run `slacrawl <command> --help` for the complete, current flag list.
 
+Every supplied option value and positional argument must contain a non-whitespace
+character. A missing or blank value exits with status 1 before configuration or
+archive access. Omit optional flags to use their defaults. For example, omit
+`--config` to use the default archive or omit `--channel` to include all channels.
+
+Use `=` for explicit booleans and values starting with a dash, as in
+`--auto-join=false` or `--exclude-channels=-internal`. A separate `false` is a
+positional argument. Commands that take only flags reject positional arguments.
+
+Before `--`, `--help` and `-h` always show the selected command's help and exit
+successfully, even after a positional argument or an unfinished option.
+`slacrawl help files fetch` also works. Use `--` before a literal positional
+argument such as `slacrawl search -- --help` or attach a literal option value
+as in `--message=--help`.
+
 ## Setup and diagnostics
 
 | Command | Purpose |
@@ -17,6 +32,7 @@ slacrawl [--config <path>] [--format text|json|log] [--no-color] <command> [args
 | `status` | Show workspace, archive, sync, and git-share status. |
 | `metadata` | Print crawlkit control metadata for launchers and automation. |
 | `check-update` | Check GitHub Releases for a newer build. |
+| `remote login`, `remote whoami`, `remote status` | Connect to a [cloud archive](../README.md#read-a-cloud-archive) and check the active session. |
 
 The default paths are:
 
@@ -38,6 +54,9 @@ slacrawl --json export prepare --db archive.db --selection selection.json --out 
 slacrawl --json export build --db archive.db --plan private-plan.json --out new-projection
 slacrawl --json export verify --db archive.db --plan private-plan.json --dir new-projection
 ```
+
+The `--db` path can be absolute or relative to the current directory. All three
+commands open the existing archive read-only.
 
 Put global output flags before `export`, or use `--format`/`--json` after the
 subcommand. `export --json prepare` is unsupported. Global `--config` is ignored;
@@ -100,8 +119,19 @@ must review selection, labels and kept/replacement text. See
 | `tail` | Listen for live events through Slack Socket Mode and run periodic repair syncs. |
 | `watch` | Refresh Slack Desktop state on an interval. |
 | `files` | List stored Slack file metadata or fetch media into the local cache. |
+| `acquire` | Collect channel messages directly into a [prepared PostgreSQL source](../README.md#collect-directly-into-postgresql). |
+| `delivery` | [Stage and deliver](../SPEC.md#operator-delivery-commands) a private seed or changes from an existing archive. |
+
+Delivery commands require a current outbox and never upgrade an older schema.
+When another process is switching a recognized outbox to WAL, the writable
+open retries transient SQLite lock conflicts within the normal busy timeout.
+This does not retry a delivery request or replace the external scheduling lock.
 
 `sync` is incremental by default. `--full` deliberately removes the local history cursor; `--latest-only` skips channels that do not already have local history.
+
+Omit `--workspace` to use the configured scope for `sync`, `watch` or `tail`.
+For `sync`, both `--channels` and `--exclude-channels` require at least one
+channel when supplied. A list of only commas and spaces fails before config access.
 
 `sync --source api` and its `bot` alias use the configured bot, otherwise the
 user token, as primary. An invalid bot never triggers user fallback. User-only
@@ -137,8 +167,10 @@ and completed empty history is recorded. See [MCP history checkpoints](configura
 
 Ordinary API sync revisits retained thread roots and resumes saved replies work.
 `--full` does too; explicit `--since`, `--full --since` and Tail repair leave the
-ordinary backlog untouched. Replies need user authentication; unavailable replies
-keep partial coverage and pending work. See [Retained API threads](configuration.md#retained-api-threads).
+ordinary backlog untouched. API sync prefers a user token for replies. With no
+user token configured, it uses the bot where permitted and reports partial
+coverage. A rejected user token never triggers a bot retry. See
+[Retained API threads](configuration.md#retained-api-threads).
 
 Import a workspace export with an explicit workspace ID:
 
@@ -200,6 +232,47 @@ slacrawl watch --desktop-every 5m
 
 `tail` requires an app token. `watch` reads local Slack Desktop state and refreshes every workspace in the signed-in profile unless `--workspace` restricts it.
 
+### Rate limits and resuming sync
+
+`sync --source bot` and `sync --source api` honor Slack's HTTP 429
+`Retry-After` for up to 15 minutes of waiting per workspace. Overlapping waits
+count once. Active requests and database work take additional time. Ctrl-C
+cancels the wait.
+
+Workers using the same token and method share a pause. Other methods and
+tokens can continue. Processes sharing the OS user cache also check expiry
+markers under `slacrawl/rate-limits`, including for pauses longer than the
+wait budget. The markers use a hash of the token and method. If the cache is
+unavailable, workers within the sync still coordinate. Avoid overlapping
+scheduled runs against the same archive because a newer history attempt can
+supersede an older one.
+
+If the next wait would exceed the budget, sync defers that method and token
+and lets unaffected workers finish. It exits nonzero and reports how many of
+the channels selected so far are incomplete. Before selection, the count is
+unknown. Rerun the same command. Sync starts with unvisited channels, then the
+oldest attempts. Interrupted channels take priority over channels completed in
+the same run. Sync retries pending channels one at a time so a faster peer
+cannot repeatedly take the first opportunity to fetch replies. New and
+completed channels still use the configured workers.
+
+With DMs enabled, sync gives leading unfinished channels a turn before
+checking the directory and DM catalog. When discovery runs out of wait time,
+the archive remembers to try it first next time for the same selection.
+Repeated exhaustion alternates the two catalogs. This scheduling hint stays
+local and does not change freshness or coverage. A directory or DM failure
+still allows queued primary history to progress within the remaining budget.
+Stored pages survive, but an unfinished interval can fetch the same pages
+again. A Slack history limit or broken history pagination still fails the run,
+but other channels in the batch can finish. Interrupted history that still
+needs replies stays pending if the configured user token fails authentication
+or Slack denies the reply request on the next run.
+
+If the user directory alone is throttled, DM history can continue without
+channel exclusions. Previously saved names remain intact. New DMs may show
+member IDs until the next directory refresh. With exclusions, sync waits for
+a successful directory lookup before selecting DMs by name.
+
 ## Browse and query
 
 | Command | Purpose |
@@ -221,8 +294,9 @@ slacrawl users --limit 200
 slacrawl sql 'select channel_id, count(*) as messages from messages group by channel_id order by messages desc limit 10;'
 ```
 
-`users` and `channels` accept filters before or after their optional query, for
-example `slacrawl users alice --workspace T01234567`. Missing filter values
+`users` and `channels` accept filters before or after one optional query, for
+example `slacrawl users alice --workspace T01234567`. Quote multiword queries
+as a single argument. Missing filter values
 return an error. Search terms and filter values can contain the word `help`;
 use `slacrawl search -- help` to search for that word by itself.
 
@@ -272,6 +346,8 @@ slacrawl purge --workspace T01234567 --before 2026-01-01
 slacrawl purge --older-than 90d --force --vacuum
 ```
 
+Use `slacrawl purge --dedupe-message-events` on its own for an event-only preview. Add `--force` to remove consecutive repeats and optionally `--vacuum` to reclaim disk space.
+
 See [Retention purge](retention.md) for thread behavior, event compaction, cached media, and restore semantics.
 
 ## Git snapshots
@@ -298,6 +374,8 @@ The global output flags are:
 - `--format json` or `--json` for machine-readable output
 - `--format log` for line-oriented automation output
 - `--no-color` to force plain text
+
+Text output shows control characters in names and messages as codes such as `\u001b`. Names stay on one line, while message bodies keep tabs and line breaks. Use `--format json` for the original values.
 
 Color also turns off when stdout is not a TTY or `NO_COLOR=1` is set. `metadata --json`, `status --json`, and `doctor --json` expose control and status payloads for automation.
 

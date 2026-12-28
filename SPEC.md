@@ -25,7 +25,7 @@ V1 scope:
 - current workspace user snapshot
 - FTS5 search
 - raw SQL access
-- desktop-local Slack discovery on macOS and Linux
+- desktop-local Slack discovery on macOS, Linux and Windows source builds
 - external archive ingestion through a local JSONL provider protocol
 
 Out of scope for V1:
@@ -47,7 +47,7 @@ Out of scope for V1:
 - source precedence: user-token API, then bot-token API and slack-export imports, then desktop-local cache; external providers must use a numeric rank greater than `2`, and equal ranks may replace
 - files: metadata in SQLite, opt-in blob downloads in the local cache
 - Git sharing includes eligible cached public-channel media in its raw cache layout; a future compressed-media format must retain raw-media import compatibility
-- desktop-local source: supported Slack Desktop cache paths on macOS and Linux
+- desktop-local source: supported Slack Desktop cache paths on macOS, Linux and Windows source builds
 
 ## Local Environment Contract
 
@@ -59,6 +59,7 @@ An agent should assume:
   - `~/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack`
   - `${XDG_CONFIG_HOME}/Slack`
   - `~/.config/Slack`
+  - Windows installer and Microsoft Store [cache directories](docs/desktop-mode.md#path-detection)
 
 ## Slack Data Model Notes
 
@@ -87,6 +88,7 @@ Tables:
 - `message_files`
 - `message_events`
 - `message_event_heads`
+- `message_event_observations` (local derived state, excluded from shares)
 - `sync_state`
 - `message_mentions`
 - `embedding_jobs`
@@ -106,6 +108,22 @@ Tables:
 Optional later:
 
 - `message_embeddings`
+
+Event identity for share merge is independent of content equality. Compare
+the latest event type and [snapshot content](docs/retention.md#remove-repeated-events-without-purging-messages)
+within each source before appending. Preserve the raw payload and a distinct
+event key for every transition, including a return to an earlier value.
+A private per-source observation stores the latest local observation time,
+event type and content digest across duplicate suppression, cleanup and
+ownership changes. It follows the message on deletion and is not journaled.
+
+Sync compares native values before updating rows. An unchanged message
+retains its original raw payload even if Slack generated new block IDs.
+Mentions and files reconcile separately by key. Private `row_observations`
+retain the observation time of an unchanged row for delete arbitration and
+Git merge ordering. The existing snapshot `updated_at` field carries that
+time. The private table and Desktop success clock stay out of snapshots
+and the native journal. A real row replacement clears its private clock.
 
 ### Native change journal
 
@@ -151,7 +169,8 @@ This foundation does not implement capture, delivery cursors, an outbox, HTTP
 workers or compaction. No timer or row deletion runs. Seven-day retention is a
 proposal only; activation needs a measured storage budget and an explicit gap
 reconciliation contract. Journal writes add SQLite/WAL storage proportional to
-actual native changes, including routine acquisition timestamp updates. It does
+actual native changes, including history attempts, completions and the
+acquisition and retirement of each pending thread generation. It does
 not establish acquisition completeness, current freshness or successful delivery.
 
 ### Bounded local native capture
@@ -675,6 +694,17 @@ Commands:
 - `digest`
 - `analytics`
 
+Resolve `--help` and `-h` anywhere before `--` to the most specific command's
+help and exit 0 without side effects. Support `help <command>` including nested
+commands. Reject missing, empty and whitespace-only option values and blank
+positional arguments before config discovery or other I/O with exit status 1.
+Attach dash-prefixed option values with `=` and put literal positional
+arguments after `--`. Omit optional flags to select defaults.
+
+Commands that take only flags reject positional arguments. `users` and
+`channels` accept at most one positional query. An explicit `sync --channels`
+or `sync --exclude-channels` list must contain at least one channel.
+
 ### `sync`
 
 Purpose:
@@ -752,7 +782,7 @@ Purpose:
 
 Expected flags:
 
-- exactly one of `--before <RFC3339|YYYY-MM-DD>` or `--older-than <duration>`
+- exactly one of `--before <RFC3339|YYYY-MM-DD>`, `--older-than <duration>` or `--dedupe-message-events`
 - optional `--workspace <id>`
 - `--force` to execute; omission is a preview
 - `--keep-media` to retain cached media no longer referenced by stored messages
@@ -768,7 +798,8 @@ Behavior:
 - preserve workspaces, channels, users, and sync state
 - record per-channel retention floors so incremental API/MCP repair overlap does not restore purged history
 - delete only cached media paths with no remaining database references
-- preview and compact retained event history only when `--keep-message-events` is provided
+- with a cutoff, compact retained event history only when `--keep-message-events` is provided
+- in the separate `--dedupe-message-events` mode, reject cutoffs, media options and event limits. Preview read-only or delete consecutive equivalent API and IndexedDB events in one transaction. Keep the first ID and every type or content transition per channel, timestamp and source. Never purge messages, media or retention state in this mode
 - do not compact the SQLite file unless `--vacuum` is set
 
 ### `status`
@@ -878,6 +909,9 @@ Requirements:
 
 ## Config Spec
 
+Omit unset `workspaces` and `providers` in starter TOML so the first table
+can be appended directly. Preserve explicitly empty arrays on save.
+
 Format:
 
 - TOML
@@ -896,7 +930,7 @@ Credential model:
 - `[slack.desktop].include_drafts` defaults to `true`; explicit `false` excludes
   draft-derived state from desktop/wiretap sync, watch, and all/hybrid sync
   before persistence, without deleting drafts already archived
-- blank desktop path means auto-detect the supported macOS or Linux Slack path
+- blank desktop path means auto-detect the supported macOS, Linux or Windows Slack path
 - optional `[[workspaces]]` entries can override bot/app/user token env vars per workspace
 - workspace token lookup should default to `SLACK_<WORKSPACE_ID>_BOT_TOKEN`, `SLACK_<WORKSPACE_ID>_APP_TOKEN`, and `SLACK_<WORKSPACE_ID>_USER_TOKEN`
 - `[sync].auto_join` defaults to `true` and controls whether API sync attempts to join public channels before retrying history
@@ -1007,8 +1041,9 @@ Page writes, thread preparation/discovery/completion, tombstone retirement,
 thread-skip changes and channel skip/join records check the same generation in
 their write transaction. A superseded attempt returns a failure and cannot count
 as successful channel/workspace completion. Previously committed pages remain.
-Join checks do not undo an external join already dispatched; retry sleeps keep
-their existing cancellation behavior.
+Recheck ownership after any wait and before each join request. These checks
+cannot undo an external join already dispatched. Retry waits and workers
+waiting for another worker's probe honor caller cancellation.
 
 Ordinary acquisition uses current pending work or completed overlap and then
 applies the current retention floor; it does not inherit an older Full request's
@@ -1107,10 +1142,11 @@ rather than changing credentials. With no user configured, API Sync can fetch
 bot-accessible channel replies while keeping workspace coverage partial. Doctor
 treats failed bot auth as fatal and failed user auth as unavailable; Tail authenticates its bot
 before constructing Socket Mode. Untyped Tail lookups must succeed before type
-admission, writes or acknowledgement. Failed joins remain recorded, nonfatal
-history skips; only a successful join permits the history retry. Auth response
-headers remain private cloned metadata, excluded from archived JSON. Socket Mode
-still owns the bot SDK client; HTTP operations use explicit token strings.
+admission, writes or acknowledgement. Except for Sync wait exhaustion, failed
+joins remain recorded, nonfatal history skips. Only a successful join permits
+the history retry. Auth response headers remain private cloned metadata,
+excluded from archived JSON. Socket Mode still owns the bot SDK client.
+HTTP operations use explicit token strings.
 
 Workspace-bound API operations also require a nonblank `auth.test` team ID after
 trimming whitespace. A requested workspace only checks that identity; it never
@@ -1149,6 +1185,74 @@ Underlying native codes, details and metadata remain inspectable in error causes
 This does not redact error objects, identities, progress names, successful response
 metadata, successful archive data or previously stored diagnostics. This is not
 a global diagnostic privacy guarantee.
+
+#### Slack Web API rate limits
+
+Only HTTP 429 with a parsed Retry-After qualifies. Each API Sync invocation
+gets 15 minutes of cumulative wait per workspace, shared across methods, pages
+and workers. Overlapping pauses count once. A zero delay allows one immediate
+retry, then repeated zero delays wait at least one second. A wait that would
+exceed the remaining budget fails immediately with a typed rate-limit cause,
+including during optional user authentication or a join. Doctor, Tail and
+remote acquisition retain at most three attempts per call.
+
+If optional user authentication exhausts the wait budget, bot history can
+proceed. Channels needing replies stay pending, the bot cannot take over the
+user's reply work, and Sync still fails without workspace success. A retry of
+pending history that still requires replies cannot complete if the configured
+user credential remains unavailable or Slack denies reply traversal, even for
+explicit Since. Tail repair cannot certify a pending ordinary interval if it
+did not fetch the retained replies. A successful repair fetch still leaves the
+ordinary thread job for Sync.
+
+For a given token and method, honor the latest announced deadline before
+dispatch, including a first attempt. One waiting worker per client probes
+after the pause before releasing the others. Separate processes using the
+default Slack endpoint share deadlines through best-effort expiry markers in
+the OS user cache, including delays longer than one run can wait. Outside Sync
+a pause over 15 minutes returns the rate limit immediately. Cache keys hash
+the token and method. No token or Slack cooldown enters the archive.
+
+On exhaustion, wake its waiters and defer that method and token for the rest
+of the invocation. Leave unstarted channels untouched when history itself is
+blocked. If the reply credential is exhausted, leave known pending ordinary
+reply work and its channel attempt intact. Allow unaffected workers to finish
+within the same budget. Sync fails without publishing workspace success.
+Report incomplete channels out of those selected so far, counting only
+committed history completions as finished. Before selection the count is
+unknown.
+
+Use each channel's own most recent request horizon for ordering only.
+Unvisited channels go first, then older attempted horizons before newer ones.
+A pending attempt precedes a completed one at the same horizon. Break ties
+among parallel pending scans with their random attempt generations so repeated
+stalls do not favor the same catalog position. Preserve catalog order for
+other ties. Run previously pending scans one at a time so that a slower
+channel has a chance to reach replies before faster peers reuse the method.
+New and completed channels retain configured concurrency. Another channel's
+progress never changes this priority. Never certify a partial interval.
+Reacquire bounds normally and refresh all selected channels, including
+previously completed ones.
+
+With DM sync disabled, fetch primary history before the user directory. With
+DMs enabled, first handle unvisited primary channels and any pending attempts
+ahead of the first completed refresh or older known DM. Fetch users and the DM
+catalog, then merge the remaining batches by age. Exhausting the bot catalog
+does not prevent DM work with a separately authenticated user. After
+exhaustion, a local `catalog_turn_v1` selection hint in `sync_state` gives the
+blocked catalog priority. Alternate on repeated exhaustion. A DM turn includes
+discovery before the primary catalog. The hint never grants admission,
+certifies coverage, advances freshness or travels in Git snapshots.
+
+Directory and DM failures still allow queued primary refreshes within the
+remaining budget, without suppressing the failure. A malformed page,
+channel-local history limit, repeated page cursor, missing continuation or
+unhandled conversation-local error such as a missing thread in an explicit
+Since scan still fails Sync and preserves the pending interval. Let healthy
+peers proceed without retrying the failed request. Incremental admission still
+refuses unqualified channels before history requests, lets qualified peers
+finish and returns a failure without advancing workspace success. No Slack
+pagination cursor persists.
 
 ### Slack export import
 
@@ -1449,7 +1553,8 @@ publication authority and adds no CLI or Git operation.
 `export prepare --db PATH --selection PATH --out PRIVATE_PLAN`,
 `export build --db PATH --plan PRIVATE_PLAN --out NEW_DIR` and
 `export verify --db PATH --plan PRIVATE_PLAN --dir DIR` require every path
-explicitly. Dispatch precedes default config resolution and the release notifier.
+explicitly. The archive may be an absolute path or a path relative to the working
+directory. Dispatch precedes default config resolution and the release notifier.
 Global `--config` is ignored; export-local `--config` is unsupported. No archive
 initialization, automatic import, sync, Slack or Git operation occurs.
 

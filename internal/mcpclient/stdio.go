@@ -7,32 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/openclaw/slacrawl/internal/config"
 )
 
 type StdioOptions struct {
 	Command         string
 	Args            []string
-	Env             []string
 	EnvAllowlist    []string
 	ProtocolVersion string
-	ClientName      string
-	ClientVersion   string
-}
-
-type stdioResponse struct {
-	ID     json.RawMessage  `json:"id"`
-	Result *json.RawMessage `json:"result"`
-	Error  *rpcError        `json:"error"`
 }
 
 type stdioResult struct {
-	response stdioResponse
+	response rpcEnvelope
 	err      error
 }
 
@@ -40,8 +32,6 @@ type StdioClient struct {
 	cmd             *exec.Cmd
 	stdin           io.WriteCloser
 	protocolVersion string
-	clientName      string
-	clientVersion   string
 	nextID          atomic.Int64
 	writeMu         sync.Mutex
 	pendingMu       sync.Mutex
@@ -58,17 +48,8 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if opts.ProtocolVersion == "" {
-		opts.ProtocolVersion = DefaultProtocolVersion
-	}
-	if opts.ClientName == "" {
-		opts.ClientName = "slacrawl"
-	}
-	if opts.ClientVersion == "" {
-		opts.ClientVersion = "dev"
-	}
 	cmd := exec.CommandContext(ctx, opts.Command, opts.Args...)
-	cmd.Env = stdioEnvironment(opts)
+	cmd.Env = config.ChildEnvironment(opts.EnvAllowlist)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open MCP stdio input: %w", err)
@@ -88,21 +69,14 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 		return nil, fmt.Errorf("start MCP stdio command %q: %w", opts.Command, err)
 	}
 	client := &StdioClient{
-		cmd: cmd, stdin: stdin, protocolVersion: opts.ProtocolVersion,
-		clientName: opts.ClientName, clientVersion: opts.ClientVersion,
-		pending: make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
+		cmd: cmd, stdin: stdin,
+		protocolVersion: opts.ProtocolVersion,
+		pending:         make(map[int64]chan stdioResult), waitCh: make(chan error, 1),
 	}
 	go func() { _, _ = io.Copy(io.Discard, stderr) }()
-	readDone := make(chan struct{})
 	go func() {
-		defer close(readDone)
+		// Wait closes stdout. Drain the child's final response first.
 		client.readLoop(stdout)
-	}()
-	go func() {
-		// cmd.Wait closes the stdout pipe, so let the read loop drain it
-		// first: a server that writes its final response and exits at once
-		// would otherwise have that response turned into a decode error.
-		<-readDone
 		err := cmd.Wait()
 		processErr := errors.New("MCP stdio process exited")
 		if err != nil {
@@ -114,70 +88,8 @@ func NewStdio(ctx context.Context, opts StdioOptions) (*StdioClient, error) {
 	return client, nil
 }
 
-func stdioEnvironment(opts StdioOptions) []string {
-	keys := append([]string{
-		"COMSPEC",
-		"HOME",
-		"LOGNAME",
-		"PATH",
-		"PATHEXT",
-		"SHELL",
-		"SYSTEMROOT",
-		"TEMP",
-		"TMP",
-		"TMPDIR",
-		"USER",
-		"USERNAME",
-		"WINDIR",
-	}, opts.EnvAllowlist...)
-	seen := make(map[string]int, len(keys))
-	env := make([]string, 0, len(keys)+len(opts.Env))
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		value, ok := os.LookupEnv(key)
-		if !ok {
-			continue
-		}
-		seen[key] = len(env)
-		env = append(env, key+"="+value)
-	}
-	for _, item := range opts.Env {
-		key, _, ok := strings.Cut(item, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" {
-			continue
-		}
-		if idx, ok := seen[key]; ok {
-			env[idx] = item
-			continue
-		}
-		seen[key] = len(env)
-		env = append(env, item)
-	}
-	return env
-}
-
 func (c *StdioClient) Initialize(ctx context.Context) error {
-	var result struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": c.protocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": c.clientName, "version": c.clientVersion},
-	}, &result); err != nil {
-		return err
-	}
-	if strings.TrimSpace(result.ProtocolVersion) == "" {
-		return errors.New("MCP initialize response missing protocolVersion")
-	}
-	return c.notify(ctx, "notifications/initialized", map[string]any{})
+	return initialize(ctx, c.protocolVersion, c.call, c.notify)
 }
 
 func (c *StdioClient) ListTools(ctx context.Context) ([]Tool, error) {
@@ -195,30 +107,18 @@ func (c *StdioClient) call(ctx context.Context, method string, params any, out a
 	c.pending[id] = resultCh
 	c.pendingMu.Unlock()
 	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
-		c.removePending(id)
+		c.takePending(id)
 		return err
 	}
 	select {
 	case <-ctx.Done():
-		c.removePending(id)
+		c.takePending(id)
 		return ctx.Err()
 	case result := <-resultCh:
 		if result.err != nil {
 			return result.err
 		}
-		if result.response.Error != nil {
-			return fmt.Errorf("MCP %s JSON-RPC error %d", method, result.response.Error.Code)
-		}
-		if result.response.Result == nil {
-			return fmt.Errorf("MCP %s response missing result", method)
-		}
-		if out == nil {
-			return nil
-		}
-		if err := json.Unmarshal(*result.response.Result, out); err != nil {
-			return fmt.Errorf("decode MCP %s result: invalid response", method)
-		}
-		return nil
+		return result.response.decode(method, out)
 	}
 }
 
@@ -266,7 +166,7 @@ func (c *StdioClient) write(ctx context.Context, value any) error {
 func (c *StdioClient) readLoop(stdout io.Reader) {
 	decoder := json.NewDecoder(bufio.NewReader(stdout))
 	for {
-		var response stdioResponse
+		var response rpcEnvelope
 		if err := decoder.Decode(&response); err != nil {
 			c.failPending(errors.New("decode MCP stdio JSON-RPC response: invalid or closed response stream"))
 			return
@@ -275,20 +175,18 @@ func (c *StdioClient) readLoop(stdout io.Reader) {
 		if len(response.ID) == 0 || json.Unmarshal(response.ID, &id) != nil {
 			continue
 		}
-		c.pendingMu.Lock()
-		resultCh := c.pending[id]
-		delete(c.pending, id)
-		c.pendingMu.Unlock()
-		if resultCh != nil {
+		if resultCh := c.takePending(id); resultCh != nil {
 			resultCh <- stdioResult{response: response}
 		}
 	}
 }
 
-func (c *StdioClient) removePending(id int64) {
+func (c *StdioClient) takePending(id int64) chan stdioResult {
 	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	ch := c.pending[id]
 	delete(c.pending, id)
-	c.pendingMu.Unlock()
+	return ch
 }
 
 func (c *StdioClient) failPending(err error) {

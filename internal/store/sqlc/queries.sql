@@ -1,4 +1,4 @@
--- name: UpsertWorkspace :exec
+-- name: UpsertWorkspace :execrows
 insert into workspaces (id, name, domain, enterprise_id, raw_json, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(id) do update set
@@ -6,7 +6,11 @@ on conflict(id) do update set
   domain=excluded.domain,
   enterprise_id=excluded.enterprise_id,
   raw_json=excluded.raw_json,
-  updated_at=excluded.updated_at;
+  updated_at=excluded.updated_at
+where (workspaces.name is not excluded.name or
+    workspaces.domain is not excluded.domain or
+    workspaces.enterprise_id is not excluded.enterprise_id or
+    workspaces.raw_json is not excluded.raw_json);
 
 -- name: UpsertChannel :execrows
 insert into channels (id, workspace_id, name, kind, topic, purpose, is_private, is_archived, is_shared, is_general, raw_json, updated_at)
@@ -22,7 +26,16 @@ on conflict(id) do update set
   is_general=excluded.is_general,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
-where channels.workspace_id = excluded.workspace_id;
+where channels.workspace_id = excluded.workspace_id
+  and (channels.name is not excluded.name or
+    channels.kind is not excluded.kind or
+    channels.topic is not excluded.topic or
+    channels.purpose is not excluded.purpose or
+    channels.is_private is not excluded.is_private or
+    channels.is_archived is not excluded.is_archived or
+    channels.is_shared is not excluded.is_shared or
+    channels.is_general is not excluded.is_general or
+    channels.raw_json is not excluded.raw_json);
 
 -- name: GetChannelWorkspace :one
 select workspace_id from channels where id = ?;
@@ -39,7 +52,14 @@ on conflict(id) do update set
   is_deleted=excluded.is_deleted,
   raw_json=excluded.raw_json,
   updated_at=excluded.updated_at
-where users.workspace_id = excluded.workspace_id;
+where users.workspace_id = excluded.workspace_id
+  and (users.name is not excluded.name or
+    users.real_name is not excluded.real_name or
+    users.display_name is not excluded.display_name or
+    users.title is not excluded.title or
+    users.is_bot is not excluded.is_bot or
+    users.is_deleted is not excluded.is_deleted or
+    users.raw_json is not excluded.raw_json);
 
 -- name: GetUserWorkspace :one
 select workspace_id from users where id = ?;
@@ -78,41 +98,22 @@ on conflict(channel_id, ts) do update set
   updated_at=excluded.updated_at
 where messages.workspace_id = excluded.workspace_id;
 
--- name: UpsertMessageByPriority :execrows
-insert into messages (
-  channel_id, ts, workspace_id, user_id, subtype, client_msg_id, thread_ts, parent_user_id,
-  text, normalized_text, reply_count, latest_reply, edited_ts, deleted_ts, source_rank,
-  source_name, raw_json, updated_at
-) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-on conflict(channel_id, ts) do update set
-  workspace_id=excluded.workspace_id,
-  user_id=excluded.user_id,
-  subtype=excluded.subtype,
-  client_msg_id=excluded.client_msg_id,
-  thread_ts=excluded.thread_ts,
-  parent_user_id=excluded.parent_user_id,
-  text=excluded.text,
-  normalized_text=excluded.normalized_text,
-  reply_count=excluded.reply_count,
-  latest_reply=excluded.latest_reply,
-  edited_ts=excluded.edited_ts,
-  deleted_ts=excluded.deleted_ts,
-  source_rank=excluded.source_rank,
-  source_name=excluded.source_name,
-  raw_json=excluded.raw_json,
-  updated_at=excluded.updated_at
-where messages.workspace_id = excluded.workspace_id
-  and excluded.source_rank <= messages.source_rank;
+-- name: GetStoredMessage :one
+select * from messages where channel_id = ? and ts = ?;
 
 -- name: GetMessageWorkspace :one
 select workspace_id from messages where channel_id = ? and ts = ?;
 
--- name: TombstoneMessageMentions :exec
+-- name: ActiveMessageMentions :many
+select mention_type, target_id from message_mentions
+where channel_id = ? and ts = ? and deleted_at is null;
+
+-- name: TombstoneMessageMention :exec
 update message_mentions
 set deleted_at = ?, deletion_source = ?, deletion_reason = 'absent_from_authoritative_message_payload', updated_at = ?
-where channel_id = ? and ts = ?;
+where channel_id = ? and ts = ? and mention_type = ? and target_id = ? and deleted_at is null;
 
--- name: UpsertMessageMention :exec
+-- name: UpsertMessageMention :execrows
 insert into message_mentions (channel_id, ts, mention_type, target_id, display_text, updated_at)
 values (?, ?, ?, ?, ?, ?)
 on conflict(channel_id, ts, mention_type, target_id) do update set
@@ -120,7 +121,9 @@ on conflict(channel_id, ts, mention_type, target_id) do update set
   deleted_at=null,
   deletion_source=null,
   deletion_reason=null,
-  updated_at=excluded.updated_at;
+  updated_at=excluded.updated_at
+where (message_mentions.display_text is not excluded.display_text or
+    message_mentions.deleted_at is not null or message_mentions.deletion_source is not null or message_mentions.deletion_reason is not null);
 
 -- name: ListExistingFileMedia :many
 select file_id, coalesce(media_path, '') as media_path,
@@ -129,10 +132,7 @@ select file_id, coalesce(media_path, '') as media_path,
 from message_files
 where channel_id = ? and ts = ?;
 
--- name: DeleteMessageFiles :exec
-delete from message_files where channel_id = ? and ts = ?;
-
--- name: InsertMessageFile :exec
+-- name: InsertMessageFile :execrows
 insert into message_files (
   workspace_id, channel_id, ts, file_id, user_id, name, title, mimetype, filetype,
   pretty_type, mode, size, url_private, url_private_download, permalink, is_public,
@@ -165,7 +165,30 @@ on conflict(channel_id, ts, file_id) do update set
   deletion_source=null,
   deletion_reason=null,
   raw_json=excluded.raw_json,
-  updated_at=excluded.updated_at;
+  updated_at=excluded.updated_at
+where (message_files.workspace_id is not excluded.workspace_id or
+    message_files.user_id is not excluded.user_id or
+    message_files.name is not excluded.name or
+    message_files.title is not excluded.title or
+    message_files.mimetype is not excluded.mimetype or
+    message_files.filetype is not excluded.filetype or
+    message_files.pretty_type is not excluded.pretty_type or
+    message_files.mode is not excluded.mode or
+    message_files.size is not excluded.size or
+    message_files.url_private is not excluded.url_private or
+    message_files.url_private_download is not excluded.url_private_download or
+    message_files.permalink is not excluded.permalink or
+    message_files.is_public is not excluded.is_public or
+    message_files.plain_text is not excluded.plain_text or
+    message_files.preview_plain_text is not excluded.preview_plain_text or
+    message_files.media_path is not excluded.media_path or
+    message_files.content_sha256 is not excluded.content_sha256 or
+    message_files.content_size is not excluded.content_size or
+    message_files.fetched_at is not excluded.fetched_at or
+    message_files.fetch_status is not excluded.fetch_status or
+    message_files.fetch_error is not excluded.fetch_error or
+    message_files.raw_json is not excluded.raw_json or
+    message_files.deleted_at is not null or message_files.deletion_source is not null or message_files.deletion_reason is not null);
 
 -- name: UpdateFileMedia :exec
 update message_files
@@ -195,23 +218,33 @@ select payload_json
 from message_event_heads
 where channel_id = ? and ts = ? and event_type = ? and source_name = ?;
 
+-- name: GetLatestMessageEvent :one
+select e.event_type, e.payload_json, e.id,
+       cast((select max(i.id) from message_events i
+        where i.channel_id = e.channel_id and i.ts = e.ts and i.source_name = e.source_name) as integer) as last_id
+from message_events e
+where e.channel_id = ? and e.ts = ? and e.source_name = ?
+order by rtrim(e.created_at, 'Z') desc, e.id desc limit 1;
+
 -- name: UpsertMessageEventHead :exec
 insert into message_event_heads (channel_id, ts, event_type, source_name, payload_json)
 values (?, ?, ?, ?, ?)
 on conflict(channel_id, ts, event_type, source_name) do update set
-  payload_json = excluded.payload_json;
+  payload_json = excluded.payload_json
+where message_event_heads.payload_json is not excluded.payload_json;
 
 -- name: MarkMessageDeleted :execrows
 update messages
-set deleted_ts = ?,
-    updated_at = ?,
+set deleted_ts = sqlc.arg(deletion),
+    updated_at = sqlc.arg(updated_at),
     normalized_text = case
       when instr(normalized_text, '[deleted]') > 0 then normalized_text
       when trim(normalized_text) = '' then '[deleted]'
       else trim(normalized_text || ' [deleted]')
     end
-where channel_id = ? and ts = ?
-  and workspace_id = ?;
+where channel_id = sqlc.arg(channel_id) and ts = sqlc.arg(ts)
+  and workspace_id = sqlc.arg(workspace_id)
+  and (deleted_ts is not sqlc.arg(deletion) or instr(normalized_text, '[deleted]') = 0);
 
 -- name: GetMessageSearchText :one
 select normalized_text
@@ -223,15 +256,12 @@ insert into sync_state (source_name, entity_type, entity_id, value, updated_at)
 values (?, ?, ?, ?, ?)
 on conflict(source_name, entity_type, entity_id) do update set
   value=excluded.value,
-  updated_at=excluded.updated_at;
+  updated_at=excluded.updated_at
+where sync_state.value is not excluded.value;
 
 -- name: DeleteSyncState :exec
 delete from sync_state
 where source_name = ? and entity_type = ? and entity_id = ?;
-
--- name: DeleteSyncStateByType :exec
-delete from sync_state
-where source_name = ? and entity_type = ?;
 
 -- name: DeleteAPIThreadSkipsIfNoPending :exec
 delete from sync_state
@@ -251,87 +281,23 @@ select count(*)
 from sync_state
 where source_name = ? and entity_type = ?;
 
--- name: CountWorkspaces :one
-select count(*) from workspaces;
-
--- name: CountChannels :one
-select count(*) from channels;
-
--- name: CountUsers :one
-select count(*) from users;
-
--- name: CountMessages :one
-select count(*) from messages;
+-- name: ArchiveCounts :one
+select
+  (select count(*) from workspaces) as workspaces,
+  (select count(*) from channels) as channels,
+  (select count(*) from users) as users,
+  (select count(*) from messages) as messages;
 
 -- name: LastSyncAt :one
 select cast(coalesce(max(updated_at), '') as text) as updated_at
 from sync_state
 where source_name not in ('doctor', 'retention')
+  and not (entity_type = 'catalog_turn_v1' and source_name in ('api-bot', 'api-user'))
   and not (entity_type = 'thread_pending_v1' and source_name in ('api-user', 'mcp'))
   and not (source_name = 'mcp' and entity_type = 'history_work_v1');
 
 -- name: ThreadCoverageState :one
 select value from sync_state where source_name = 'doctor' and entity_type = 'threads' and entity_id = 'coverage';
-
--- name: ListMessagesAll :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspace :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = sqlc.arg(channel_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceChannel :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and channel_id = sqlc.arg(channel_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where channel_id = sqlc.arg(channel_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
-
--- name: ListMessagesByWorkspaceChannelUser :many
-select workspace_id, channel_id, ts, coalesce(user_id, '') as user_id, text, normalized_text, coalesce(thread_ts, '') as thread_ts, coalesce(subtype, '') as subtype
-from messages
-where workspace_id = sqlc.arg(workspace_id)
-  and channel_id = sqlc.arg(channel_id)
-  and user_id = sqlc.arg(user_id)
-order by ts desc
-limit sqlc.arg(limit);
 
 -- name: ListMentions :many
 select m.workspace_id, mm.channel_id, mm.ts, mm.mention_type, mm.target_id, coalesce(mm.display_text, '') as display_text

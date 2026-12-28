@@ -30,7 +30,6 @@ type seedPeer struct {
 	plan         *remote.SlackSeedPlan
 	cursor       string
 	receipts     map[string]remote.ChangeReceipt
-	bodies       map[string][]byte
 	observations []remote.Change
 	complete     bool
 	lose         string
@@ -38,7 +37,7 @@ type seedPeer struct {
 
 func newSeedPeer(t *testing.T) (*seedPeer, *httptest.Server) {
 	t.Helper()
-	p := &seedPeer{receipts: map[string]remote.ChangeReceipt{}, bodies: map[string][]byte{}}
+	p := &seedPeer{receipts: map[string]remote.ChangeReceipt{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer fixture-publisher" {
 			http.Error(w, "route/auth", 400)
@@ -123,7 +122,6 @@ func newSeedPeer(t *testing.T) (*seedPeer, *httptest.Server) {
 			}
 			receipt = remote.ChangeReceipt{App: identity.App, Archive: identity.Archive, BindingID: identity.BindingID, BatchID: id, PayloadSHA256: digest, Sequence: strconv.Itoa(len(p.receipts) + 1), Cursor: id}
 			p.receipts[id] = receipt
-			p.bodies[id] = append([]byte(nil), body...)
 			p.cursor = id
 			p.observations = append(p.observations, observations...)
 			p.complete = p.complete || completes
@@ -400,13 +398,13 @@ func TestSeedOutboxAmbiguousKeysRemainEvidenceOnly(t *testing.T) {
 			peer.mu.Lock()
 			defer peer.mu.Unlock()
 			require.False(t, peer.complete)
-			mentions := 0
+			users := 0
 			for _, c := range peer.observations {
 				if c.Table == "users" {
-					mentions++
+					users++
 				}
 			}
-			require.Equal(t, 3, mentions, "hold must not collapse or discard evidence")
+			require.Equal(t, 3, users, "hold must not collapse or discard evidence")
 		})
 	}
 }

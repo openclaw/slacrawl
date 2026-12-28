@@ -6,12 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/openclaw/slacrawl/internal/config"
 	"github.com/openclaw/slacrawl/internal/store"
 	"github.com/stretchr/testify/require"
 )
@@ -24,13 +21,7 @@ func TestMCPWorkspaceCollisionDiagnosticsAcrossCLIPaths(t *testing.T) {
 	for _, source := range []string{"mcp", "connector"} {
 		for _, collision := range []string{"user", "channel", "message"} {
 			t.Run(source+"/"+collision, func(t *testing.T) {
-				dir := t.TempDir()
-				cfg := config.Default()
-				cfg.DBPath = filepath.Join(dir, "archive.db")
-				cfg.CacheDir = filepath.Join(dir, "cache")
-				cfg.LogDir = filepath.Join(dir, "logs")
-				cfg.Share.RepoPath = filepath.Join(dir, "share")
-				cfg.Share.AutoUpdate = false
+				cfg, configPath := userPrimaryConfig(t)
 				ctx := context.Background()
 				st, err := store.Open(cfg.DBPath)
 				require.NoError(t, err)
@@ -57,61 +48,31 @@ func TestMCPWorkspaceCollisionDiagnosticsAcrossCLIPaths(t *testing.T) {
 				}
 				require.NoError(t, st.Close())
 
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					var request struct {
-						Method string `json:"method"`
-						Params struct {
-							Name string `json:"name"`
-						} `json:"params"`
+				f := &mcpGateway{text: true, noTool: true}
+				f.start(t, &cfg, func(w http.ResponseWriter, r *http.Request, call mcpCoverageCall) map[string]any {
+					channelID := "CLOCAL"
+					if collision == "channel" {
+						channelID = foreignChannel
 					}
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-					var result any
-					switch request.Method {
-					case "initialize":
-						result = map[string]any{"protocolVersion": "2025-03-26"}
-					case "notifications/initialized":
-						w.WriteHeader(http.StatusAccepted)
-						return
-					case "tools/list":
-						result = map[string]any{"tools": []map[string]any{{"name": "slack_search_channels"}, {"name": "slack_search_users"}, {"name": "slack_read_channel"}}}
-					case "tools/call":
-						channelID := "CLOCAL"
-						if collision == "channel" {
-							channelID = foreignChannel
+					payload := map[string]any{}
+					switch call.Name {
+					case "slack_search_channels":
+						payload["results"] = "### Result 1\nChannel ID: " + channelID + "\nName: test\nIs Private: false"
+					case "slack_search_users":
+						if collision == "user" {
+							payload["results"] = "### Result 1\nUser ID: " + foreignUser + "\nName: test"
 						}
-						payload := map[string]any{}
-						switch request.Params.Name {
-						case "slack_search_channels":
-							payload["results"] = "### Result 1\nChannel ID: " + channelID + "\nName: test\nIs Private: false"
-						case "slack_search_users":
-							if collision == "user" {
-								payload["results"] = "### Result 1\nUser ID: " + foreignUser + "\nName: test"
-							}
-						case "slack_read_channel":
-							payload["messages"] = "Channel: test (" + channelID + ")"
-							if collision == "message" {
-								// Admission now rejects this foreign header before either
-								// message can reach persistence.
-								payload["messages"] = "Channel: test (" + foreignChannel + ")\n\n=== Message from test (" + foreignUser + ") at 2024-03-09T16:00:00Z === \nMessage TS: 1710000000.000002\n" + canary + "\n\n=== Message from test (" + foreignUser + ") at 2024-03-09T16:00:00Z === \nMessage TS: 1710000000.000001\n" + canary
-							}
-						default:
-							t.Fatalf("unexpected tool %q", request.Params.Name)
+					case "slack_read_channel":
+						payload["messages"] = "Channel: test (" + channelID + ")"
+						if collision == "message" {
+
+							payload["messages"] = "Channel: test (" + foreignChannel + ")\n\n=== Message from test (" + foreignUser + ") at 2024-03-09T16:00:00Z === \nMessage TS: 1710000000.000002\n" + canary + "\n\n=== Message from test (" + foreignUser + ") at 2024-03-09T16:00:00Z === \nMessage TS: 1710000000.000001\n" + canary
 						}
-						raw, err := json.Marshal(payload)
-						require.NoError(t, err)
-						result = map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}
 					default:
-						t.Fatalf("unexpected method %q", request.Method)
+						t.Errorf("unexpected tool %q", call.Name)
 					}
-					require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result}))
-				}))
-				defer server.Close()
-				cfg.Slack.MCP.Enabled = true
-				cfg.Slack.MCP.BaseURL = server.URL
-				cfg.Slack.MCP.TokenEnv = "SLACRAWL_MCP_DIAGNOSTIC_TOKEN"
-				cfg.Slack.MCP.ConnectorID = ""
-				t.Setenv("SLACRAWL_MCP_DIAGNOSTIC_TOKEN", "synthetic-token")
-				configPath := filepath.Join(dir, "config.toml")
+					return payload
+				})
 				require.NoError(t, cfg.Save(configPath))
 				var stdout, stderr bytes.Buffer
 				app := &App{Stdout: &stdout, Stderr: &stderr}

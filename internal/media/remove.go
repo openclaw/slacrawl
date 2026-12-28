@@ -9,7 +9,7 @@ import (
 )
 
 func ValidateCachedFile(cacheDir, mediaPath string) error {
-	_, _, err := cachedRegularFile(cacheDir, mediaPath)
+	_, _, _, err := verifiedFile(cacheDir, mediaPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -17,7 +17,7 @@ func ValidateCachedFile(cacheDir, mediaPath string) error {
 }
 
 func RemoveCachedFile(cacheDir, mediaPath string) (bool, error) {
-	root, target, err := cachedRegularFile(cacheDir, mediaPath)
+	root, target, _, err := verifiedFile(cacheDir, mediaPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -31,17 +31,8 @@ func RemoveCachedFile(cacheDir, mediaPath string) (bool, error) {
 	return true, nil
 }
 
-func cachedRegularFile(cacheDir, mediaPath string) (string, string, error) {
-	root, target, _, err := verifiedFile(cacheDir, mediaPath)
-	return root, target, err
-}
-
-// VerifiedFile returns the resolved on-disk path and FileInfo for mediaPath
-// under base's media root, enforcing the containment invariant on the real
-// filesystem: the root itself may be a symlink (resolved once), every
-// directory component below it must be a real directory — never a symlink —
-// and the target must be a regular file. This is the single owner of that
-// walk; the share export/import paths and the cache read paths all use it.
+// VerifiedFile allows a symlink at the media root only. Descendants must
+// be real directories ending in a regular file.
 func VerifiedFile(base, mediaPath string) (string, os.FileInfo, error) {
 	_, target, info, err := verifiedFile(base, mediaPath)
 	return target, info, err
@@ -55,17 +46,18 @@ func verifiedFile(base, mediaPath string) (string, string, os.FileInfo, error) {
 	if err != nil {
 		return "", "", nil, err
 	}
-	relative, err := filepath.Rel(filepath.Clean(filepath.Join(base, cacheSubdir)), target)
+	mediaRoot := filepath.Join(base, cacheSubdir)
+	relative, err := filepath.Rel(mediaRoot, target)
 	if err != nil {
 		return "", "", nil, err
 	}
-	root, err := ResolveRoot(filepath.Clean(filepath.Join(base, cacheSubdir)))
+	root, err := ResolveRoot(mediaRoot)
 	if err != nil {
 		return "", "", nil, err
 	}
 	target = filepath.Join(root, relative)
 	current := root
-	parts := splitPath(relative)
+	parts := strings.Split(relative, string(filepath.Separator))
 	for _, part := range parts[:len(parts)-1] {
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
@@ -84,20 +76,6 @@ func verifiedFile(base, mediaPath string) (string, string, os.FileInfo, error) {
 		return "", "", nil, fmt.Errorf("cached media %q is not a regular file", mediaPath)
 	}
 	return root, target, info, nil
-}
-
-func splitPath(path string) []string {
-	volume := filepath.VolumeName(path)
-	path = path[len(volume):]
-	parts := []string{}
-	for path != "." && path != string(filepath.Separator) && path != "" {
-		dir, file := filepath.Split(path)
-		if file != "" {
-			parts = append([]string{file}, parts...)
-		}
-		path = filepath.Clean(dir)
-	}
-	return parts
 }
 
 func removeEmptyMediaParents(root, dir string) {

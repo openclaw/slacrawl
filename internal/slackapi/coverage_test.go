@@ -21,7 +21,6 @@ func TestHistoryCoverageRetriesIncompleteInterval(t *testing.T) {
 		t.Run(map[bool]string{false: "history page", true: "thread"}[threadFailure], func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer st.Close()
 			now := time.Unix(1710000200, 0).UTC()
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "test", UpdatedAt: now}))
 			// Desktop observations do not establish API coverage.
@@ -100,7 +99,6 @@ func TestHistoryCoverageAdvancesEmptyAndSparseScans(t *testing.T) {
 		t.Run(messages, func(t *testing.T) {
 			ctx := context.Background()
 			st := mustStore(t)
-			defer st.Close()
 			now := time.Unix(1710000200, 123456000).UTC()
 			channel := slack.Channel{GroupConversation: slack.GroupConversation{Conversation: slack.Conversation{ID: "C123"}}}
 			require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", UpdatedAt: now}))
@@ -131,7 +129,6 @@ func TestHistoryCoverageAdvancesEmptyAndSparseScans(t *testing.T) {
 func TestHistoryCoverageScopeAndExplicitBounds(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer st.Close()
 	pending := "1700000000.000000"
 	for _, owner := range []struct{ workspace, channel string }{{"T123", "C123"}, {"T999", "C999"}, {"Tnew", "CNEW"}} {
 		require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: owner.channel, WorkspaceID: owner.workspace}))
@@ -161,7 +158,6 @@ func TestHistoryCoverageScopeAndExplicitBounds(t *testing.T) {
 func TestRepairWorkspaceRetriesPendingHistory(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer st.Close()
 	now := time.Unix(1710000200, 0).UTC()
 	require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "T123", Name: "test", UpdatedAt: now}))
 	require.NoError(t, st.UpsertMessage(ctx, store.Message{

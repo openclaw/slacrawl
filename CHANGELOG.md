@@ -2,11 +2,58 @@
 
 ## Unreleased
 
-- Stop checking cached files as soon as `files --missing` has found the requested number of results.
+- Stop checking cached files as soon as `files --missing` has found the requested number of results. (#357)
 
+## 0.14.0 - 2026-12-24
+
+**Highlights:** Slack sync no longer adds tens of thousands of repeated events a day when Slack generates new block IDs on every fetch.
+
+Cleanup reduced one test archive from about 751,000 events to 21,000 and from 2.6 GB to 1.1 GB. All messages stayed identical.
+
+Stop `slacrawl watch` and all sync jobs until cleanup finishes. If you share an archive, merge outstanding history first.
+Back up the archive before cleanup and keep the backup. A later merge cannot recover removed events.
+
+Close other readers and allow up to twice the archive size in free space.
+
+Preview with `slacrawl purge --dedupe-message-events`. To remove repeats and reclaim disk space, run `slacrawl purge --dedupe-message-events --force --vacuum`.
+
+- Sync skips unchanged rows and ignores generated block IDs to keep archives and shares smaller. It still tracks Slack Desktop reactions and deletions.
+- Windows source builds find Slack caches for both the installer and Microsoft Store versions when the path is blank. Thanks @vkehfdl1 (#299).
+- Text output shows control characters in names and messages as codes and keeps labels on one line.
+- With CrawlKit 0.20.1, `slacrawl tui` keeps your selection on refresh and shows the controls in shorter terminals.
+
+## 0.13.2 - 2026-12-22
+
+**Highlights:** Fix two causes of data loss. Since v0.7.2, an empty `--config` could make `purge --force` delete messages from the default archive. Since v0.7.8, `update --restore` could delete local-only messages when `--ref` was blank or an unfinished option consumed a help request such as `--branch --help`.
+
+If your script relies on a default, omit the option instead of passing an empty value. If the script requires a specific archive or snapshot, stop when the path or ref is blank.
+
+- Reject blank CLI values and honor help before running commands. An empty `--config` could purge messages across workspaces in the default archive, and `update --restore` could delete local messages on a blank `--ref` or a help request.
+
+## 0.13.1 - 2026-12-22
+
+**Highlights:** Scheduled syncs can now wait up to 15 minutes per workspace for Slack rate limits to clear. If time runs out, the next run starts with unfinished channels.
+
+- Let scheduled Slack API syncs wait through repeated rate limits, report incomplete channels on exhaustion and resume unfinished work first.
+
+## 0.13.0 - 2026-12-22
+
+**Highlights:** Sync now stops with an error when a stray argument, missing flag value or empty scope could drop a channel or workspace filter and sync more than intended.
+
+- Reject stray CLI arguments, missing flag values and empty sync scopes before they can silently drop channel or workspace filters. Attach flag-like values with `=`, as in `--exclude-channels=-internal`.
+- Allow `[[workspaces]]` and `[[providers]]` tables to be appended directly to a fresh `init` config.
+- Fix relative `--db` paths in `export prepare`, `build` and `verify` while keeping the archive read-only.
+- Install Cloudsmith CLI 1.32.3 in an isolated Python environment for optional APT and RPM publishing.
+- Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
+
+## 0.12.1 - 2026-12-21
+
+**Highlights:** Fix intermittent SQLite lock errors when multiple processes open the same delivery outbox. Apply a CodeQL security update in CI.
+
+- Retry transient SQLite lock conflicts when concurrent delivery outbox opens switch the journal to WAL.
+- Update the OS keyring, terminal and date formatting dependencies, container images, and CI tools, including the CodeQL security fix. Thanks @dependabot (#360–#364).
 - Restore SQLite's required libc version instead of selecting a newer, independently upgraded runtime.
 - Refresh Crawlkit, terminal and Go support dependencies, security tools, and CI actions; build with Go 1.27.5 while retaining the Go 1.27.0 minimum and dependency cooldown. Thanks @dependabot (#353).
-
 - Refresh Crawlkit, SQLite, terminal dependencies, and CodeQL; keep the TruffleHog action and scanner aligned at 3.100.1. Thanks @dependabot!
 
 ## 0.12.0 - 2026-11-26

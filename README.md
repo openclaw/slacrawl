@@ -75,7 +75,7 @@ Every source feeds the same SQLite archive and search index.
 | Source | Command | Use it for |
 | --- | --- | --- |
 | Slack API | `slacrawl sync --source bot` | Token-backed channel history, users, threads, and incremental refreshes |
-| Slack Desktop | `slacrawl sync --source wiretap` | Read-only recovery from local macOS or Linux desktop caches |
+| Slack Desktop | `slacrawl sync --source wiretap` | Read-only recovery from local desktop caches on macOS and Linux, plus [Windows path detection](docs/desktop-mode.md#path-detection) for source builds |
 | MCP connector | `slacrawl sync --source mcp --workspace T01234567` | Connector-backed history without a direct Slack API integration |
 | External provider | `slacrawl sync --source provider:archive --workspace T01234567` | A trusted local JSONL adapter for another archive |
 | Slack export | `slacrawl import <path> --workspace T01234567` | ZIP or directory exports |
@@ -226,6 +226,8 @@ slacrawl sync --source bot
 
 Use `--latest-only` to update only channels that already have local history, `tail` for Socket Mode events, or `watch` for recurring desktop-cache refreshes. Ordinary incremental sync preserves retention cutoffs; `--full`, an older explicit `--since`, desktop ingestion, or imports can deliberately restore older records.
 
+Scheduled API syncs can wait up to 15 minutes per workspace for Slack rate limits. If the wait budget runs out, rerun the same command. Sync prioritizes unfinished channels and keeps completed pages. See [rate limits and resuming sync](docs/commands.md#rate-limits-and-resuming-sync).
+
 API sync retains valid fetched pages but reports an error when Slack still signals more results without a continuation cursor, or reports a history/message limit. The attempted interval stays pending instead of advancing successful coverage. See [API history completeness](docs/configuration.md#api-history-completeness).
 
 ## Share an archive
@@ -242,6 +244,8 @@ See [Git archive sharing](docs/git-archive-sharing.md) for publisher and subscri
 slacrawl purge --older-than 90d
 slacrawl purge --older-than 90d --force --vacuum
 ```
+
+Use `slacrawl purge --dedupe-message-events` without a cutoff to preview repeated Slack API and Desktop events. Add `--force --vacuum` after backing up to remove repeats and reclaim space while keeping messages and real changes. This also removes repeats caused by Slack regenerating block IDs. The private change journal stays intact.
 
 Threads are retained or removed as a unit based on the parent timestamp. See [Retention purge](docs/retention.md) for workspace scoping, message-event compaction, cached media, and git-backed archive behavior.
 

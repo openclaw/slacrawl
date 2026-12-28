@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"strings"
 	"time"
 
@@ -12,22 +11,7 @@ import (
 
 // Cloud health describes the archive reader. Local Slack credentials, desktop
 // discovery and SQLite checks cannot establish the remote archive's health.
-func (a *App) runRemoteHealth(ctx context.Context, cfg config.Config, command string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet(command, flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	jsonOut := fs.Bool("json", false, "write remote archive status JSON")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New(command + " takes flags only")
-	}
-	if *jsonOut {
-		format = FormatJSON
-	}
+func (a *App) runRemoteHealth(ctx context.Context, cfg config.Config, command string, format OutputFormat) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	client, err := newRemoteClient(cfg)

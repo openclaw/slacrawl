@@ -19,7 +19,7 @@ func TestSyncCoveragePublicationKeepsNewerPending(t *testing.T) {
 			t.Run(source+"/"+order, func(t *testing.T) {
 				ctx := context.Background()
 				olderStore, newerStore := historyAttemptStores(t)
-				_, err := olderStore.DB().ExecContext(ctx, "insert into sync_state values ('doctor','threads','coverage','full','2000-01-01T00:00:00Z')")
+				_, err := olderStore.DB().ExecContext(ctx, "insert into sync_state values ('doctor','threads','coverage','partial','2000-01-01T00:00:00Z')")
 				require.NoError(t, err)
 				const markerQuery = "select value,updated_at from sync_state where source_name='doctor' and entity_type='threads' and entity_id='coverage'"
 				marker, err := olderStore.QueryReadOnly(ctx, markerQuery)

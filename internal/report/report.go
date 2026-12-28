@@ -43,17 +43,13 @@ type RankedCount struct {
 }
 
 func Build(ctx context.Context, s *store.Store, opts Options) (ActivityReport, error) {
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	report := ActivityReport{GeneratedAt: now.UTC()}
+	report := ActivityReport{GeneratedAt: reportTime(opts.Now)}
 	if err := scanTotals(ctx, s.DB(), &report); err != nil {
 		return ActivityReport{}, err
 	}
 	anchor := report.LatestMessageAt
 	if anchor.IsZero() {
-		anchor = now.UTC()
+		anchor = report.GeneratedAt
 	}
 	windows := []struct {
 		label string
@@ -125,18 +121,21 @@ select
 	return nil
 }
 
+// Activity uses whole seconds relative to the latest archived message.
+const activitySinceSQL = `m.ts not like 'draft:%'
+  and instr(m.ts, '.') > 0
+  and cast(substr(m.ts, 1, instr(m.ts, '.') - 1) as integer) >= ?`
+
 func scanWindow(ctx context.Context, db *sql.DB, label string, since time.Time) (WindowStats, error) {
 	stats := WindowStats{Label: label, Since: since.UTC()}
-	cutoff := since.UTC().Unix()
+	cutoff := since.Unix()
 	if err := db.QueryRowContext(ctx, `
 select
 	count(*),
 	count(distinct nullif(user_id, '')),
 	count(distinct nullif(channel_id, ''))
-from messages
-where ts not like 'draft:%'
-  and instr(ts, '.') > 0
-  and cast(substr(ts, 1, instr(ts, '.') - 1) as integer) >= ?
+from messages m
+where `+activitySinceSQL+`
 `, cutoff).Scan(&stats.Messages, &stats.ActiveAuthors, &stats.ActiveChannels); err != nil {
 		return WindowStats{}, fmt.Errorf("scan %s stats: %w", label, err)
 	}
@@ -148,48 +147,44 @@ func topChannels(ctx context.Context, db *sql.DB, since time.Time, limit int) ([
 select coalesce(nullif(c.name, ''), m.channel_id) as name, count(*) as total
 from messages m
 left join channels c on c.id = m.channel_id and c.workspace_id = m.workspace_id
-where m.ts not like 'draft:%'
-  and instr(m.ts, '.') > 0
-  and cast(substr(m.ts, 1, instr(m.ts, '.') - 1) as integer) >= ?
+where `+activitySinceSQL+`
 group by m.workspace_id, m.channel_id, coalesce(nullif(c.name, ''), m.channel_id)
 order by total desc, name asc
 limit ?
-`, since.UTC().Unix(), limit)
+`, since.Unix(), limit)
 }
 
-func topAuthors(ctx context.Context, db *sql.DB, since time.Time, limit int) ([]RankedCount, error) {
-	return ranked(ctx, db, `
-select
-	coalesce(
+const authorNameSQL = `coalesce(
 		nullif(u.display_name, ''),
 		nullif(u.real_name, ''),
 		nullif(u.name, ''),
 		nullif(m.user_id, ''),
 		'unknown'
-	) as name,
+	)`
+
+func topAuthors(ctx context.Context, db *sql.DB, since time.Time, limit int) ([]RankedCount, error) {
+	return ranked(ctx, db, `
+select
+	`+authorNameSQL+` as name,
 	count(*) as total
 from messages m
 left join users u on u.id = m.user_id and u.workspace_id = m.workspace_id
-where m.ts not like 'draft:%'
-  and instr(m.ts, '.') > 0
-  and cast(substr(m.ts, 1, instr(m.ts, '.') - 1) as integer) >= ?
+where `+activitySinceSQL+`
 group by m.workspace_id, m.user_id, name
 order by total desc, name asc
 limit ?
-`, since.UTC().Unix(), limit)
+`, since.Unix(), limit)
 }
 
 func busiestDays(ctx context.Context, db *sql.DB, since time.Time, limit int) ([]RankedCount, error) {
 	return ranked(ctx, db, `
 select strftime('%Y-%m-%d', cast(substr(ts, 1, instr(ts, '.') - 1) as integer), 'unixepoch') as name, count(*) as total
-from messages
-where ts not like 'draft:%'
-  and instr(ts, '.') > 0
-  and cast(substr(ts, 1, instr(ts, '.') - 1) as integer) >= ?
+from messages m
+where `+activitySinceSQL+`
 group by strftime('%Y-%m-%d', cast(substr(ts, 1, instr(ts, '.') - 1) as integer), 'unixepoch')
 order by total desc, name desc
 limit ?
-`, since.UTC().Unix(), limit)
+`, since.Unix(), limit)
 }
 
 func ranked(ctx context.Context, db *sql.DB, query string, args ...any) ([]RankedCount, error) {

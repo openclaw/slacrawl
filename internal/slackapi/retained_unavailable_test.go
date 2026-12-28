@@ -89,7 +89,6 @@ func TestUnavailableRetainedRootDoesNotBlockHealthyWork(t *testing.T) {
 func TestUnavailableScopedThreadStillFails(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	client := primaryOwnerClient(t, config.Tokens{Bot: "fixture-bot", User: "fixture-user"}, func(r *http.Request, _ url.Values) (any, error) {
 		switch r.URL.Path {
 		case "/conversations.history":
@@ -111,7 +110,6 @@ func TestUnavailableScopedThreadStillFails(t *testing.T) {
 func TestUnavailableRetainedRootKeepsFullSyncPartialAfterConcurrentCompletion(t *testing.T) {
 	ctx := context.Background()
 	st := mustStore(t)
-	defer func() { require.NoError(t, st.Close()) }()
 	const root = "1710000001.000000"
 	retainedOwnerSeed(t, st, root)
 	require.NoError(t, st.SetSyncState(ctx, SourceUser, "thread_skip", "T123|legacy", "retained warning"))

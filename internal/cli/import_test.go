@@ -15,6 +15,71 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
+func TestExportMessageFilesAndMentions(t *testing.T) {
+	now := time.Unix(123, 0).UTC()
+	raw := map[string]any{
+		"ts": "123.000001", "user": "U1", "text": "ping <@U2|bob> in <#C2|dev>",
+		"files": []any{
+			map[string]any{"title": "no ID"},
+			map[string]any{"id": "F1", "title": "draft"},
+			map[string]any{"id": "F2", "user": "U2", "plain_text": "review"},
+		},
+	}
+	msg, mentions, ok := toStoreMessage("T1", "C1", raw, now)
+	require.True(t, ok)
+	require.Equal(t, []store.Mention{
+		{Type: "user", TargetID: "U2", DisplayText: "bob"},
+		{Type: "channel", TargetID: "C2", DisplayText: "dev"},
+	}, mentions)
+	require.Len(t, msg.Files, 2)
+	require.Equal(t, "F1", msg.Files[0].FileID)
+	require.Equal(t, "U1", msg.Files[0].UserID)
+	require.Equal(t, "U2", msg.Files[1].UserID)
+	require.Equal(t, "review", msg.Files[1].PlainText)
+
+	delete(raw, "files")
+	msg, _, ok = toStoreMessage("T1", "C1", raw, now)
+	require.True(t, ok)
+	require.Equal(t, []store.MessageFile{}, msg.Files)
+}
+
+func TestExportMessageKeepsOriginalPayloadAndParsedMetadata(t *testing.T) {
+	raw := map[string]any{
+		"ts": "42.000001", "thread_ts": "41.000001", "text": "  note  ",
+		"edited": map[string]any{"ts": " 43.000001 "}, "reply_count": "2",
+		"latest_reply": "44.000001", "client_msg_id": "M1", "type": "message_changed",
+		"extra_field": true,
+	}
+	msg, _, ok := toStoreMessage("T1", "C1", raw, time.Unix(42, 0))
+	require.True(t, ok)
+	require.Equal(t, "  note  ", msg.Text)
+	require.Equal(t, "message_changed", msg.Subtype)
+	require.Equal(t, "M1", msg.ClientMsgID)
+	require.Equal(t, "43.000001", msg.EditedTS)
+	require.Equal(t, 2, msg.ReplyCount)
+	require.Equal(t, "44.000001", msg.LatestReply)
+	require.Contains(t, msg.NormalizedText, "[edited]")
+	require.Contains(t, msg.NormalizedText, "[thread-reply]")
+	body, err := json.Marshal(raw)
+	require.NoError(t, err)
+	require.Equal(t, string(body), msg.RawJSON)
+}
+
+func TestImportRechecksMessageOwnerBeforeSkipping(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "archive.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	message, mentions, ok := toStoreMessage("T1", "C1", map[string]any{"ts": "19", "text": "original"}, time.Now().UTC())
+	require.True(t, ok)
+	require.NoError(t, db.UpsertMessage(ctx, message, mentions))
+	message.WorkspaceID = "T2"
+	for _, force := range []bool{false, true} {
+		_, err := shouldSkipMessage(ctx, db, &message, force)
+		require.ErrorContains(t, err, "another workspace")
+	}
+}
+
 func TestImportCommandJSON(t *testing.T) {
 	tmp := t.TempDir()
 	configPath := filepath.Join(tmp, "config.toml")

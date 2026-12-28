@@ -3,12 +3,8 @@ package slackmcp
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/openclaw/slacrawl/internal/store"
@@ -75,53 +71,25 @@ func TestPersistenceDiagnosticsPreserveUnrelatedErrors(t *testing.T) {
 func TestSyncDiagnosticsExcludeReturnedConversationIdentity(t *testing.T) {
 	for _, failThread := range []bool{false, true} {
 		t.Run(fmt.Sprintf("thread=%v", failThread), func(t *testing.T) {
-			t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var request struct {
-					Method string `json:"method"`
-					Params struct {
-						Name string `json:"name"`
-					} `json:"params"`
-				}
-				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-				switch request.Method {
-				case "initialize":
-					writeRPCResult(t, w, map[string]any{"protocolVersion": "2025-03-26"})
-				case "notifications/initialized":
-					w.WriteHeader(http.StatusAccepted)
-				case "tools/list":
-					writeRPCResult(t, w, map[string]any{"tools": []map[string]any{
-						{"name": "slack_list_channels"}, {"name": "slack_get_users"},
-						{"name": "slack_get_channel_history"}, {"name": "slack_get_thread_replies"},
-					}})
-				case "tools/call":
-					switch request.Params.Name {
-					case "slack_list_channels":
-						writeToolText(t, w, map[string]any{"ok": true, "channels": []map[string]any{{"id": diagnosticCanary, "name": "test"}}})
-					case "slack_get_users":
-						writeToolText(t, w, map[string]any{"ok": true, "members": []any{}})
-					case "slack_get_channel_history":
-						if failThread {
-							writeToolText(t, w, map[string]any{"ok": true, "messages": []map[string]any{{"ts": diagnosticNumber, "text": "root", "reply_count": 1}}})
-						} else {
-							writeToolText(t, w, map[string]any{"error": diagnosticCanary})
-						}
-					case "slack_get_thread_replies":
-						writeToolText(t, w, map[string]any{"error": diagnosticCanary})
-					default:
-						t.Fatalf("unexpected tool %q", request.Params.Name)
+			server := admissionGateway(t, true, func(name string, _ map[string]any) map[string]any {
+				switch name {
+				case "slack_list_channels":
+					return map[string]any{"ok": true, "channels": []map[string]any{{"id": diagnosticCanary, "name": "test"}}}
+				case "slack_get_users":
+					return map[string]any{"ok": true, "members": []any{}}
+				case "slack_get_channel_history":
+					if failThread {
+						return map[string]any{"ok": true, "messages": []map[string]any{{"ts": diagnosticNumber, "text": "root", "reply_count": 1}}}
 					}
+				case "slack_get_thread_replies":
 				default:
-					t.Fatalf("unexpected method %q", request.Method)
+					t.Errorf("unexpected tool %q", name)
 				}
-			}))
+				return map[string]any{"error": diagnosticCanary}
+			})
 			defer server.Close()
-			st, err := store.Open(filepath.Join(t.TempDir(), "archive.db"))
-			require.NoError(t, err)
-			defer func() { require.NoError(t, st.Close()) }()
-			cfg := testMCPConfig(server.URL)
-			cfg.ConnectorID = ""
-			_, err = Sync(context.Background(), st, Options{WorkspaceID: "T123", Config: cfg, Full: true})
+			st := admissionStore(t)
+			_, err := Sync(t.Context(), st, Options{WorkspaceID: "T123", Config: admissionConfig(t, server), Full: true})
 			if failThread {
 				require.ErrorContains(t, err, "read MCP thread:")
 			} else {

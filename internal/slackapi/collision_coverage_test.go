@@ -369,7 +369,11 @@ func TestRetainedHistoryCoverageScope(t *testing.T) {
 					key, raw = "[ \"TOTHER\",\"COLD\",\"\"]", "private-history-canary"
 				}
 				require.NoError(t, st.SetSyncState(ctx, source, kind, key, raw))
-				require.NoError(t, st.SetSyncState(ctx, "doctor", "threads", "coverage", "full"))
+				initial := "full"
+				if operation == "sync" && (mode == "foreign-complete" || mode == "unrelated") {
+					initial = "partial"
+				}
+				require.NoError(t, st.SetSyncState(ctx, "doctor", "threads", "coverage", initial))
 				_, err := st.DB().ExecContext(ctx, "update sync_state set updated_at='2000-01-01T00:00:00Z' where source_name='doctor' and entity_type='threads'")
 				require.NoError(t, err)
 				const markerQuery = "select value,updated_at from sync_state where source_name='doctor' and entity_type='threads' and entity_id='coverage'"

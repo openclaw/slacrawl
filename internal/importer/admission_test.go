@@ -49,9 +49,7 @@ func TestPreparedExportClassification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeFixtureZIP(t, map[string]string{tc.role + ".json": `[{"id":"NOTAPREFIX","name":"room"` + tc.flags + `}]`, "room/1.json": `[{"ts":"1","text":"kept"}]`})
-			ex, err := Open(path)
-			require.NoError(t, err)
-			defer ex.Close()
+			ex := openTestExport(t, path)
 			plan, err := ex.Prepare("T1", admission.Exclude)
 			if tc.rejected {
 				require.Error(t, err)
@@ -98,9 +96,7 @@ func TestPreparedExportDMVetoIncludesEveryCatalogOccurrence(t *testing.T) {
 					}
 					files["channels.json"] = "[" + strings.Join(rows, ",") + "]"
 				}
-				ex, err := Open(writeFixtureZIP(t, files))
-				require.NoError(t, err)
-				defer ex.Close()
+				ex := openTestExport(t, writeFixtureZIP(t, files))
 				plan, err := ex.Prepare("T1", admission.Exclude)
 				require.NoError(t, err)
 				require.Empty(t, plan.Channels())
@@ -134,11 +130,11 @@ func TestPreparedExportIdentityBeforeTimestampAndProjection(t *testing.T) {
 					catalog["latest"] = raw
 					raw = map[string]any{"ts": "1"}
 				}
-				cat, _ := json.Marshal([]any{catalog})
-				body, _ := json.Marshal([]any{raw})
-				ex, err := Open(writeFixtureZIP(t, map[string]string{"channels.json": string(cat), "room/1.json": string(body)}))
+				cat, err := json.Marshal([]any{catalog})
 				require.NoError(t, err)
-				defer ex.Close()
+				body, err := json.Marshal([]any{raw})
+				require.NoError(t, err)
+				ex := openTestExport(t, writeFixtureZIP(t, map[string]string{"channels.json": string(cat), "room/1.json": string(body)}))
 				plan, err := ex.Prepare("T1", policy)
 				if err == nil {
 					err = plan.Scan(context.Background(), func(ChannelInfo, MessageEnvelope) error { return nil })
@@ -149,9 +145,7 @@ func TestPreparedExportIdentityBeforeTimestampAndProjection(t *testing.T) {
 			})
 		}
 	}
-	ex, err := Open(writeFixtureZIP(t, map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": `[{"channel":"C1","context_team_id":"T1","team":"TEXTERNAL","user_team":"TEXTERNAL","latest":{"channel":"COTHER"},"files":[{"shares":{"COTHER":[]}}],"attachments":[{"channel":"COTHER"}],"previous":{"channel":"C1"},"ts":"1"}]`}))
-	require.NoError(t, err)
-	defer ex.Close()
+	ex := openTestExport(t, writeFixtureZIP(t, map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": `[{"channel":"C1","context_team_id":"T1","team":"TEXTERNAL","user_team":"TEXTERNAL","latest":{"channel":"COTHER"},"files":[{"shares":{"COTHER":[]}}],"attachments":[{"channel":"COTHER"}],"previous":{"channel":"C1"},"ts":"1"}]`}))
 	plan, err := ex.Prepare("T1", admission.Exclude)
 	require.NoError(t, err)
 	require.NoError(t, plan.Scan(context.Background(), func(ChannelInfo, MessageEnvelope) error { return nil }))
@@ -185,9 +179,7 @@ func TestPreparedExportLocatorOwnership(t *testing.T) {
 					require.NoError(t, os.Symlink("direct", filepath.Join(root, "C1")))
 				}
 			}
-			ex, err := Open(root)
-			require.NoError(t, err)
-			defer ex.Close()
+			ex := openTestExport(t, root)
 			plan, err := ex.Prepare("T1", admission.Exclude)
 			if mode != "same-owner" {
 				require.Error(t, err)
@@ -214,9 +206,7 @@ func TestPreparedExportFrozenFilesAndFallback(t *testing.T) {
 				idBody = "invalid unused fallback"
 			}
 			root := writeFixtureDir(t, map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": nameBody, "C1/1.json": idBody})
-			ex, err := Open(root)
-			require.NoError(t, err)
-			defer ex.Close()
+			ex := openTestExport(t, root)
 			plan, err := ex.Prepare("T1", admission.Default)
 			require.NoError(t, err)
 			require.NoError(t, plan.Scan(context.Background(), func(ChannelInfo, MessageEnvelope) error { return nil }))
@@ -281,9 +271,7 @@ func (s *replaceAfterOpenFS) Open(name string) (fs.File, error) {
 }
 func TestPreparedExportDecodesVerifiedOpenHandle(t *testing.T) {
 	root := writeFixtureDir(t, map[string]string{"channels.json": `[{"id":"C1","name":"room"}]`, "room/1.json": `[{"ts":"1","text":"original"}]`, "replacement": `[{"ts":"2","text":"replacement"}]`})
-	ex, err := Open(root)
-	require.NoError(t, err)
-	defer ex.Close()
+	ex := openTestExport(t, root)
 	ex.fs = &replaceAfterOpenFS{FS: ex.fs, target: filepath.Join(root, "room", "1.json"), replacement: filepath.Join(root, "replacement")}
 	plan, err := ex.Prepare("T1", admission.Default)
 	require.NoError(t, err)
@@ -323,19 +311,12 @@ func TestExportZIPRejectsAmbiguousEntriesAndSharedSpans(t *testing.T) {
 			switch mode {
 			case "shared-payload":
 				copy(blob[direct+42:direct+46], blob[headers["room/1.json"]+42:headers["room/1.json"]+46])
-			case "duplicate", "normalized", "insecure-path":
-				// Both replacement names are the same length as direct/1.json.
-				replacement := "room/../1.json"
-				if mode == "duplicate" {
-					replacement = "room/1.json"
-					blob = replaceZIPCentralName(t, blob, direct, replacement)
-				}
-				if mode == "normalized" {
-					blob = replaceZIPCentralName(t, blob, direct, "room/./1.json")
-				}
-				if mode == "insecure-path" {
-					blob = replaceZIPCentralName(t, blob, direct, "../room/1.json")
-				}
+			case "duplicate":
+				blob = replaceZIPCentralName(t, blob, direct, "room/1.json")
+			case "normalized":
+				blob = replaceZIPCentralName(t, blob, direct, "room/./1.json")
+			case "insecure-path":
+				blob = replaceZIPCentralName(t, blob, direct, "../room/1.json")
 			}
 			require.NoError(t, os.WriteFile(path, blob, 0600))
 			ex, err := Open(path)

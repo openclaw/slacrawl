@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -16,8 +15,6 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// Candidate-only: bot-bearing Doctor must never run on the parent, which
-// ignores the App endpoint seam. The baseline file contains only bot-free Doctor.
 func TestDoctorGlobalAndNamedCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		name                                             string
@@ -151,7 +148,7 @@ func TestDoctorGlobalAndNamedCoverage(t *testing.T) {
 			}
 			require.Equal(t, wantRoles, roles)
 			require.Empty(t, problems)
-			require.True(t, reflect.DeepEqual(before, shareArchiveSnapshot(t, cfg.DBPath)))
+			require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 			if tc.retainedSkip || tc.otherSkip {
 				require.Equal(t, "retained-status", report["status"].(map[string]any)["thread_state"])
 			}
@@ -185,7 +182,7 @@ func TestDoctorGlobalAndNamedCoverage(t *testing.T) {
 				}
 				require.Equal(t, wantRoles, roles)
 				require.Empty(t, problems)
-				require.True(t, reflect.DeepEqual(before, shareArchiveSnapshot(t, cfg.DBPath)))
+				require.Equal(t, before, shareArchiveSnapshot(t, cfg.DBPath))
 				if tc.missingDB {
 					require.False(t, sharePathExists(t, cfg.DBPath))
 				}

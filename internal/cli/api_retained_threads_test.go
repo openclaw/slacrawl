@@ -19,9 +19,6 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// This fixture uses only the parent's CLI/store APIs. Observations precede
-// the intended boundary so a baseline cannot confuse setup failure with loss
-// of retained replies work.
 func TestAPIRetainedThreadsFromCLI(t *testing.T) {
 	const rootTS = "1710000001.000000"
 	const oldLatest = "1710000200.000000"
@@ -134,7 +131,6 @@ func TestAPIRetainedThreadsFromCLI(t *testing.T) {
 			pending := apiKeyRows(t, st, "select * from sync_state where entity_type='thread_pending_v1'")
 			coverage := apiCompletenessCoverage(t, st, coverageKey)
 			workspacePreserved := reflect.DeepEqual(beforeWorkspace, apiKeyRows(t, st, "select * from sync_state where source_name='api-bot' and entity_type='workspace'"))
-			counts := apiCompletenessCounts(t, st)
 			status, err := st.Status(ctx)
 			require.NoError(t, err)
 			require.NoError(t, st.Close())
@@ -163,18 +159,16 @@ func TestAPIRetainedThreadsFromCLI(t *testing.T) {
 			case "since", "full-since":
 				wantReplies, wantPending, wantRows = 0, 1, 2
 			}
-			deleted := len(rows) > 0 && (rows[0]["deleted_ts"] == rootTS || rows[0]["subtype"] == "message_deleted")
-			boundary := userPrimaryError(runErr) == wantError && replyCalls == wantReplies && len(pending) == wantPending && len(rows) == wantRows && (name != "stored-tombstone" || deleted)
-			observation := map[string]any{"error": userPrimaryError(runErr), "calls": calls, "rows": rows, "counts": counts, "coverage": coverage, "pending_count": len(pending), "pending_preserved": reflect.DeepEqual(beforePending, pending), "workspace_preserved": workspacePreserved, "config_preserved": bytes.Equal(configBefore, configAfter), "completion": stdout.Len() != 0, "thread_state": status.ThreadState}
-			body, err := json.Marshal(observation)
-			require.NoError(t, err)
-			t.Logf("retained thread observation: %s", body)
-			if !boundary {
-				t.Fatalf("retained thread boundary: error=%q replies=%d pending=%d rows=%d deleted=%t", userPrimaryError(runErr), replyCalls, len(pending), len(rows), deleted)
+			require.Equal(t, wantError, userPrimaryError(runErr))
+			require.Equal(t, wantReplies, replyCalls)
+			require.Len(t, pending, wantPending)
+			require.Len(t, rows, wantRows)
+			if name == "stored-tombstone" {
+				require.True(t, rows[0]["deleted_ts"] == rootTS || rows[0]["subtype"] == "message_deleted")
 			}
 			require.Equal(t, wantError != "", coverage.Pending != nil)
 			require.Equal(t, wantError != "", workspacePreserved)
-			require.True(t, bytes.Equal(configBefore, configAfter))
+			require.Equal(t, configBefore, configAfter)
 			if scope != "" {
 				require.Equal(t, beforePending, pending)
 			}

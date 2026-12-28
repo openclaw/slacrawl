@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/admission"
+	"github.com/openclaw/slacrawl/internal/config"
 	"github.com/openclaw/slacrawl/internal/store"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +25,22 @@ const admissionCanary = "SYNTHETIC_MCP_EXCLUDED_CONTENT"
 
 func admissionGateway(t *testing.T, native bool, call func(string, map[string]any) map[string]any) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	names := []string{"slack_search_channels", "slack_search_users", "slack_read_channel", "slack_read_thread"}
+	if native {
+		names = []string{"slack_list_channels", "slack_get_users", "slack_get_channel_history", "slack_get_thread_replies"}
+	}
+	tools := []map[string]any{}
+	for _, name := range names {
+		tools = append(tools, map[string]any{"name": name})
+	}
+	return httptest.NewServer(toolHandler(t, tools, func(w http.ResponseWriter, name string, args map[string]any) {
+		writeToolText(t, w, call(name, args))
+	}))
+}
+
+func toolHandler(t *testing.T, tools []map[string]any, call func(http.ResponseWriter, string, map[string]any)) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Method string `json:"method"`
 			Params struct {
@@ -31,28 +48,32 @@ func admissionGateway(t *testing.T, native bool, call func(string, map[string]an
 				Arguments map[string]any `json:"arguments"`
 			} `json:"params"`
 		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
 		switch request.Method {
 		case "initialize":
 			writeRPCResult(t, w, map[string]any{"protocolVersion": "2025-03-26"})
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
-			names := []string{"slack_search_channels", "slack_search_users", "slack_read_channel", "slack_read_thread"}
-			if native {
-				names = []string{"slack_list_channels", "slack_get_users", "slack_get_channel_history", "slack_get_thread_replies"}
-			}
-			tools := []map[string]any{}
-			for _, name := range names {
-				tools = append(tools, map[string]any{"name": name})
-			}
 			writeRPCResult(t, w, map[string]any{"tools": tools})
 		case "tools/call":
-			writeToolText(t, w, call(request.Params.Name, request.Params.Arguments))
+			call(w, request.Params.Name, request.Params.Arguments)
 		default:
 			t.Errorf("unexpected method %q", request.Method)
 		}
-	}))
+	}
+}
+
+func admissionConfig(t *testing.T, server *httptest.Server) config.MCPConfig {
+	t.Helper()
+	t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
+	cfg := testMCPConfig(server.URL)
+	cfg.ConnectorID = ""
+	return cfg
 }
 
 func admissionStore(t *testing.T) *store.Store {
@@ -80,9 +101,7 @@ func TestMCPStrictTextAdmissionPrecedesData(t *testing.T) {
 			var calls atomic.Int32
 			server := admissionGateway(t, false, func(string, map[string]any) map[string]any { calls.Add(1); return map[string]any{} })
 			defer server.Close()
-			t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-			cfg := testMCPConfig(server.URL)
-			cfg.ConnectorID = ""
+			cfg := admissionConfig(t, server)
 			st := admissionStore(t)
 			_, err := Sync(context.Background(), st, Options{WorkspaceID: "TLOCAL", Channels: selectors, Config: cfg, DMPolicy: admission.Exclude})
 			require.ErrorContains(t, err, "requires native conversation type evidence")
@@ -133,12 +152,13 @@ func TestMCPNativeCatalogAdmission(t *testing.T) {
 		{name: "bad latest", channels: []map[string]any{{"id": "CONE", "is_channel": true, "latest": map[string]any{"channel": "CFOREIGN", "text": admissionCanary}}}, fail: true},
 	} {
 		for _, reverse := range []bool{false, true} {
+			if reverse && len(tc.channels) < 2 {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/reverse=%v", tc.name, reverse), func(t *testing.T) {
-				channels := append([]map[string]any(nil), tc.channels...)
+				channels := slices.Clone(tc.channels)
 				if reverse {
-					for a, b := 0, len(channels)-1; a < b; a, b = a+1, b-1 {
-						channels[a], channels[b] = channels[b], channels[a]
-					}
+					slices.Reverse(channels)
 				}
 				var catalogCalls, dataCalls atomic.Int32
 				historyIDs := make(chan string, len(channels))
@@ -166,9 +186,7 @@ func TestMCPNativeCatalogAdmission(t *testing.T) {
 					return map[string]any{"ok": true, "messages": []any{}}
 				})
 				defer server.Close()
-				t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-				cfg := testMCPConfig(server.URL)
-				cfg.ConnectorID = ""
+				cfg := admissionConfig(t, server)
 				st := admissionStore(t)
 				// latest-only must not conceal invalid catalog evidence before qualification.
 				summary, err := Sync(context.Background(), st, Options{WorkspaceID: "TLOCAL", Channels: tc.selectors, ExcludeChannels: tc.excluded, Config: cfg, DMPolicy: admission.Exclude, LatestOnly: tc.fail, Full: !tc.fail})
@@ -220,9 +238,7 @@ func TestMCPNativeBlankIDPrecedesWrites(t *testing.T) {
 					return map[string]any{"ok": true}
 				})
 				defer server.Close()
-				t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-				cfg := testMCPConfig(server.URL)
-				cfg.ConnectorID = ""
+				cfg := admissionConfig(t, server)
 				st := admissionStore(t)
 				_, err := Sync(context.Background(), st, Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, Full: true})
 				require.EqualError(t, err, "MCP conversation is missing an ID")
@@ -289,9 +305,7 @@ func TestMCPSelectionKeepsDuplicateEvidence(t *testing.T) {
 							return map[string]any{"ok": true, "messages": []any{}}
 						})
 						defer server.Close()
-						t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-						cfg := testMCPConfig(server.URL)
-						cfg.ConnectorID = ""
+						cfg := admissionConfig(t, server)
 						st := admissionStore(t)
 						summary, err := Sync(context.Background(), st, Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, Channels: selectors, ExcludeChannels: tc.excluded, Full: true})
 						wantCatalog := int32(1)
@@ -367,9 +381,7 @@ func TestMCPNamedSelectionKeepsEarlierEvidence(t *testing.T) {
 						return map[string]any{"ok": true, "channels": catalog}
 					})
 					defer server.Close()
-					t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-					cfg := testMCPConfig(server.URL)
-					cfg.ConnectorID = ""
+					cfg := admissionConfig(t, server)
 					st := admissionStore(t)
 					selectors := []string{"first"}
 					if selectLater {
@@ -465,9 +477,7 @@ func TestMCPStrictNativeCatalogRequiresSuccess(t *testing.T) {
 							return result
 						})
 						defer server.Close()
-						t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-						cfg := testMCPConfig(server.URL)
-						cfg.ConnectorID = ""
+						cfg := admissionConfig(t, server)
 						st := admissionStore(t)
 						_, err := Sync(context.Background(), st, Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, LatestOnly: true})
 						if policy == admission.Exclude {
@@ -501,9 +511,7 @@ func TestMCPNoEligibleOwnerFact(t *testing.T) {
 				return result
 			})
 			defer server.Close()
-			t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-			cfg := testMCPConfig(server.URL)
-			cfg.ConnectorID = ""
+			cfg := admissionConfig(t, server)
 			opts := Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: admission.Exclude, LatestOnly: true}
 			if mode == "excluded" {
 				opts.ExcludeChannels = []string{"CONE"}
@@ -539,9 +547,7 @@ func TestMCPNativeDefaultPayloadsAndReplay(t *testing.T) {
 				return result
 			})
 			defer server.Close()
-			t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-			cfg := testMCPConfig(server.URL)
-			cfg.ConnectorID = ""
+			cfg := admissionConfig(t, server)
 			st := admissionStore(t)
 			opts := Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, Full: true}
 			for range 2 {
@@ -680,9 +686,7 @@ func TestMCPMessageAdmissionPrecedesAffectedWrites(t *testing.T) {
 					return result
 				})
 				defer server.Close()
-				t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-				cfg := testMCPConfig(server.URL)
-				cfg.ConnectorID = ""
+				cfg := admissionConfig(t, server)
 				st := admissionStore(t)
 				opts := Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, Full: true}
 				if mode == "history-old" || mode == "history-empty-ts" {

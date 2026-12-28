@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"net/url"
 	"os"
@@ -16,20 +15,14 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-func (a *App) runTUI(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runTUI(ctx context.Context) error {
+	fs := a.fs
+	format := a.format
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(fs.Output(), "Usage of tui:")
 		fs.PrintDefaults()
 		_, _ = fmt.Fprintln(fs.Output())
 		_, _ = fmt.Fprintln(fs.Output(), tui.ControlsHelp())
-	}
-	for _, arg := range args {
-		if arg == "--help" || arg == "-h" {
-			fs.SetOutput(a.Stdout)
-			break
-		}
 	}
 	workspaceID := fs.String("workspace", "", "workspace id")
 	channelID := fs.String("channel", "", "channel id")
@@ -38,22 +31,16 @@ func (a *App) runTUI(ctx context.Context, configPath string, args []string, form
 	includeDrafts := fs.Bool("include-drafts", false, "include local desktop draft messages")
 	includeSystem := fs.Bool("include-system", false, "include Slack join/leave/topic system messages")
 	jsonOut := fs.Bool("json", false, "write browser rows as JSON")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
+	if err := a.parse(ctx); err != nil {
 		return err
 	}
 	if *jsonOut {
 		format = FormatJSON
 	}
-	if fs.NArg() != 0 {
-		return errors.New("tui takes flags only")
-	}
 	if *limit <= 0 {
 		return errors.New("tui --limit must be positive")
 	}
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}

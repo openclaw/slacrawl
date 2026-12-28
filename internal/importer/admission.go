@@ -3,6 +3,7 @@ package importer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -33,42 +34,39 @@ func (p *Prepared) OmittedDM() int          { return p.omittedDM }
 // message bodies, including bodies excluded by the DM policy.
 func (e *Export) Prepare(workspace string, policy admission.DMPolicy) (*Prepared, error) {
 	p := &Prepared{export: e, workspace: workspace, strict: policy == admission.Exclude}
-	all, present, err := e.catalogs(policy == admission.Exclude)
+	all, present, err := e.catalogs(p.strict)
 	if err != nil {
 		return nil, err
 	}
-	if policy == admission.Exclude && !present {
+	if p.strict && !present {
 		return nil, errors.New("unsupported export: include_dms=false requires a workspace JSON export with conversation catalogs")
 	}
 
 	veto := map[string]bool{}
-	if policy == admission.Exclude {
+	if p.strict {
 		for _, channel := range all {
 			raw, err := catalogFields(channel.RawJSON)
 			if err != nil {
 				return nil, err
 			}
-			veto[channel.ID] = veto[channel.ID] || channel.Kind == "im" || channel.Kind == "mpim" ||
-				string(raw["is_im"]) == "true" || string(raw["is_mpim"]) == "true"
+			if channel.Kind == "im" || channel.Kind == "mpim" || string(raw["is_im"]) == "true" || string(raw["is_mpim"]) == "true" {
+				veto[channel.ID] = true
+			}
 		}
 	}
 	// Excluded identities still own every name and ID locator. Removing them
 	// first would allow an admitted channel to consume their message files.
-	inventory, err := e.reserveLocators(all, policy == admission.Exclude)
+	inventory, err := e.reserveLocators(all, p.strict)
 	if err != nil {
 		return nil, err
 	}
 	kinds := map[string]string{}
-	seen := map[string]bool{}
+	p.omittedDM = len(veto)
 	for _, channel := range all {
 		if veto[channel.ID] {
-			if !seen[channel.ID] {
-				p.omittedDM++
-				seen[channel.ID] = true
-			}
 			continue
 		}
-		if policy == admission.Exclude {
+		if p.strict {
 			kind, private, err := exportKind(channel)
 			if err != nil {
 				return nil, err
@@ -100,7 +98,7 @@ func (e *Export) Prepare(workspace string, policy admission.DMPolicy) (*Prepared
 		}
 		p.candidates = append(p.candidates, candidates)
 	}
-	if policy == admission.Exclude && len(p.channels) == 0 {
+	if p.strict && len(p.channels) == 0 {
 		return p, nil
 	}
 	p.users, err = e.Users()
@@ -217,7 +215,7 @@ func (p *Prepared) Scan(ctx context.Context, visit func(ChannelInfo, MessageEnve
 				if err != nil {
 					return err
 				}
-				file.digest = messageDigest(blob)
+				file.digest = sha256.Sum256(blob)
 				if p.strict && len(bytes.TrimSpace(blob)) > 0 {
 					if err := validateUniqueJSONKeys(blob, false); err != nil {
 						return err
@@ -232,7 +230,7 @@ func (p *Prepared) Scan(ctx context.Context, visit func(ChannelInfo, MessageEnve
 					if err := validateIdentity(raw, channel.ID, p.workspace); err != nil {
 						return err
 					}
-					if err := visit(channel, MessageEnvelope{Date: strings.TrimSuffix(file.baseName(), ".json"), Raw: raw}); err != nil {
+					if err := visit(channel, MessageEnvelope{Date: file.date(), Raw: raw}); err != nil {
 						return err
 					}
 					count++

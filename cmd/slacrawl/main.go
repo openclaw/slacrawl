@@ -12,9 +12,6 @@ import (
 )
 
 func main() {
-	// Ctrl-C and SIGTERM cancel the context so long-running commands (sync,
-	// tail, watch) unwind through their normal cleanup paths instead of being
-	// hard-killed; a second signal falls through to the default handler.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	app := cli.New()

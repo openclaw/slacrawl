@@ -1,8 +1,6 @@
 package cli
 
-import (
-	"strings"
-)
+import "strings"
 
 func renderDoctorBlock(w *strings.Builder, value any) bool {
 	report, ok := value.(map[string]any)
@@ -61,25 +59,9 @@ func renderDoctorBlock(w *strings.Builder, value any) bool {
 		w.WriteByte('\n')
 		w.WriteString(colorize(ansiCyan, "Snapshot"))
 		w.WriteByte('\n')
-		writeMetricRow(w, []metric{
-			{"workspaces", shortValue(status["workspaces"]), ansiGreen},
-			{"channels", shortValue(status["channels"]), ansiGreen},
-			{"users", shortValue(status["users"]), ansiGreen},
-			{"messages", shortValue(status["messages"]), ansiGreen},
-		})
-		w.WriteString("  last sync    ")
-		w.WriteString(shortValue(status["last_sync_at"]))
-		w.WriteByte('\n')
-		w.WriteString("  thread state ")
-		w.WriteString(shortValue(status["thread_state"]))
-		w.WriteByte('\n')
+		renderArchiveStatus(w, status)
 	}
-	if profile, ok := report["archive_profile"].(map[string]any); ok {
-		renderArchiveProfileBlock(w, profile)
-	}
-	if shareState, ok := report["share"].(map[string]any); ok {
-		renderShareBlock(w, shareState, true)
-	}
+	renderProfileAndShare(w, report)
 
 	if skips, ok := report["api_channel_skips"].([]any); ok && len(skips) > 0 {
 		w.WriteByte('\n')
@@ -144,6 +126,35 @@ func renderDoctorDMAccess(w *strings.Builder, label string, diag map[string]any)
 	}
 }
 
+func renderArchiveCounts(w *strings.Builder, report map[string]any) {
+	writeMetricRow(w, []metric{
+		{"workspaces", shortValue(report["workspaces"]), ansiGreen},
+		{"channels", shortValue(report["channels"]), ansiGreen},
+		{"users", shortValue(report["users"]), ansiGreen},
+		{"messages", shortValue(report["messages"]), ansiGreen},
+	})
+}
+
+func renderArchiveStatus(w *strings.Builder, report map[string]any) {
+	renderArchiveCounts(w, report)
+	w.WriteString("  last sync    ")
+	w.WriteString(shortValue(report["last_sync_at"]))
+	w.WriteByte('\n')
+	w.WriteString("  thread state ")
+	w.WriteString(shortValue(report["thread_state"]))
+	w.WriteByte('\n')
+}
+
+func renderProfileAndShare(w *strings.Builder, report map[string]any) {
+	if profile, ok := report["archive_profile"].(map[string]any); ok {
+		renderArchiveProfileBlock(w, profile)
+	}
+
+	if shareState, ok := report["share"].(map[string]any); ok {
+		renderShareBlock(w, shareState, true)
+	}
+}
+
 func renderStatusBlock(w *strings.Builder, value any) bool {
 	report, ok := value.(map[string]any)
 	if !ok {
@@ -153,27 +164,8 @@ func renderStatusBlock(w *strings.Builder, value any) bool {
 	writeTitle(w, "STATUS")
 	w.WriteString(colorize(ansiGreen, "● Archive"))
 	w.WriteByte('\n')
-	writeMetricRow(w, []metric{
-		{"workspaces", shortValue(report["workspaces"]), ansiGreen},
-		{"channels", shortValue(report["channels"]), ansiGreen},
-		{"users", shortValue(report["users"]), ansiGreen},
-		{"messages", shortValue(report["messages"]), ansiGreen},
-	})
-	w.WriteString("  last sync    ")
-	w.WriteString(shortValue(report["last_sync_at"]))
-	w.WriteByte('\n')
-	w.WriteString("  thread state ")
-	w.WriteString(shortValue(report["thread_state"]))
-	w.WriteByte('\n')
-
-	if profile, ok := report["archive_profile"].(map[string]any); ok {
-		renderArchiveProfileBlock(w, profile)
-	}
-
-	if shareState, ok := report["share"].(map[string]any); ok {
-		renderShareBlock(w, shareState, true)
-	}
-
+	renderArchiveStatus(w, report)
+	renderProfileAndShare(w, report)
 	return true
 }
 
@@ -183,26 +175,18 @@ func renderSyncBlock(w *strings.Builder, title string, value any) bool {
 		return false
 	}
 
+	summary, _ := report["summary"].(map[string]any)
+	desktop, _ := summary["desktop"].(map[string]any)
+	admission, _ := desktop["admission"].(map[string]any)
+	mcp, _ := summary["mcp"].(map[string]any)
 	var omissions []metric
-	if summary, ok := report["summary"].(map[string]any); ok {
-		if desktop, ok := summary["desktop"].(map[string]any); ok {
-			if admission, ok := desktop["admission"].(map[string]any); ok {
-				for _, reason := range []string{"dm", "unknown_conversation", "unsupported_message", "ambiguous_workspace", "out_of_scope", "unattributed_metadata", "decoder_unavailable", "decode_failures"} {
-					if intValue(admission[reason]) > 0 {
-						omissions = append(omissions, metric{strings.ReplaceAll(reason, "_", " "), shortValue(admission[reason]), ansiYellow})
-					}
-				}
-			}
+	for _, reason := range []string{"dm", "unknown_conversation", "unsupported_message", "ambiguous_workspace", "out_of_scope", "unattributed_metadata", "decoder_unavailable", "decode_failures"} {
+		if intValue(admission[reason]) > 0 {
+			omissions = append(omissions, metric{strings.ReplaceAll(reason, "_", " "), shortValue(admission[reason]), ansiYellow})
 		}
 	}
-	noMCPIntake := false
-	if summary, ok := report["summary"].(map[string]any); ok {
-		if mcp, ok := summary["mcp"].(map[string]any); ok {
-			noMCPIntake = truthy(mcp["no_eligible_conversations"])
-			if intValue(mcp["omitted_dm"]) > 0 {
-				omissions = append(omissions, metric{"MCP DMs", shortValue(mcp["omitted_dm"]), ansiYellow})
-			}
-		}
+	if intValue(mcp["omitted_dm"]) > 0 {
+		omissions = append(omissions, metric{"MCP DMs", shortValue(mcp["omitted_dm"]), ansiYellow})
 	}
 	writeTitle(w, strings.ToUpper(title))
 	if len(omissions) > 0 {
@@ -210,7 +194,7 @@ func renderSyncBlock(w *strings.Builder, title string, value any) bool {
 	} else {
 		w.WriteString(colorize(ansiGreen, "● Completed"))
 	}
-	if noMCPIntake {
+	if truthy(mcp["no_eligible_conversations"]) {
 		w.WriteString(colorize(ansiDim, "  no eligible MCP conversations"))
 	} else {
 		w.WriteString(colorize(ansiDim, "  local state refreshed"))
@@ -224,38 +208,31 @@ func renderSyncBlock(w *strings.Builder, title string, value any) bool {
 		w.WriteByte('\n')
 		w.WriteString(colorize(ansiCyan, "State"))
 		w.WriteByte('\n')
-		writeMetricRow(w, []metric{
-			{"workspaces", shortValue(status["workspaces"]), ansiGreen},
-			{"channels", shortValue(status["channels"]), ansiGreen},
-			{"users", shortValue(status["users"]), ansiGreen},
-			{"messages", shortValue(status["messages"]), ansiGreen},
-		})
+		renderArchiveCounts(w, status)
 		if threadState := shortValue(status["thread_state"]); threadState != "" {
 			w.WriteString("  thread state ")
 			w.WriteString(threadState)
 			w.WriteByte('\n')
 		}
 	}
-	if summary, ok := report["summary"].(map[string]any); ok {
-		if desktop, ok := summary["desktop"].(map[string]any); ok {
-			w.WriteByte('\n')
-			w.WriteString(colorize(ansiCyan, "Desktop"))
-			w.WriteByte('\n')
-			writeCheck(w, "available", truthy(desktop["available"]), shortValue(desktop["path"]))
-			if root, ok := desktop["summary"].(map[string]any); ok {
-				writeMetricRow(w, []metric{
-					{"workspaces", shortValue(root["workspace_count"]), ansiBlue},
-					{"teams", shortValue(root["teams_count"]), ansiBlue},
-					{"downloads", shortValue(root["download_item_count"]), ansiBlue},
-				})
-			}
-			if local, ok := desktop["local_storage"].(map[string]any); ok {
-				writeMetricRow(w, []metric{
-					{"drafts", shortValue(local["draft_count"]), ansiYellow},
-					{"markers", shortValue(local["read_marker_count"]), ansiYellow},
-					{"recent", shortValue(local["recent_channel_count"]), ansiYellow},
-				})
-			}
+	if desktop != nil {
+		w.WriteByte('\n')
+		w.WriteString(colorize(ansiCyan, "Desktop"))
+		w.WriteByte('\n')
+		writeCheck(w, "available", truthy(desktop["available"]), shortValue(desktop["path"]))
+		if root, ok := desktop["summary"].(map[string]any); ok {
+			writeMetricRow(w, []metric{
+				{"workspaces", shortValue(root["workspace_count"]), ansiBlue},
+				{"teams", shortValue(root["teams_count"]), ansiBlue},
+				{"downloads", shortValue(root["download_item_count"]), ansiBlue},
+			})
+		}
+		if local, ok := desktop["local_storage"].(map[string]any); ok {
+			writeMetricRow(w, []metric{
+				{"drafts", shortValue(local["draft_count"]), ansiYellow},
+				{"markers", shortValue(local["read_marker_count"]), ansiYellow},
+				{"recent", shortValue(local["recent_channel_count"]), ansiYellow},
+			})
 		}
 	}
 	if profile, ok := report["archive_profile"].(map[string]any); ok {

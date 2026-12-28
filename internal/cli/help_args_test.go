@@ -2,8 +2,8 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,9 +12,13 @@ import (
 func TestHelpArgsDoNotSwallowOrdinaryTokens(t *testing.T) {
 	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
 	missing := filepath.Join(t.TempDir(), "missing.toml")
-	ctx := context.Background()
-
-	usage := [][]string{
+	run := func(args []string) (string, error) {
+		var output bytes.Buffer
+		app := &App{Stdout: &output, Stderr: &output}
+		err := app.Run(t.Context(), append([]string{"--config", missing}, args...))
+		return output.String(), err
+	}
+	for _, args := range [][]string{
 		{"search", "--help"},
 		{"search", "-h"},
 		{"search", "help"},
@@ -22,32 +26,25 @@ func TestHelpArgsDoNotSwallowOrdinaryTokens(t *testing.T) {
 		{"sql", "-h"},
 		{"files", "help"},
 		{"purge", "help"},
-	}
-	for _, args := range usage {
-		t.Run("usage/"+args[0]+"/"+args[len(args)-1], func(t *testing.T) {
-			var output bytes.Buffer
-			app := &App{Stdout: &output, Stderr: &output}
-			err := app.Run(ctx, append([]string{"--config", missing}, args...))
+	} {
+		t.Run("usage/"+strings.Join(args, " "), func(t *testing.T) {
+			out, err := run(args)
 			require.NoError(t, err)
-			require.Contains(t, output.String(), "Usage:")
+			require.Contains(t, out, "Usage:")
 		})
 	}
-
-	runs := [][]string{
+	for _, args := range [][]string{
 		{"search", "outage", "help"},
 		{"search", "--", "help"},
 		{"files", "--filename", "help"},
 		{"sql", "select", "help"},
 		{"purge", "--older-than", "help"},
 		{"messages", "--channel", "help"},
-	}
-	for _, args := range runs {
-		t.Run("run/"+args[0]+"/"+args[len(args)-1], func(t *testing.T) {
-			var output bytes.Buffer
-			app := &App{Stdout: &output, Stderr: &output}
-			err := app.Run(ctx, append([]string{"--config", missing}, args...))
+	} {
+		t.Run("run/"+strings.Join(args, " "), func(t *testing.T) {
+			out, err := run(args)
 			require.Error(t, err)
-			require.NotContains(t, output.String(), "Usage:")
+			require.NotContains(t, out, "Usage:")
 		})
 	}
 }

@@ -1,12 +1,58 @@
 package mcpclient
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
 type rpcCall func(context.Context, string, any, any) error
+
+func initialize(ctx context.Context, protocolVersion string, call rpcCall, notify func(context.Context, string, any) error) error {
+	var result struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := call(ctx, "initialize", map[string]any{
+		"protocolVersion": cmp.Or(protocolVersion, DefaultProtocolVersion),
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "slacrawl",
+			"version": "dev",
+		},
+	}, &result); err != nil {
+		return err
+	}
+	if strings.TrimSpace(result.ProtocolVersion) == "" {
+		return errors.New("MCP initialize response missing protocolVersion")
+	}
+	return notify(ctx, "notifications/initialized", map[string]any{})
+}
+
+type rpcEnvelope struct {
+	ID     json.RawMessage  `json:"id"`
+	Result *json.RawMessage `json:"result"`
+	Error  *struct {
+		Code int64 `json:"code"`
+	} `json:"error"`
+}
+
+func (r rpcEnvelope) decode(method string, out any) error {
+	if r.Error != nil {
+		return fmt.Errorf("MCP %s JSON-RPC error %d", method, r.Error.Code)
+	}
+	if r.Result == nil {
+		return fmt.Errorf("MCP %s response missing result", method)
+	}
+	if out != nil {
+		if err := json.Unmarshal(*r.Result, out); err != nil {
+			return fmt.Errorf("decode MCP %s result: invalid response", method)
+		}
+	}
+	return nil
+}
 
 func listTools(ctx context.Context, call rpcCall) ([]Tool, error) {
 	var tools []Tool
@@ -53,9 +99,8 @@ func callToolText(ctx context.Context, call rpcCall, name string, arguments map[
 			parts = append(parts, item.Text)
 		}
 	}
-	text := strings.Join(parts, "\n")
-	if strings.TrimSpace(text) == "" {
+	if len(parts) == 0 {
 		return "", errors.New("MCP tools/call returned no text content")
 	}
-	return text, nil
+	return strings.Join(parts, "\n"), nil
 }

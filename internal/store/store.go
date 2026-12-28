@@ -27,61 +27,55 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db := base.DB()
-	currentVersion, err := readSchemaVersion(db)
-	if err != nil {
+	if err := prepareArchive(db); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if currentVersion > schemaVersion {
-		_ = base.Close()
-		return nil, fmt.Errorf("database schema version %d is newer than this slacrawl build supports (%d)", currentVersion, schemaVersion)
+	return &Store{db: db, q: storedb.New(db), ftsRowIDAligned: true}, nil
+}
+
+func prepareArchive(db *sql.DB) error {
+	currentVersion, err := readSchemaVersion(db)
+	if err != nil {
+		return err
 	}
 	if currentVersion == 0 {
 		empty, err := storeSchemaEmpty(db)
 		if err != nil {
-			_ = base.Close()
-			return nil, err
+			return err
 		}
 		if !empty {
 			currentVersion = 1
 		}
 	}
-	if currentVersion == 0 {
-		if err := createSchema(db); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
-	} else if currentVersion < schemaVersion {
-		if err := migrateSchema(db, currentVersion); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
-	} else {
-		if _, err := db.Exec(schema); err != nil {
-			_ = base.Close()
-			return nil, err
-		}
+	switch {
+	case currentVersion == 0:
+		err = createSchema(db)
+	case currentVersion < schemaVersion:
+		err = migrateSchema(db, currentVersion)
+	default:
+		_, err = db.Exec(schema)
+	}
+	if err != nil {
+		return err
 	}
 	if err := initializeNativeChanges(db, currentVersion == 0); err != nil {
-		_ = base.Close()
-		return nil, err
+		return err
 	}
-	if err := repairPendingSearchIndex(context.Background(), db); err != nil {
-		_ = base.Close()
-		return nil, err
+	ctx := context.Background()
+	if err := repairPendingSearchIndex(ctx, db); err != nil {
+		return err
 	}
-	aligned, err := searchIndexRowsAligned(context.Background(), db)
+	aligned, err := searchIndexRowsAligned(ctx, db)
 	if err != nil {
-		_ = base.Close()
-		return nil, err
+		return err
 	}
 	if !aligned {
-		if err := rebuildSearchIndexes(context.Background(), db); err != nil {
-			_ = base.Close()
-			return nil, fmt.Errorf("align search index rows: %w", err)
+		if err := rebuildSearchIndexes(ctx, db); err != nil {
+			return fmt.Errorf("align search index rows: %w", err)
 		}
 	}
-	return &Store{db: db, q: storedb.New(db), ftsRowIDAligned: true}, nil
+	return nil
 }
 
 func createSchema(db *sql.DB) error {
@@ -111,10 +105,6 @@ func OpenReadOnly(path string) (*Store, error) {
 	if err != nil {
 		_ = base.Close()
 		return nil, err
-	}
-	if currentVersion > schemaVersion {
-		_ = base.Close()
-		return nil, fmt.Errorf("database schema version %d is newer than this slacrawl build supports (%d)", currentVersion, schemaVersion)
 	}
 	aligned := false
 	if currentVersion >= 6 {
@@ -151,7 +141,13 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) UpsertWorkspace(ctx context.Context, workspace Workspace) error {
-	return s.q.UpsertWorkspace(ctx, storedb.UpsertWorkspaceParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertWorkspace(ctx, storedb.UpsertWorkspaceParams{
 		ID:           workspace.ID,
 		Name:         workspace.Name,
 		Domain:       dbText(workspace.Domain),
@@ -159,6 +155,15 @@ func (s *Store) UpsertWorkspace(ctx context.Context, workspace Workspace) error 
 		RawJson:      workspace.RawJSON,
 		UpdatedAt:    formatDBTime(workspace.UpdatedAt),
 	})
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		if err := recordReplay(ctx, tx, "workspaces", formatDBTime(workspace.UpdatedAt), workspace.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // EnsureWorkspace inserts sparse provider metadata without replacing richer data
@@ -177,7 +182,13 @@ on conflict(id) do nothing
 }
 
 func (s *Store) UpsertChannel(ctx context.Context, channel Channel) error {
-	rows, err := s.q.UpsertChannel(ctx, storedb.UpsertChannelParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertChannel(ctx, storedb.UpsertChannelParams{
 		ID:          channel.ID,
 		WorkspaceID: channel.WorkspaceID,
 		Name:        channel.Name,
@@ -195,31 +206,34 @@ func (s *Store) UpsertChannel(ctx context.Context, channel Channel) error {
 		return err
 	}
 	if rows == 0 {
-		existing, err := s.getChannelWorkspaceKind(ctx, channel.ID)
+		existing, err := getChannelWorkspaceKind(ctx, tx, channel.ID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("channel %q upsert affected no rows", channel.ID)
 			}
 			return err
 		}
+		if existing.WorkspaceID == channel.WorkspaceID {
+			if err := recordReplay(ctx, tx, "channels", formatDBTime(channel.UpdatedAt), channel.ID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		if isDesktopHintKind(channel.Kind) {
 			return nil
 		}
 		if isDesktopHintKind(existing.Kind) && strings.HasPrefix(channel.Kind, "desktop_") {
-			return s.replaceChannel(ctx, channel)
+			if err := replaceChannel(ctx, tx, channel); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 		if strings.HasPrefix(existing.Kind, "desktop_") && strings.HasPrefix(channel.Kind, "desktop_") {
 			return nil
 		}
-		if existing.WorkspaceID != channel.WorkspaceID {
-			return &WorkspaceCollisionError{Entity: "channel", ID: channel.ID, ExistingWorkspaceID: existing.WorkspaceID, WorkspaceID: channel.WorkspaceID}
-		}
-		if err := rejectWorkspaceCollision(ctx, channel.WorkspaceID, "channel", channel.ID, s.q.GetChannelWorkspace); err != nil {
-			return err
-		}
-		return fmt.Errorf("channel %q upsert affected no rows", channel.ID)
+		return &WorkspaceCollisionError{Entity: "channel", ID: channel.ID, ExistingWorkspaceID: existing.WorkspaceID, WorkspaceID: channel.WorkspaceID}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // EnsureChannel inserts lower-fidelity provider metadata without replacing an
@@ -256,10 +270,6 @@ type channelWorkspaceKind struct {
 	Kind        string
 }
 
-func (s *Store) getChannelWorkspaceKind(ctx context.Context, channelID string) (channelWorkspaceKind, error) {
-	return getChannelWorkspaceKind(ctx, s.db, channelID)
-}
-
 func getChannelWorkspaceKind(ctx context.Context, q queryRower, channelID string) (channelWorkspaceKind, error) {
 	var row channelWorkspaceKind
 	err := q.QueryRowContext(ctx, `select workspace_id, kind from channels where id = ?`, channelID).Scan(&row.WorkspaceID, &row.Kind)
@@ -270,8 +280,8 @@ func (s *Store) ChannelWorkspaceID(ctx context.Context, channelID string) (strin
 	return s.q.GetChannelWorkspace(ctx, channelID)
 }
 
-func (s *Store) replaceChannel(ctx context.Context, channel Channel) error {
-	_, err := s.db.ExecContext(ctx, `
+func replaceChannel(ctx context.Context, tx *sql.Tx, channel Channel) error {
+	_, err := tx.ExecContext(ctx, `
 update channels
 set workspace_id = ?, name = ?, kind = ?, topic = ?, purpose = ?, is_private = ?, is_archived = ?, is_shared = ?, is_general = ?, raw_json = ?, updated_at = ?
 where id = ?
@@ -289,7 +299,13 @@ func isDesktopHintKind(kind string) bool {
 }
 
 func (s *Store) UpsertUser(ctx context.Context, user User) error {
-	rows, err := s.q.UpsertUser(ctx, storedb.UpsertUserParams{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := storedb.New(tx)
+	rows, err := q.UpsertUser(ctx, storedb.UpsertUserParams{
 		ID:          user.ID,
 		WorkspaceID: user.WorkspaceID,
 		Name:        user.Name,
@@ -305,12 +321,14 @@ func (s *Store) UpsertUser(ctx context.Context, user User) error {
 		return err
 	}
 	if rows == 0 {
-		if err := rejectWorkspaceCollision(ctx, user.WorkspaceID, "user", user.ID, s.q.GetUserWorkspace); err != nil {
+		if err := rejectWorkspaceCollision(ctx, user.WorkspaceID, "user", user.ID, q.GetUserWorkspace); err != nil {
 			return err
 		}
-		return fmt.Errorf("user %q upsert affected no rows", user.ID)
+		if err := recordReplay(ctx, tx, "users", formatDBTime(user.UpdatedAt), user.ID); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) UserWorkspaceID(ctx context.Context, userID string) (string, error) {
@@ -339,6 +357,8 @@ on conflict(id) do update set
   updated_at = excluded.updated_at
 where users.workspace_id = excluded.workspace_id
   and users.raw_json = '`+PlaceholderUserRawJSON+`'
+  and (users.name, users.real_name, users.display_name, users.title, users.is_bot, users.is_deleted, users.raw_json)
+   is not (excluded.name, excluded.real_name, excluded.display_name, excluded.title, excluded.is_bot, excluded.is_deleted, excluded.raw_json)
 `, user.ID, user.WorkspaceID, user.Name, dbText(user.RealName), dbText(user.DisplayName), dbText(user.Title), boolInt(user.IsBot), boolInt(user.IsDeleted), user.RawJSON, formatDBTime(user.UpdatedAt))
 	if err != nil {
 		return err
@@ -357,9 +377,6 @@ where users.workspace_id = excluded.workspace_id
 	return nil
 }
 
-// ApplyWriteBatch commits normalized archive records and their sync cursor as
-// one unit. Message writes share the single-message priority, retention, FTS,
-// file, mention, and event path.
 func MarshalRaw(v any) string {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -384,16 +401,11 @@ func formatDBTime(value time.Time) string {
 }
 
 func parseDBTime(value string) time.Time {
-	if value == "" {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
 		return time.Time{}
 	}
-	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return parsed
-	}
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed
-	}
-	return time.Time{}
+	return parsed
 }
 
 func slackTSFromTime(value time.Time) string {

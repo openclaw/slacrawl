@@ -112,10 +112,7 @@ func TestOutboxV1MigrationPreservesPendingDelivery(t *testing.T) {
 	st, source, request, _ := projectionFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	path := filepath.Join(t.TempDir(), "current.db")
-	o, err := remotedelivery.InitOutbox(ctx, path, remotedelivery.Registration{BindingID: "fixture-binding", Origin: server.URL, App: "slacrawl", Archive: "fixture", Profile: remotedelivery.PrivateArchiveProfile, Baseline: request.Baseline, ServerCursor: "seed:fixture"})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, o.Close()) })
+	path, o := registeredOutbox(t, ctx, request.Baseline, server.URL)
 	writeCaptureMessages(t, st, ctx, 1)
 	capture, err := store.CaptureNativeChanges(ctx, source, request)
 	require.NoError(t, err)
@@ -201,6 +198,32 @@ func assertOutboxV2(t *testing.T, path string) {
 	defer rows.Close()
 	require.False(t, rows.Next())
 	require.NoError(t, rows.Err())
+}
+
+func TestOutboxV1BusyJournalSwitchHonorsCancellation(t *testing.T) {
+	o, current, _, ctx := driverFixture(t, "http://127.0.0.1:8123", 0)
+	require.NoError(t, o.Close())
+	path := historicalOutbox(t, current)
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// A reserved writer lets the read-only inspection finish but prevents
+	// the writable opener from switching the rollback journal to WAL.
+	_, err = conn.ExecContext(ctx, "begin immediate")
+	require.NoError(t, err)
+	defer conn.ExecContext(context.Background(), "rollback")
+	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	o, err = remotedelivery.OpenOutbox(wait, path)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, o)
+	var version int
+	require.NoError(t, conn.QueryRowContext(ctx, "pragma user_version").Scan(&version))
+	require.Equal(t, 1, version)
 }
 
 func TestOutboxV1ConcurrentMigrationAndReopen(t *testing.T) {

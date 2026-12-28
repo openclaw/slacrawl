@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,30 +21,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func deliveryCycleArgs(db, scope, outbox string, parts int) []string {
-	args := deliveryChangesArgs(db, scope, outbox)
-	args[1] = "cycle"
-	for i := range args {
-		if args[i] == "--max-events" {
-			args[i+1] = "2000"
-		}
-	}
-	return append(args, "--max-parts", strconv.Itoa(parts))
-}
-
 func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 	db, scope, outbox, app, output := deliveryCLIFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	readState := func() remotedelivery.OutboxState {
-		t.Helper()
-		o, err := remotedelivery.OpenCurrentOutbox(ctx, outbox)
-		require.NoError(t, err)
-		defer o.Close()
-		state, err := o.State(ctx)
-		require.NoError(t, err)
-		return state
-	}
+	readState := func() remotedelivery.OutboxState { return deliveryOutboxState(t, ctx, outbox) }
+	changes := deliveryStageArgs("stage-changes", db, scope, outbox, 2000)
+	cycle := deliveryStageArgs("cycle", db, scope, outbox, 2000)
 	var mu sync.Mutex
 	var calls atomic.Int32
 	sequence := 0
@@ -69,13 +51,9 @@ func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 		require.Equal(t, part.Body, body)
 		id := (remote.ChangeBatch{CaptureID: part.Ref.CaptureID, PartIndex: part.Ref.Index}).BatchID()
 		if part.Kind == "seed" {
-			suffix := strconv.Itoa(part.Ref.Index - 1)
-			if part.Ref.Index == 0 {
-				suffix = "begin"
-			} else if part.Ref.Index == part.PartCount-1 {
-				suffix = "complete"
-			}
-			id = "seed1:" + part.Ref.CaptureID + ":" + suffix
+			var path string
+			path, id = expectedSeedRequest(part.Ref.CaptureID, part.Ref.Index, part.PartCount)
+			require.Equal(t, path, r.URL.Path)
 		} else {
 			batch, err := remote.DecodeChangeBatch(body)
 			require.NoError(t, err)
@@ -85,7 +63,7 @@ func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 		receipt, replayed := seen[id]
 		if !replayed {
 			sequence++
-			receipt = remote.ChangeReceipt{App: "slacrawl", Archive: "fixture", BindingID: "fixture-binding", BatchID: id, Cursor: id, Sequence: strconv.Itoa(sequence), PayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+			receipt = deliveryReceipt(id, sequence, body)
 			seen[id] = receipt
 		}
 		if cancelRequest != nil {
@@ -104,11 +82,11 @@ func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 	app.httpClient = server.Client()
 	t.Setenv(remote.DefaultTokenEnv, "cycle-token-canary")
 	require.NoError(t, app.Run(ctx, deliveryInitArgs(db, scope, outbox, server.URL)))
-	require.NoError(t, app.Run(ctx, deliveryStageArgs(db, scope, outbox)))
+	require.NoError(t, app.Run(ctx, deliveryStageArgs("stage-seed", db, scope, outbox, 100)))
 	runCycle := func(callCtx context.Context, parts int) ([]deliveryOutput, error) {
 		t.Helper()
 		output.Reset()
-		err := app.Run(callCtx, deliveryCycleArgs(db, scope, outbox, parts))
+		err := app.Run(callCtx, append(cycle, "--max-parts", strconv.Itoa(parts)))
 		require.NotContains(t, output.String(), "canary")
 		if err != nil {
 			require.NotContains(t, err.Error(), "canary")
@@ -169,18 +147,8 @@ func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, count, result.MessagesWritten)
 	}
-	stageChanges := func() {
-		t.Helper()
-		args := deliveryChangesArgs(db, scope, outbox)
-		for i := range args {
-			if args[i] == "--max-events" {
-				args[i+1] = "2000"
-			}
-		}
-		require.NoError(t, app.Run(ctx, args))
-	}
 	mutate(501, "private-change-canary")
-	stageChanges()
+	require.NoError(t, app.Run(ctx, changes))
 	pending := readState()
 	mutate(1, "newer-private-change-canary")
 	results, err = runCycle(ctx, 1)
@@ -216,7 +184,7 @@ func TestDeliveryCycleResumesBeforeCapture(t *testing.T) {
 	require.Zero(t, results[1].Rows)
 	require.Equal(t, "complete", results[2].Status)
 	mutate(1, "cancel-canary")
-	stageChanges()
+	require.NoError(t, app.Run(ctx, changes))
 	pending = readState()
 	mutate(1, "after-cancel-canary")
 	callCtx, stop := context.WithCancel(ctx)

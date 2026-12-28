@@ -29,7 +29,7 @@ func TestMetadataFormatFlag(t *testing.T) {
 		{name: "help", args: []string{"metadata", "--help"}},
 		{name: "short help", args: []string{"metadata", "-h"}},
 		{name: "unknown format", args: []string{"metadata", "--format=xml"}, wantErr: `unsupported format "xml"`},
-		{name: "positional", args: []string{"metadata", "extra"}, wantErr: "metadata takes flags only"},
+		{name: "positional", args: []string{"metadata", "extra"}, wantErr: "metadata takes no positional arguments"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

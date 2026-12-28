@@ -16,7 +16,7 @@ import (
 )
 
 func (c *Client) authTest(ctx context.Context, token string) (*slack.AuthTestResponse, error) {
-	return retry(ctx, c.sleep, 3, func() (*slack.AuthTestResponse, error) {
+	return retry(ctx, c, token, "auth.test", func() (*slack.AuthTestResponse, error) {
 		var response struct {
 			slack.SlackResponse
 			slack.AuthTestResponse
@@ -37,7 +37,7 @@ func (c *Client) getConversationInfo(ctx context.Context, channelID string) (*sl
 	if channelID == "" {
 		return nil, errors.New("ChannelID must be defined")
 	}
-	return retry(ctx, c.sleep, 3, func() (*slack.Channel, error) {
+	return retry(ctx, c, c.tokens.Bot, "conversations.info", func() (*slack.Channel, error) {
 		values := url.Values{"channel": {channelID}, "include_locale": {"false"}, "include_num_members": {"false"}}
 		var response struct {
 			Channel      slack.Channel   `json:"channel"`
@@ -59,11 +59,14 @@ func (c *Client) getConversationInfo(ctx context.Context, channelID string) (*sl
 	})
 }
 
-func (c *Client) joinConversation(ctx context.Context, channelID string) error {
+func (c *Client) joinConversation(ctx context.Context, channelID string, check func() error) error {
 	if c.bot == nil {
 		return errors.New("SLACK_BOT_TOKEN is required for join")
 	}
-	_, err := retry(ctx, c.sleep, 3, func() (struct{}, error) {
+	_, err := retry(ctx, c, c.tokens.Bot, "conversations.join", func() (struct{}, error) {
+		if err := checkHistoryRequest(ctx, check); err != nil {
+			return struct{}{}, err
+		}
 		var response struct {
 			Channel  *slack.Channel `json:"channel"`
 			Warning  string         `json:"warning"`
@@ -85,7 +88,7 @@ func (c *Client) getConversations(ctx context.Context, token string, params *sla
 		channels   []slack.Channel
 		nextCursor string
 	}
-	res, err := retry(ctx, c.sleep, 3, func() (result, error) {
+	res, err := retry(ctx, c, token, "conversations.list", func() (result, error) {
 		values := url.Values{}
 		if params.Cursor != "" {
 			values.Set("cursor", params.Cursor)
@@ -160,7 +163,7 @@ type rawConversationRepliesResponse struct {
 }
 
 func (c *Client) getConversationHistory(ctx context.Context, token string, params *slack.GetConversationHistoryParameters, check func() error) (*conversationHistoryPage, error) {
-	return retry(ctx, c.sleep, 3, func() (*conversationHistoryPage, error) {
+	return retry(ctx, c, token, "conversations.history", func() (*conversationHistoryPage, error) {
 		if err := checkHistoryRequest(ctx, check); err != nil {
 			return nil, err
 		}
@@ -190,7 +193,7 @@ func (c *Client) getConversationHistory(ctx context.Context, token string, param
 }
 
 func (c *Client) getConversationReplies(ctx context.Context, token string, params *slack.GetConversationRepliesParameters, check func() error) (*conversationRepliesPage, error) {
-	return retry(ctx, c.sleep, 3, func() (*conversationRepliesPage, error) {
+	return retry(ctx, c, token, "conversations.replies", func() (*conversationRepliesPage, error) {
 		if err := checkHistoryRequest(ctx, check); err != nil {
 			return nil, err
 		}
@@ -225,7 +228,7 @@ func nativePageSuccess(method string, response slack.SlackResponse, collectionPr
 	// Freshly decoded slices distinguish an explicit empty array from missing
 	// or null data, which cannot certify an empty archive page.
 	if !collectionPresent {
-		return fmt.Errorf("%s response did not provide a collection array; page remains uncertified", method)
+		return &incompleteScanError{fmt.Errorf("%s response did not provide a collection array; page remains uncertified", method)}
 	}
 	return nil
 }
@@ -237,7 +240,7 @@ func nativeResponseSuccess(method string, response slack.SlackResponse) error {
 	// Slack's Err permits blank-error responses from non-JSON methods. Native
 	// API responses must affirm success before callers can use their payloads.
 	if !response.Ok {
-		return fmt.Errorf("%s response did not report success", method)
+		return &incompleteScanError{fmt.Errorf("%s response did not report success", method)}
 	}
 	return nil
 }
@@ -408,7 +411,7 @@ func (c *Client) getUsers(ctx context.Context, token string) ([]slack.User, erro
 			users      []slack.User
 			nextCursor string
 		}
-		page, err := retry(ctx, c.sleep, 3, func() (result, error) {
+		page, err := retry(ctx, c, token, "users.list", func() (result, error) {
 			values := url.Values{
 				"limit": {"200"}, "presence": {"false"}, "cursor": {cursor},
 				"team_id": {""}, "include_locale": {"true"},

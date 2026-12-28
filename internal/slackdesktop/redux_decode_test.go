@@ -24,9 +24,6 @@ func requireNode(t *testing.T) {
 	}
 }
 
-// serializeReduxFixture builds a synthetic Redux state with node. Current Node
-// releases emit V8 wire format 15, so the returned bytes always start with
-// ff 0f regardless of the installed Node version.
 func serializeReduxFixture(t *testing.T, workspaceID, userID string) []byte {
 	t.Helper()
 	requireNode(t)
@@ -86,68 +83,43 @@ func writeBlob(t *testing.T, root, name string, payload []byte) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), payload, 0o600))
 }
 
-func decodeFixtureBlob(t *testing.T, payload []byte) reduxBlobDecode {
-	t.Helper()
-	blobPath := filepath.Join(t.TempDir(), "redux.blob")
-	require.NoError(t, os.WriteFile(blobPath, payload, 0o600))
-	return decodeReduxBlob(context.Background(), blobPath)
-}
-
-func TestDecodeReduxBlobBareV15(t *testing.T) {
-	result := decodeFixtureBlob(t, serializeReduxFixture(t, "T111", "U111"))
-	require.True(t, result.candidate)
-	require.Equal(t, v8WireFormatV15, result.v8Version)
-	require.NoError(t, result.err)
-	require.Equal(t, "T111", result.state.WorkspaceID)
-	require.Equal(t, "U111", result.state.UserID)
-}
-
-func TestDecodeReduxBlobSnappyV15(t *testing.T) {
-	result := decodeFixtureBlob(t, snappyWrap(serializeReduxFixture(t, "T111", "U111")))
-	require.True(t, result.candidate)
-	require.Equal(t, v8WireFormatV15, result.v8Version)
-	require.NoError(t, result.err)
-	require.Equal(t, "T111", result.state.WorkspaceID)
-}
-
-func TestDecodeReduxBlobSplitBlinkV8Framing(t *testing.T) {
-	// Historical layout: an outer Blink header directly followed by the inner
-	// V8 header at offset 2.
-	framed := append([]byte{0xff, v8WireFormatV15}, serializeReduxFixture(t, "T111", "U111")...)
-	result := decodeFixtureBlob(t, snappyWrap(framed))
-	require.True(t, result.candidate)
-	require.Equal(t, v8WireFormatV15, result.v8Version)
-	require.NoError(t, result.err)
-	require.Equal(t, "T111", result.state.WorkspaceID)
-}
-
-func TestDecodeReduxBlobBareV16(t *testing.T) {
-	result := decodeFixtureBlob(t, asWireFormatV16(serializeReduxFixture(t, "T111", "U111")))
-	require.True(t, result.candidate)
-	require.Equal(t, v8WireFormatV16, result.v8Version)
-	require.NoError(t, result.err)
-	require.Equal(t, "T111", result.state.WorkspaceID)
-	require.Equal(t, "U111", result.state.UserID)
-	require.Len(t, result.state.Channels, 2)
-	require.Len(t, result.state.Messages, 2)
-}
-
-func TestDecodeReduxBlobSnappyBlink21V16(t *testing.T) {
-	blob := snappyWrap(blink21Wrap(asWireFormatV16(serializeReduxFixture(t, "T111", "U111"))))
-	result := decodeFixtureBlob(t, blob)
-	require.True(t, result.candidate)
-	require.Equal(t, v8WireFormatV16, result.v8Version)
-	require.NoError(t, result.err)
-	require.Equal(t, "T111", result.state.WorkspaceID)
-	require.Equal(t, "U111", result.state.UserID)
-	require.Len(t, result.state.Messages, 2)
+func TestReduxBlobFraming(t *testing.T) {
+	v15 := serializeReduxFixture(t, "T111", "U111")
+	v16 := asWireFormatV16(v15)
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		version string
+	}{
+		{"bare v15", v15, "15"},
+		{"snappy v15", snappyWrap(v15), "15"},
+		{"split Blink", snappyWrap(append([]byte{0xff, v8WireFormatV15}, v15...)), "15"},
+		{"bare v16", v16, "16"},
+		{"snappy Blink v21", snappyWrap(blink21Wrap(v16)), "16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeBlob(t, root, "state", tc.payload)
+			states, summary, err := extractIndexedDBStates(t.Context(), root)
+			require.NoError(t, err)
+			require.Equal(t, 1, summary.CandidateCount)
+			require.Equal(t, map[string]int{tc.version: 1}, summary.V8Versions)
+			require.Zero(t, summary.DecodeFailureCount)
+			require.Len(t, states, 1)
+			require.Equal(t, "T111", states[0].WorkspaceID)
+			require.Equal(t, "U111", states[0].UserID)
+			require.Len(t, states[0].Channels, 2)
+			require.Len(t, states[0].Messages, 2)
+		})
+	}
 }
 
 func TestDecodeReduxBlobRejectsUnknownFutureVersion(t *testing.T) {
-	result := decodeFixtureBlob(t, []byte{0xff, 17, 0x6f, 0x7b})
+	path := filepath.Join(t.TempDir(), "future")
+	require.NoError(t, os.WriteFile(path, []byte{0xff, 17, 0x6f, 0x7b}, 0o600))
+	result := analyzeReduxBlob(path)
 	require.True(t, result.candidate)
 	require.Equal(t, byte(17), result.v8Version)
-	require.Error(t, result.err)
 	require.Equal(t, "version", decodeErrorStage(result.err))
 	require.EqualError(t, result.err, "unsupported V8 wire format version 17")
 }

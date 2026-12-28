@@ -36,22 +36,7 @@ func TestDesktopDraftPolicyAcrossCLIPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, configPath := desktopDraftConfig(t, tc.setting)
-			server := newCLIFanoutSlackServer(t, map[string]string{"xoxb-draft-one": "T1", "xoxb-draft-two": "T2"})
-			defer server.Close()
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			var stdout, stderr bytes.Buffer
-			app := &App{Stdout: &stdout, Stderr: &stderr, apiURL: server.URL + "/", httpClient: server.Client()}
-			if tc.args[0] == "watch" {
-				app.Stdout = &cancelAfterWrite{Writer: &stdout, cancel: cancel}
-			}
-			err := app.Run(ctx, append([]string{"--config", configPath, "--json"}, tc.args...))
-			if tc.args[0] == "watch" {
-				require.ErrorIs(t, err, context.Canceled)
-			} else {
-				require.NoError(t, err)
-			}
-
+			stdout, stderr := runDesktopCommand(t, configPath, tc.args)
 			st, err := store.OpenReadOnly(cfg.DBPath)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, st.Close()) }()
@@ -76,7 +61,7 @@ func TestDesktopDraftPolicyAcrossCLIPaths(t *testing.T) {
 					require.NoError(t, err)
 					for _, forbidden := range []string{"draft-body-canary", "CDRAFTONLY", "DDRAFTONLY"} {
 						require.NotContains(t, string(payload), forbidden, table)
-						require.NotContains(t, stdout.String()+stderr.String(), forbidden)
+						require.NotContains(t, stdout+stderr, forbidden)
 					}
 				}
 				count, err := st.GetSyncState(context.Background(), "desktop", "local_storage", "draft_count")

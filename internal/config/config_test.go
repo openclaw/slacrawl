@@ -24,21 +24,10 @@ func TestResolveTokens(t *testing.T) {
 	require.Equal(t, "xoxb-test", tokens.Bot)
 	require.Equal(t, "xapp-test", tokens.App)
 	require.Equal(t, "xoxp-test", tokens.User)
-}
 
-func TestResolveTokensHonorsEnabledFlags(t *testing.T) {
-	t.Setenv("SLACK_BOT_TOKEN", "xoxb-test")
-	t.Setenv("SLACK_APP_TOKEN", "xapp-test")
-	t.Setenv("SLACK_USER_TOKEN", "xoxp-test")
-
-	cfg := Default()
 	cfg.Slack.App.Enabled = false
 	cfg.Slack.User.Enabled = false
-
-	tokens := cfg.ResolveTokens()
-	require.Equal(t, "xoxb-test", tokens.Bot)
-	require.Equal(t, "", tokens.App)
-	require.Equal(t, "", tokens.User)
+	require.Equal(t, Tokens{Bot: "xoxb-test"}, cfg.ResolveTokens())
 }
 
 //nolint:gosec // Test values and environment variable names are not live secrets.
@@ -65,6 +54,27 @@ func TestResolveTokensForWorkspace(t *testing.T) {
 	require.Equal(t, "xoxb-default", cfg.ResolveTokensForWorkspace("TUNKNOWN").Bot)
 }
 
+func TestWorkspaceTokenPrecedence(t *testing.T) {
+	cfg := Default()
+	cfg.Workspaces = []Workspace{{
+		ID:          "TALPHA",
+		BotTokenEnv: "EXPLICIT_BOT",
+		Slack:       SlackConfig{Bot: TokenConfig{TokenEnv: "NESTED_BOT"}},
+	}}
+	keys := []string{"EXPLICIT_BOT", "NESTED_BOT", "SLACK_TALPHA_BOT_TOKEN", "SLACK_BOT_TOKEN"}
+	for _, key := range keys {
+		t.Setenv(key, key)
+	}
+	cfg.Slack.Bot.Enabled = false
+	require.Empty(t, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
+	cfg.Slack.Bot.Enabled = true
+	for _, key := range keys {
+		require.Equal(t, key, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
+		t.Setenv(key, "")
+	}
+	require.Empty(t, cfg.ResolveTokensForWorkspace("TALPHA").Bot)
+}
+
 func TestResolveTokensForWorkspaceUsesImplicitWorkspaceEnvNames(t *testing.T) {
 	t.Setenv("SLACK_TALPHA_BOT_TOKEN", "xoxb-alpha")
 	t.Setenv("SLACK_TALPHA_APP_TOKEN", "xapp-alpha")
@@ -89,6 +99,28 @@ func TestIncludeDMsRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, value, loaded.Sync.IncludeDMs)
 	}
+}
+
+func TestStarterConfigAcceptsAppendedTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, Default().Save(path))
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	body = append(body, `
+[[workspaces]]
+id = "T1"
+
+[[providers]]
+name = "archive"
+command = "/usr/local/bin/archive-provider"
+source_rank = 5
+`...)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{"T1"}, cfg.WorkspaceIDs())
+	require.Len(t, cfg.Providers, 1)
+	require.Equal(t, "archive", cfg.Providers[0].Name)
 }
 
 func TestSaveAndLoadRoundTrip(t *testing.T) {
@@ -199,7 +231,9 @@ func TestNormalizeAllowsReferenceMCPSearchLimit(t *testing.T) {
 func TestDefaultConfigPath(t *testing.T) {
 	path, err := DefaultConfigPath()
 	require.NoError(t, err)
-	require.Equal(t, filepath.Join(mustHome(t), ".slacrawl", "config.toml"), path)
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(home, ".slacrawl", "config.toml"), path)
 }
 
 func TestNormalizeAutoDetectsDesktopPath(t *testing.T) {
@@ -301,13 +335,6 @@ func TestEnsureRuntimeDirsCreatesShareParent(t *testing.T) {
 	require.DirExists(t, filepath.Dir(cfg.Share.RepoPath))
 }
 
-func mustHome(t *testing.T) string {
-	t.Helper()
-	home, err := os.UserHomeDir()
-	require.NoError(t, err)
-	return home
-}
-
 func withRuntimeGOOS(t *testing.T, goos string) {
 	t.Helper()
 	old := runtimeGOOS
@@ -315,4 +342,68 @@ func withRuntimeGOOS(t *testing.T, goos string) {
 	t.Cleanup(func() {
 		runtimeGOOS = old
 	})
+}
+
+func TestNormalizeWindowsDesktopPath(t *testing.T) {
+	withRuntimeGOOS(t, "windows")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	roaming := filepath.Join(home, "Redirected Roaming")
+	local := filepath.Join(home, "Redirected Local")
+	t.Setenv("APPDATA", roaming)
+	t.Setenv("LOCALAPPDATA", local)
+
+	check := func(want string) {
+		t.Helper()
+		cfg := Default()
+		cfg.Slack.Desktop.Path = ""
+		require.NoError(t, cfg.Normalize())
+		require.Equal(t, want, cfg.Slack.Desktop.Path)
+	}
+	check("")
+	msix := filepath.Join(local, "Packages", "com.tinyspeck.slackdesktop_8yrtsj140pw4g", "LocalCache", "Roaming", "Slack")
+	require.NoError(t, os.MkdirAll(msix, 0o750))
+	check(msix)
+	require.NoError(t, os.Remove(msix))
+	store := filepath.Join(local, "Packages", "91750D7E.Slack_8she8kybcnzg4", "LocalCache", "Roaming", "Slack")
+	require.NoError(t, os.MkdirAll(store, 0o750))
+	check(store)
+	require.NoError(t, os.MkdirAll(roaming, 0o750))
+	classic := filepath.Join(roaming, "Slack")
+	require.NoError(t, os.WriteFile(classic, nil, 0o600))
+	check(store)
+	require.NoError(t, os.Remove(classic))
+	require.NoError(t, os.Mkdir(classic, 0o750))
+	check(store)
+	require.NoError(t, os.Mkdir(msix, 0o750))
+	check(msix)
+	cache := func(dir, subdir string) {
+		t.Helper()
+		path := filepath.Join(dir, subdir)
+		require.NoError(t, os.MkdirAll(path, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(path, "CURRENT"), []byte("MANIFEST-000001\n"), 0o600))
+	}
+	const indexed = "IndexedDB/https_app.slack.com_0.indexeddb.leveldb"
+	require.NoError(t, os.MkdirAll(filepath.Join(msix, indexed), 0o750))
+	cache(classic, "Local Storage/leveldb")
+	check(classic)
+	cache(store, indexed)
+	check(store)
+	cache(msix, indexed)
+	check(msix)
+
+	cfg := Default()
+	cfg.Slack.Desktop.Path = store
+	require.NoError(t, cfg.Normalize())
+	require.Equal(t, store, cfg.Slack.Desktop.Path)
+	cfg.Slack.Desktop = DesktopConfig{Enabled: false}
+	require.NoError(t, cfg.Normalize())
+	require.Empty(t, cfg.Slack.Desktop.Path)
+
+	t.Setenv("APPDATA", "relative")
+	t.Setenv("LOCALAPPDATA", "")
+	fallback := filepath.Join(home, "AppData", "Roaming", "Slack")
+	require.NoError(t, os.MkdirAll(fallback, 0o750))
+	check(fallback)
 }

@@ -16,24 +16,20 @@ import (
 func loadConfig(path string) (config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
-		return config.Config{}, err
+		return config.Default(), err
 	}
 	return cfg, nil
 }
 
 func loadConfigOrDefault(path string) (config.Config, error) {
-	cfg, err := config.Load(path)
-	if err == nil {
+	cfg, err := loadConfig(path)
+	if os.IsNotExist(err) {
+		if err := cfg.Normalize(); err != nil {
+			return config.Default(), err
+		}
 		return cfg, nil
 	}
-	if !os.IsNotExist(err) {
-		return config.Config{}, err
-	}
-	cfg = config.Default()
-	if err := cfg.Normalize(); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
+	return cfg, err
 }
 
 func (a *App) openStore(cfg config.Config) (*store.Store, error) {
@@ -97,7 +93,7 @@ func (a *App) autoUpdateShare(ctx context.Context, cfg config.Config, st *store.
 	if err := share.ValidateImportPolicy(policy); err != nil {
 		return err
 	}
-	opts, err := shareOptions(cfg.Share.RepoPath, cfg.Share.Remote, cfg.Share.Branch, cfg.CacheDir, cfg.ShareMediaEnabled())
+	opts, err := shareOptions(cfg)
 	if err != nil {
 		return err
 	}

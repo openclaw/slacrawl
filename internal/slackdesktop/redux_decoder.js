@@ -85,9 +85,6 @@ function channelAliases(entry, includeID = false) {
 }
 
 function pushMessage(entry, fallbackChannel, fallbackTS, context, select) {
-  if (!looksLikeMessage(entry)) {
-    return;
-  }
   const channel =
     entry.channel || entry.channel_id || entry.conversation || entry.conversation_id || fallbackChannel;
   const ts =
@@ -119,14 +116,8 @@ function pushMessage(entry, fallbackChannel, fallbackTS, context, select) {
     ...entry,
     channel,
     ts,
-    thread_ts:
-      entry.thread_ts !== undefined && entry.thread_ts !== null && entry.thread_ts !== ""
-        ? String(entry.thread_ts)
-        : "",
-    latest_reply:
-      entry.latest_reply !== undefined && entry.latest_reply !== null && entry.latest_reply !== ""
-        ? String(entry.latest_reply)
-        : "",
+    thread_ts: String(entry.thread_ts ?? ""),
+    latest_reply: String(entry.latest_reply ?? ""),
   });
 }
 
@@ -156,12 +147,13 @@ function walkMessages(node, fallbackChannel, seenNodes, context, ancestors, sele
     return;
   }
 
-  pushMessage(node, fallbackChannel, undefined, context, select);
-
   // metadata.event_payload and files[].shares carry ts and text without being
   // messages. Attachments are one such field; skip every non-container key
   // once this node is itself a message. Channel maps still walk nested keys.
   const nodeIsMessage = looksLikeMessage(node);
+  if (nodeIsMessage) {
+    pushMessage(node, fallbackChannel, undefined, context, select);
+  }
   for (const [key, child] of Object.entries(node)) {
     if (key === "attachments" || (nodeIsMessage && !isMessageContainerKey(key))) {
       continue;
@@ -185,12 +177,11 @@ function walkMessages(node, fallbackChannel, seenNodes, context, ancestors, sele
   ancestors.delete(node);
 }
 
-for (const [channelID, byTS] of Object.entries(value.messages || {})) {
-  walkMessages(byTS, channelID, new WeakSet(), { channel: channelID, supported: /^[CDG]/.test(channelID) }, new WeakSet());
-}
-
-for (const [channelID, threadState] of Object.entries(value.threads || {})) {
-  walkMessages(threadState, channelID, new WeakSet(), { channel: channelID, supported: /^[CDG]/.test(channelID) }, new WeakSet());
+for (const collection of [value.messages, value.threads]) {
+  for (const [channelID, state] of Object.entries(collection || {})) {
+    const context = { channel: channelID, supported: /^[CDG]/.test(channelID) };
+    walkMessages(state, channelID, new WeakSet(), context, new WeakSet());
+  }
 }
 
 process.stdout.write(

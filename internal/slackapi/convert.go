@@ -1,6 +1,7 @@
 package slackapi
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -11,9 +12,9 @@ import (
 
 func toStoreChannel(workspaceID string, channel slack.Channel, now time.Time) store.Channel {
 	kind := "public_channel"
-	switch dmChannelKind(channel) {
+	switch dm := dmChannelKind(channel); dm {
 	case "im", "mpim":
-		kind = dmChannelKind(channel)
+		kind = dm
 	case "":
 		if channel.IsPrivate {
 			kind = "private_channel"
@@ -35,8 +36,6 @@ func toStoreChannel(workspaceID string, channel slack.Channel, now time.Time) st
 	}
 }
 
-// ToStoreUser is the single slack.User -> store.User mapping; the export
-// importer reuses it so a new stored field cannot silently miss one path.
 func ToStoreUser(workspaceID string, user slack.User, now time.Time) store.User {
 	return store.User{
 		ID:          user.ID,
@@ -53,13 +52,24 @@ func ToStoreUser(workspaceID string, user slack.User, now time.Time) store.User 
 }
 
 func toStoreMessage(workspaceID string, msg slack.Message, sourceName string, sourceRank int, rawPayload any, now time.Time) store.Message {
-	editedTS := ""
+	record := MessageFields(workspaceID, msg, rawPayload, now)
+	record.SourceName = sourceName
+	record.SourceRank = sourceRank
+	record.RawJSON = store.MarshalRaw(msg)
 	if msg.Edited != nil {
-		editedTS = msg.Edited.Timestamp
+		record.EditedTS = msg.Edited.Timestamp
 	}
-	normalizedText := search.NormalizeMessage(msg)
+	return record
+}
+
+// MessageFields maps shared Slack fields. The API and export importer supply
+// their own raw representation, edit timestamp and source priority.
+func MessageFields(workspaceID string, msg slack.Message, rawPayload any, now time.Time) store.Message {
+	var normalizedText string
 	if rawPayload != nil {
 		normalizedText = search.NormalizeMessageWithRawPayload(msg, rawPayload)
+	} else {
+		normalizedText = search.NormalizeMessage(msg)
 	}
 	return store.Message{
 		ChannelID:      msg.Channel,
@@ -74,16 +84,14 @@ func toStoreMessage(workspaceID string, msg slack.Message, sourceName string, so
 		NormalizedText: normalizedText,
 		ReplyCount:     msg.ReplyCount,
 		LatestReply:    msg.LatestReply,
-		EditedTS:       editedTS,
 		DeletedTS:      msg.DeletedTimestamp,
-		SourceRank:     sourceRank,
-		SourceName:     sourceName,
-		RawJSON:        store.MarshalRaw(msg),
 		UpdatedAt:      now,
 		Files:          toStoreFiles(workspaceID, msg, now),
 	}
 }
 
+// toStoreFiles returns a non-nil slice even when Slack removed all files.
+// A nil slice would tell the store to preserve the existing file records.
 func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.MessageFile {
 	files := make([]store.MessageFile, 0, len(msg.Files))
 	for _, file := range msg.Files {
@@ -95,7 +103,7 @@ func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.
 			ChannelID:          msg.Channel,
 			TS:                 msg.Timestamp,
 			FileID:             file.ID,
-			UserID:             firstNonEmpty(file.User, msg.User),
+			UserID:             cmp.Or(file.User, msg.User),
 			Name:               file.Name,
 			Title:              file.Title,
 			Mimetype:           file.Mimetype,
@@ -114,26 +122,4 @@ func toStoreFiles(workspaceID string, msg slack.Message, now time.Time) []store.
 		})
 	}
 	return files
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func toStoreMentions(msg slack.Message) []store.Mention {
-	raw := search.ExtractMentions(msg.Text)
-	mentions := make([]store.Mention, 0, len(raw))
-	for _, mention := range raw {
-		mentions = append(mentions, store.Mention{
-			Type:        mention.Type,
-			TargetID:    mention.TargetID,
-			DisplayText: mention.DisplayText,
-		})
-	}
-	return mentions
 }

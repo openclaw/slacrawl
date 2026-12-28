@@ -37,44 +37,26 @@ func nativeEvidenceCatalog(objects string) string {
 func nativeEvidenceGateway(t *testing.T, catalog string) (*httptest.Server, chan channelEvidenceCall) {
 	t.Helper()
 	calls := make(chan channelEvidenceCall, 32)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Method string `json:"method"`
-			Params struct {
-				Name string         `json:"name"`
-				Args map[string]any `json:"arguments"`
-			} `json:"params"`
-		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-		switch request.Method {
-		case "initialize":
-			writeRPCResult(t, w, map[string]any{"protocolVersion": "2025-03-26"})
-		case "notifications/initialized":
-			w.WriteHeader(http.StatusAccepted)
-		case "tools/list":
-			writeRPCResult(t, w, map[string]any{"tools": []map[string]any{
-				{"name": "slack_list_channels"}, {"name": "slack_get_users"},
-				{"name": "slack_get_channel_history"}, {"name": "slack_get_thread_replies"},
-			}})
-		case "tools/call":
-			calls <- channelEvidenceCall{request.Params.Name, request.Params.Args}
-			var text string
-			switch request.Params.Name {
-			case "slack_list_channels":
-				text = catalog
-			case "slack_get_users":
-				text = `{"ok":true,"members":[]}`
-			case "slack_get_channel_history":
-				require.Equal(t, "CONE", request.Params.Args["channel_id"])
-				text = `{"ok":true,"messages":[{"channel":"CONE","ts":"1710000000.000001","user":"UONE","text":"selected message"}]}`
-			default:
-				t.Errorf("unexpected evidence tool %q", request.Params.Name)
-				text = `{"ok":false}`
-			}
-			writeRPCResult(t, w, map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
+	tools := []map[string]any{
+		{"name": "slack_list_channels"}, {"name": "slack_get_users"},
+		{"name": "slack_get_channel_history"}, {"name": "slack_get_thread_replies"},
+	}
+	server := httptest.NewServer(toolHandler(t, tools, func(w http.ResponseWriter, name string, args map[string]any) {
+		calls <- channelEvidenceCall{name, args}
+		var text string
+		switch name {
+		case "slack_list_channels":
+			text = catalog
+		case "slack_get_users":
+			text = `{"ok":true,"members":[]}`
+		case "slack_get_channel_history":
+			require.Equal(t, "CONE", args["channel_id"])
+			text = `{"ok":true,"messages":[{"channel":"CONE","ts":"1710000000.000001","user":"UONE","text":"selected message"}]}`
 		default:
-			t.Errorf("unexpected evidence method %q", request.Method)
+			t.Errorf("unexpected evidence tool %q", name)
+			text = `{"ok":false}`
 		}
+		writeRPCResult(t, w, map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
 	}))
 	t.Cleanup(server.Close)
 	return server, calls
@@ -91,9 +73,7 @@ func nativeEvidenceStore(t *testing.T) (*store.Store, string) {
 
 func nativeEvidenceOptions(t *testing.T, server *httptest.Server, policy admission.DMPolicy) Options {
 	t.Helper()
-	t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-	cfg := testMCPConfig(server.URL)
-	cfg.ConnectorID = ""
+	cfg := admissionConfig(t, server)
 	return Options{WorkspaceID: "TLOCAL", Config: cfg, DMPolicy: policy, Full: true}
 }
 

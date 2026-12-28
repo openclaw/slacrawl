@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -25,6 +25,7 @@ var (
 		"import",
 		"export",
 		"delivery",
+		"acquire",
 		"purge",
 		"tail",
 		"watch",
@@ -44,16 +45,18 @@ var (
 		"--format",
 		"--json",
 		"--no-color",
+		"--version",
 		"--help",
 		"-h",
 	}
 )
 
-func (a *App) runCompletion(args []string) error {
-	if len(args) == 0 {
-		return errors.New("completion shell required: bash or zsh")
+func (a *command) runCompletion(ctx context.Context) error {
+	a.fs.Usage = func() { _, _ = fmt.Fprintln(a.fs.Output(), "Usage: slacrawl completion <bash|zsh>") }
+	if err := a.parse(ctx); err != nil {
+		return err
 	}
-	shell := strings.ToLower(strings.TrimSpace(args[0]))
+	shell := strings.ToLower(strings.TrimSpace(a.fs.Arg(0)))
 	switch shell {
 	case "bash":
 		_, err := io.WriteString(a.Stdout, bashCompletionScript())
@@ -92,7 +95,7 @@ _slacrawl()
     local i
     for ((i=1; i < ${#words[@]}; i++)); do
         case "${words[i]}" in
-            init|version|check-update|metadata|remote|doctor|report|digest|analytics|publish|subscribe|update|sync|import|export|delivery|purge|tail|watch|tui|search|messages|files|mentions|sql|users|channels|status|completion)
+            init|version|check-update|metadata|remote|doctor|report|digest|analytics|publish|subscribe|update|sync|import|export|delivery|acquire|purge|tail|watch|tui|search|messages|files|mentions|sql|users|channels|status|completion)
                 command="${words[i]}"
                 break
                 ;;
@@ -213,7 +216,7 @@ _slacrawl()
             COMPREPLY=( $(compgen -W "--workspace --dry-run --force --format --help -h ${global_flags}" -- "${cur}") )
             ;;
         purge)
-            COMPREPLY=( $(compgen -W "--before --older-than --workspace --force --keep-media --keep-message-events --vacuum --help -h ${global_flags}" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--before --older-than --workspace --force --keep-media --keep-message-events --dedupe-message-events --vacuum --help -h ${global_flags}" -- "${cur}") )
             ;;
         tail)
             COMPREPLY=( $(compgen -W "--workspace --repair-every --help -h ${global_flags}" -- "${cur}") )
@@ -380,7 +383,7 @@ _slacrawl() {
           _arguments '--workspace[workspace id]:workspace id:' '--dry-run[walk and count without writing]' '--force[overwrite existing slack-export rows at the same rank]' '--format[output format]:format:(text json log)'
           ;;
         purge)
-          _arguments '--before[absolute cutoff]:time:' '--older-than[relative cutoff]:duration:' '--workspace[workspace id]:workspace id:' '--force[execute deletion]' '--keep-media[retain unreferenced cached media]' '--keep-message-events[events retained per message, source, and type]:count:' '--vacuum[compact database after deletion]'
+          _arguments '--before[absolute cutoff]:time:' '--older-than[relative cutoff]:duration:' '--workspace[workspace id]:workspace id:' '--force[execute deletion]' '--keep-media[retain unreferenced cached media]' '--dedupe-message-events[remove repeated message events only]' '--keep-message-events[events retained per message, source, and type]:count:' '--vacuum[compact database after deletion]'
           ;;
         tail)
           _arguments '--workspace[workspace id]:workspace id:' '--repair-every[repair interval]:duration:'

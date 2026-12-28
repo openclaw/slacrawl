@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -18,11 +17,12 @@ import (
 func TestShareAdmissionAcrossAutomaticCLIPaths(t *testing.T) {
 	dir := t.TempDir()
 	isolateShareGit(t, dir)
-	routes := []struct {
+	type routeCase struct {
 		name string
 		args []string
 		read bool
-	}{
+	}
+	routes := []routeCase{
 		{"search", []string{"search", "local"}, true},
 		{"messages", []string{"messages"}, true},
 		{"mentions", []string{"mentions"}, true},
@@ -39,11 +39,7 @@ func TestShareAdmissionAcrossAutomaticCLIPaths(t *testing.T) {
 		{"tail", []string{"tail"}, false},
 	}
 	for _, source := range []string{"api", "bot", "all", "hybrid", "mcp", "connector", "provider:fixture"} {
-		routes = append(routes, struct {
-			name string
-			args []string
-			read bool
-		}{"sync-" + source, []string{"sync", "--source", source}, false})
+		routes = append(routes, routeCase{"sync-" + source, []string{"sync", "--source", source}, false})
 	}
 	for _, route := range routes {
 		modes := []string{"stale"}
@@ -87,11 +83,7 @@ func TestShareAdmissionAcrossAutomaticCLIPaths(t *testing.T) {
 					return nil, errors.New("unexpected fixture HTTP request")
 				})}
 				app := &App{Stdout: &output, Stderr: &output, httpClient: client}
-				trace := filepath.Join(dir, "trace.jsonl")
-				t.Setenv("GIT_TRACE2_EVENT", trace)
-				err = app.Run(context.Background(), append([]string{"--config", path, "--json"}, route.args...))
-				starts := shareGitStarts(t, trace)
-				t.Setenv("GIT_TRACE2_EVENT", "")
+				starts, err := runTracingGit(t, context.Background(), app, append([]string{"--config", path, "--json"}, route.args...))
 				if mode != "auto-off" && mode != "share-disabled" {
 					require.ErrorContains(t, err, "sync.include_dms=false")
 					require.ErrorContains(t, err, "share.auto_update=false")
@@ -142,11 +134,7 @@ func TestShareAdmissionPreservesObservationAndDesktopPaths(t *testing.T) {
 			if route == "watch" {
 				app.Stdout = &cancelAfterWrite{Writer: &output, cancel: cancel}
 			}
-			trace := filepath.Join(filepath.Dir(path), "trace.jsonl")
-			t.Setenv("GIT_TRACE2_EVENT", trace)
-			err = app.Run(ctx, append([]string{"--config", path, "--json"}, args...))
-			starts := shareGitStarts(t, trace)
-			t.Setenv("GIT_TRACE2_EVENT", "")
+			starts, err := runTracingGit(t, ctx, app, append([]string{"--config", path, "--json"}, args...))
 			if route == "watch" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
@@ -187,11 +175,7 @@ func TestShareAdmissionAutoOffAllowsAPISync(t *testing.T) {
 	defer server.Close()
 	var output bytes.Buffer
 	app := &App{Stdout: &output, Stderr: &output, apiURL: server.URL + "/", httpClient: server.Client()}
-	trace := filepath.Join(dir, "trace.jsonl")
-	t.Setenv("GIT_TRACE2_EVENT", trace)
-	err := app.Run(context.Background(), []string{"--config", path, "--json", "sync", "--source", "bot", "--full"})
-	starts := shareGitStarts(t, trace)
-	t.Setenv("GIT_TRACE2_EVENT", "")
+	starts, err := runTracingGit(t, context.Background(), app, []string{"--config", path, "--json", "sync", "--source", "bot", "--full"})
 	require.NoError(t, err)
 	require.Zero(t, starts)
 	require.NoDirExists(t, cfg.Share.RepoPath)
@@ -230,14 +214,10 @@ func TestShareAdmissionPreservesArgumentErrorsAndLocalUpdateGate(t *testing.T) {
 			require.NoError(t, err)
 			var output bytes.Buffer
 			app := &App{Stdout: &output, Stderr: &output}
-			trace := filepath.Join(dir, "trace.jsonl")
-			t.Setenv("GIT_TRACE2_EVENT", trace)
-			err = app.Run(context.Background(), append([]string{"--config", path, "--json"}, tc.args...))
-			starts := shareGitStarts(t, trace)
-			t.Setenv("GIT_TRACE2_EVENT", "")
+			starts, err := runTracingGit(t, context.Background(), app, append([]string{"--config", path, "--json"}, tc.args...))
 			require.ErrorContains(t, err, tc.want)
 			if tc.name != "local-update" {
-				require.False(t, strings.Contains(err.Error(), "sync.include_dms"))
+				require.NotContains(t, err.Error(), "sync.include_dms")
 			}
 			require.Zero(t, starts)
 			require.NoFileExists(t, cfg.DBPath)

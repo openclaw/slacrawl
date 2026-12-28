@@ -67,7 +67,6 @@ func TestImportPolicyRejectsBeforeOwnerSideEffects(t *testing.T) {
 			t.Run(manifest+"/"+entry, func(t *testing.T) {
 				dir := t.TempDir()
 				st := seedStore(t, filepath.Join(dir, "reader.db"))
-				defer func() { require.NoError(t, st.Close()) }()
 				require.NoError(t, st.SetSyncState(context.Background(), "share", "import", "last_import_at", "2000-01-01T00:00:00Z"))
 				before := admissionSnapshot(t, st)
 				opts := Options{RepoPath: filepath.Join(dir, "repo"), CacheDir: filepath.Join(dir, "cache"), IncludeMedia: true, DMPolicy: admission.Exclude}
@@ -122,7 +121,6 @@ func TestImportPolicyGuardsUnchangedManifestMediaAndFreshness(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "0")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer func() { require.NoError(t, source.Close()) }()
 	now := time.Now().UTC()
 	require.NoError(t, source.UpsertChannel(ctx, store.Channel{ID: "DDM", WorkspaceID: "T1", Name: "direct", Kind: "im", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, source.UpsertMessage(ctx, store.Message{

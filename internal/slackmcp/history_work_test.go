@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -98,13 +97,7 @@ func TestMCPHistorySupersededCompletionStopsSuccess(t *testing.T) {
 			for _, seeded := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/complete=%t/existing=%t", provider, completed, seeded), func(t *testing.T) {
 					ctx := context.Background()
-					path := filepath.Join(t.TempDir(), "history.db")
-					st, err := store.Open(path)
-					require.NoError(t, err)
-					defer func() { require.NoError(t, st.Close()) }()
-					other, err := store.Open(path)
-					require.NoError(t, err)
-					defer func() { require.NoError(t, other.Close()) }()
+					st, other := overlapMCPStores(t)
 					now := time.Unix(1710000000, 0).UTC()
 					parent := store.Message{WorkspaceID: "TLOCAL", ChannelID: "C123", TS: "1710000001.000000", Text: "original", NormalizedText: "original", SourceName: SourceName, SourceRank: SourceRank, ReplyCount: 1, RawJSON: "{}", UpdatedAt: now}
 					if seeded {
@@ -156,9 +149,7 @@ func TestMCPHistorySupersededCompletionStopsSuccess(t *testing.T) {
 						return map[string]any{"messages": "Channel: " + admissionCanary + " (C123)\n\n=== Message from Fixture (UONE) at 2024-03-09T16:00:00Z === \nMessage TS: " + parent.TS + "\n" + admissionCanary + " <@USTALE>\nThread: 1 replies (latest: 2024-03-09T16:00:01Z)"}
 					})
 					defer gateway.Close()
-					t.Setenv("TEST_MCP_TOKEN", "synthetic-token")
-					cfg := testMCPConfig(gateway.URL)
-					cfg.ConnectorID = ""
+					cfg := admissionConfig(t, gateway)
 					summary, err := Sync(ctx, st, Options{Config: cfg, WorkspaceID: "TLOCAL", Channels: []string{"C123"}})
 					require.ErrorIs(t, err, store.ErrMCPHistorySuperseded)
 					require.NotContains(t, err.Error(), admissionCanary)

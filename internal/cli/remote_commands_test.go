@@ -103,10 +103,13 @@ func TestRemoteSessionLoginAndCloudReads(t *testing.T) {
 	if strings.Join(queries, ",") != "slacrawl.messages.list,slacrawl.messages.thread" {
 		t.Fatalf("queries %v", queries)
 	}
-	for _, cmd := range []string{"init", "sync", "search", "diagnostics"} {
-		if err := run(cmd); err == nil || !strings.Contains(err.Error(), "not supported in cloud mode") {
-			t.Fatalf("%s did not fail closed: %v", cmd, err)
+	for _, args := range [][]string{{"init"}, {"sync"}, {"search", "query"}} {
+		if err := run(args...); err == nil || !strings.Contains(err.Error(), "not supported in cloud mode") {
+			t.Fatalf("%v did not fail closed: %v", args, err)
 		}
+	}
+	if err := run("diagnostics"); err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("unknown command reached cloud selection: %v", err)
 	}
 	if _, err := os.Stat(filepath.Dir(cfg.DBPath)); !os.IsNotExist(err) {
 		t.Fatalf("local database touched: %v", err)

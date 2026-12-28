@@ -144,16 +144,12 @@ func (e *Export) readChannelList(fileName, kind string, defaultPrivate, strict b
 		if err := validateChannelDirName(rec.Name); err != nil {
 			return nil, true, fmt.Errorf("invalid %s name: invalid channel directory", fileName)
 		}
-		isPrivate := defaultPrivate
-		if rec.IsPrivate {
-			isPrivate = true
-		}
 		out = append(out, ChannelInfo{
 			ID:        rec.ID,
 			Name:      rec.Name,
 			Kind:      kind,
-			IsPrivate: isPrivate,
-			RawJSON:   append([]byte(nil), row...),
+			IsPrivate: defaultPrivate || rec.IsPrivate,
+			RawJSON:   row,
 		})
 	}
 	return out, true, nil
@@ -204,20 +200,18 @@ func (e *Export) readFile(name string) ([]byte, error) {
 // reject duplicate logical entries before selecting any catalog or payload.
 func indexZIP(files []*zip.File) (map[string]*zip.File, error) {
 	out := map[string]*zip.File{}
-	raw := map[string]bool{}
 	for _, file := range files {
 		name := path.Clean(strings.ReplaceAll(file.Name, "\\", "/"))
 		name = strings.TrimPrefix(name, "/")
 		for strings.HasPrefix(name, "../") {
 			name = strings.TrimPrefix(name, "../")
 		}
-		if raw[file.Name] || out[name] != nil {
+		if out[name] != nil {
 			return nil, errors.New("ambiguous duplicate export ZIP entry")
 		}
 		if !fs.ValidPath(name) || name == "." {
 			return nil, errors.New("invalid export ZIP entry path")
 		}
-		raw[file.Name] = true
 		out[name] = file
 	}
 	for name := range out {

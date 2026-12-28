@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,7 +14,8 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
+func directoryTestConfig(t *testing.T) string {
+	t.Helper()
 	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
@@ -43,6 +43,11 @@ func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
 	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U1", WorkspaceID: "T1", Name: "alice", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U2", WorkspaceID: "T2", Name: "bob", RawJSON: "{}", UpdatedAt: now}))
 	require.NoError(t, st.Close())
+	return configPath
+}
+
+func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
+	configPath := directoryTestConfig(t)
 
 	app := &App{}
 	aliceOnT2 := runJSONRows(t, app, "--config", configPath, "--json", "users", "alice", "--workspace", "T2")
@@ -66,6 +71,9 @@ func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
 	require.Equal(t, "T1", generalOnT1[0]["workspace_id"])
 	require.Equal(t, "C1", generalOnT1[0]["id"])
 
+	err := app.Run(t.Context(), []string{"--config", configPath, "users", "--kind", "public"})
+	require.ErrorContains(t, err, "flag provided but not defined: -kind")
+
 	for _, args := range [][]string{
 		{"users", "alice", "--workspace"},
 		{"users", "5", "--limit"},
@@ -76,35 +84,25 @@ func TestUsersAndChannelsHonorFlagsAfterTheQuery(t *testing.T) {
 		app.Stdout = &stdout
 		app.Stderr = &stdout
 		err := app.Run(context.Background(), append([]string{"--config", configPath}, args...))
-		require.ErrorContains(t, err, "flag needs an argument: -"+strings.TrimLeft(args[len(args)-1], "-"))
+		require.ErrorContains(t, err, args[len(args)-1]+" needs a value")
 		require.NotContains(t, stdout.String(), "alice")
 		require.NotContains(t, stdout.String(), "bob")
 	}
 }
 
+func TestDirectoryHelpIsAQuery(t *testing.T) {
+	path := directoryTestConfig(t)
+	for _, name := range []string{"users", "channels"} {
+		app := &App{}
+		rows := runJSONRows(t, app, "--config", path, "--json", name, "help")
+		require.Empty(t, rows, "the fixture has no match for help")
+		require.Equal(t, rows, runJSONRows(t, app, "--config", path, "--json", name, "--", "help"))
+	}
+}
+
 func TestLeadingHelpWinsBeforeAnIncompleteTrailingFlag(t *testing.T) {
-	t.Setenv("SLACRAWL_NO_UPDATE_CHECK", "1")
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "config.toml")
-	dbPath := filepath.Join(dir, "slacrawl.db")
-	cfg := config.Default()
-	cfg.DBPath = dbPath
-	cfg.CacheDir = filepath.Join(dir, "cache")
-	cfg.WorkspaceID = "T1"
-	cfg.Share.Remote = ""
-	cfg.Share.AutoUpdate = false
-	cfg.Slack.Bot.Enabled = false
-	cfg.Slack.App.Enabled = false
-	cfg.Slack.User.Enabled = false
-	cfg.Slack.Desktop.Enabled = false
-	require.NoError(t, cfg.Save(configPath))
+	configPath := directoryTestConfig(t)
 	ctx := context.Background()
-	st, err := store.Open(dbPath)
-	require.NoError(t, err)
-	now := mustTime(t, "2026-03-08T18:20:43Z")
-	require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{ID: "T1", Name: "one", RawJSON: "{}", UpdatedAt: now}))
-	require.NoError(t, st.UpsertUser(ctx, store.User{ID: "U1", WorkspaceID: "T1", Name: "alice", RawJSON: "{}", UpdatedAt: now}))
-	require.NoError(t, st.Close())
 
 	for _, args := range [][]string{
 		{"users", "--help", "alice", "--workspace"},
@@ -125,13 +123,13 @@ func TestLeadingHelpWinsBeforeAnIncompleteTrailingFlag(t *testing.T) {
 
 	var stdout bytes.Buffer
 	app := &App{Stdout: &stdout, Stderr: &stdout}
-	err = app.Run(ctx, []string{"--config", configPath, "users", "alice", "--workspace"})
-	require.ErrorContains(t, err, "flag needs an argument: -workspace")
+	err := app.Run(ctx, []string{"--config", configPath, "users", "alice", "--workspace"})
+	require.ErrorContains(t, err, "--workspace needs a value")
 
 	stdout.Reset()
 	err = app.Run(ctx, []string{"--config", configPath, "--json", "users", "--workspace", "-help"})
 	require.NoError(t, err)
-	require.NotContains(t, stdout.String(), "Usage of users:")
+	require.Contains(t, stdout.String(), "Usage of users:")
 	require.NotContains(t, stdout.String(), "alice")
 }
 

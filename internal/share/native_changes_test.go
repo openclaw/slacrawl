@@ -14,7 +14,6 @@ func TestNativeJournalShareMergeAndRestore(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	source := seedStore(t, filepath.Join(dir, "source.db"))
-	defer source.Close()
 	opts := Options{RepoPath: filepath.Join(dir, "share")}
 	manifest, err := Export(ctx, source, opts)
 	require.NoError(t, err)

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,8 +22,6 @@ import (
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// This fixture uses existing CLI/config/store APIs so the unchanged parent
-// reaches the missing-key boundary, including its ordinary success path.
 func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 	const priorLatest = "1709900000.000000"
 	const attemptedOldest = "1709896400.000000"
@@ -40,18 +38,11 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			dir := t.TempDir()
-			cfg := config.Default()
-			cfg.DBPath, cfg.CacheDir, cfg.LogDir = filepath.Join(dir, "archive.db"), filepath.Join(dir, "cache"), filepath.Join(dir, "logs")
-			cfg.Share.RepoPath, cfg.Share.Remote, cfg.Share.AutoUpdate = filepath.Join(dir, "share"), "", false
-			cfg.Slack.Desktop.Path, cfg.Slack.Desktop.Enabled = filepath.Join(dir, "desktop"), false
-			cfg.Slack.App.Enabled, cfg.Slack.MCP.Enabled = false, false
-			cfg.Slack.MCP.AuthPath = filepath.Join(dir, "unused-auth.json")
-			cfg.Slack.Bot.TokenEnv, cfg.Slack.User.TokenEnv = "SLACRAWL_KEY_BOT", "SLACRAWL_KEY_USER"
-			cfg.Sync.IncludeDMs, cfg.Sync.FileMedia, cfg.Sync.Concurrency = new(false), new(false), 1
-			t.Setenv("SLACRAWL_KEY_BOT", "fixture-bot")
-			t.Setenv("SLACRAWL_KEY_USER", "fixture-user")
-			configPath := filepath.Join(dir, "config.toml")
+			cfg, configPath := userPrimaryConfig(t)
+			cfg.Slack.App.Enabled = false
+			cfg.Sync.IncludeDMs = new(false)
+			t.Setenv(cfg.Slack.Bot.TokenEnv, "fixture-bot")
+			t.Setenv(cfg.Slack.User.TokenEnv, "fixture-user")
 			require.NoError(t, cfg.Save(configPath))
 			loaded, err := config.Load(configPath)
 			require.NoError(t, err)
@@ -74,85 +65,47 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 			require.NoError(t, st.Close())
 
 			var corrected atomic.Bool
-			var mu sync.Mutex
-			var calls []apiKeyCall
-			var serverErrors []string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				fail := func(reason string) {
-					serverErrors = append(serverErrors, reason)
-					http.Error(w, "synthetic fixture request rejected", http.StatusBadRequest)
-				}
-				if err := r.ParseForm(); err != nil {
-					fail("invalid form")
+			server, calls := apiPageServer(t, true, func(call apiKeyCall, payload map[string]any) {
+				if call.Cursor != "" && call.Cursor != "second" {
+					t.Errorf("unexpected cursor %q", call.Cursor)
 					return
 				}
-				payload := map[string]any{"ok": true}
-				switch r.URL.Path {
-				case "/auth.test":
-					payload["team_id"], payload["team"] = "T123", "Fixture"
-				case "/conversations.list":
-					if strings.Contains(r.Form.Get("types"), "im") {
-						fail("unexpected DM discovery")
-						return
-					}
-					payload["channels"] = []any{map[string]any{"id": "C123", "name": "fixture", "is_channel": true, "latest": map[string]any{"channel": "C123"}}}
-				case "/users.list":
-					payload["members"] = []any{}
-				case "/conversations.history", "/conversations.replies":
-					call := apiKeyCall{r.URL.Path, r.Form.Get("cursor"), r.Form.Get("oldest"), r.Form.Get("latest"), r.Form.Get("ts")}
-					calls = append(calls, call)
-					if r.Form.Get("channel") != "C123" || (call.Cursor != "" && call.Cursor != "second") {
-						fail("unexpected channel or page")
-						return
-					}
-					badTS := tc.timestamp
-					if corrected.Load() {
-						badTS = "1710000004.000000"
-					}
-					bad := apiKeyMessage(badTS, "message-key-bad")
-					if call.Path == "/conversations.history" {
-						if tc.endpoint == "replies" {
-							payload["messages"] = []any{parent}
-						} else if call.Cursor == "" {
-							payload["messages"] = []any{apiKeyMessage("1710000000.000000", "earlier-page")}
-							payload["response_metadata"] = map[string]any{"next_cursor": "second"}
-						} else {
-							sibling := apiKeyMessage("1710000003.000000", "message-key-sibling")
-							sibling["reply_count"] = 1
-							payload["messages"] = []any{sibling, bad}
-						}
-					} else if tc.endpoint == "history" && call.TS == "1710000003.000000" {
-						// The old implementation must finish normally, not fail because
-						// the fixture omitted the premature thread request it permits.
-						payload["messages"] = []any{}
-					} else if call.TS != parentTS {
-						fail("unexpected thread")
-						return
+				badTS := tc.timestamp
+				if corrected.Load() {
+					badTS = "1710000004.000000"
+				}
+				bad := apiKeyMessage(badTS, "message-key-bad")
+				if call.Path == "/conversations.history" {
+					if tc.endpoint == "replies" {
+						payload["messages"] = []any{parent}
 					} else if call.Cursor == "" {
-						reply := apiKeyMessage("1710000002.000000", "earlier-reply")
-						reply["thread_ts"] = parentTS
-						payload["messages"] = []any{reply}
+						payload["messages"] = []any{apiKeyMessage("1710000000.000000", "earlier-page")}
 						payload["response_metadata"] = map[string]any{"next_cursor": "second"}
 					} else {
-						echo := parent
-						echo.Text, echo.ThreadTimestamp = "reply-parent-replacement", parentTS
 						sibling := apiKeyMessage("1710000003.000000", "message-key-sibling")
-						sibling["thread_ts"] = parentTS
-						bad["thread_ts"] = parentTS
-						payload["messages"] = []any{echo, sibling, bad}
+						sibling["reply_count"] = 1
+						payload["messages"] = []any{sibling, bad}
 					}
-				default:
-					fail("unexpected endpoint")
+				} else if tc.endpoint == "history" && call.TS == "1710000003.000000" {
+					// The corrected retry admits this additional root.
+					payload["messages"] = []any{}
+				} else if call.TS != parentTS {
+					t.Error("unexpected thread")
 					return
+				} else if call.Cursor == "" {
+					reply := apiKeyMessage("1710000002.000000", "earlier-reply")
+					reply["thread_ts"] = parentTS
+					payload["messages"] = []any{reply}
+					payload["response_metadata"] = map[string]any{"next_cursor": "second"}
+				} else {
+					echo := parent
+					echo.Text, echo.ThreadTimestamp = "reply-parent-replacement", parentTS
+					sibling := apiKeyMessage("1710000003.000000", "message-key-sibling")
+					sibling["thread_ts"] = parentTS
+					bad["thread_ts"] = parentTS
+					payload["messages"] = []any{echo, sibling, bad}
 				}
-				w.Header().Set("Content-Type", "application/json")
-				if err := json.NewEncoder(w).Encode(payload); err != nil {
-					serverErrors = append(serverErrors, "response write failed")
-				}
-			}))
-			defer server.Close()
+			})
 			var stdout, stderr bytes.Buffer
 			app := &App{Stdout: &stdout, Stderr: &stderr, apiURL: server.URL + "/", httpClient: server.Client()}
 			args := []string{"--config", configPath, "--json", "sync", "--source", "api", "--with-media=false"}
@@ -160,7 +113,7 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 			st, err = store.OpenReadOnly(cfg.DBPath)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, st.Close()) }()
-			coverage := apiKeyReadCoverage(t, st)
+			coverage := apiCompletenessCoverage(t, st, `["T123","C123",""]`)
 			workspacePreserved := reflect.DeepEqual(beforeWorkspace, apiKeyRows(t, st, "select * from sync_state where source_name='api-bot' and entity_type='workspace'"))
 			parentPreserved := reflect.DeepEqual(beforeParent, apiKeyParent(t, st))
 			rows := apiKeyRows(t, st, "select ts,source_name,source_rank,text,raw_json from messages order by ts")
@@ -170,18 +123,14 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 			if stdout.Len() > 0 {
 				require.NoError(t, json.Unmarshal(stdout.Bytes(), &result))
 			}
-			mu.Lock()
-			observedCalls, observedErrors := append([]apiKeyCall(nil), calls...), append([]string(nil), serverErrors...)
-			mu.Unlock()
-			coverageJSON, err := json.Marshal(coverage)
-			require.NoError(t, err)
-			t.Logf("message-key observation: error=%t coverage=%s rows=%d events=%d files=%d mentions=%d parent_preserved=%t workspace_preserved=%t requests=%+v", runErr != nil, coverageJSON, len(rows), counts["message_events"], counts["message_files"], counts["message_mentions"], parentPreserved, workspacePreserved, observedCalls)
-			require.Empty(t, observedErrors, "fixture infrastructure")
+			observedCalls := calls()
 			if !tc.valid {
 				expectedError := "channel C123 " + tc.endpoint + ": message is missing a timestamp"
-				if runErr == nil || runErr.Error() != expectedError || !workspacePreserved || coverage.Pending == nil || len(badRows) != 0 || !parentPreserved {
-					t.Fatalf("message-key boundary: error=%t expected_error=%t pending=%t workspace_preserved=%t bad_rows=%d parent_preserved=%t", runErr != nil, runErr != nil && runErr.Error() == expectedError, coverage.Pending != nil, workspacePreserved, len(badRows), parentPreserved)
-				}
+				require.EqualError(t, runErr, expectedError)
+				require.True(t, workspacePreserved)
+				require.True(t, parentPreserved)
+				require.Empty(t, badRows)
+				require.NotNil(t, coverage.Pending)
 				require.Equal(t, priorLatest, coverage.Latest)
 				require.True(t, coverage.Complete)
 				require.Equal(t, attemptedOldest, *coverage.Pending)
@@ -212,11 +161,8 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 				require.NoError(t, app.Run(ctx, args))
 				st, err = store.OpenReadOnly(cfg.DBPath)
 				require.NoError(t, err)
-				coverage = apiKeyReadCoverage(t, st)
-				mu.Lock()
-				observedCalls, observedErrors = append([]apiKeyCall(nil), calls...), append([]string(nil), serverErrors...)
-				mu.Unlock()
-				require.Empty(t, observedErrors)
+				coverage = apiCompletenessCoverage(t, st, `["T123","C123",""]`)
+				observedCalls = calls()
 			} else {
 				require.NoError(t, runErr)
 				require.False(t, parentPreserved, "valid native parent echoes update the stored parent")
@@ -272,6 +218,62 @@ func TestAPIMessageKeyAdmissionFromCLI(t *testing.T) {
 
 type apiKeyCall struct{ Path, Cursor, Oldest, Latest, TS string }
 
+func apiPageServer(t *testing.T, includeLatest bool, page func(apiKeyCall, map[string]any)) (*httptest.Server, func() []apiKeyCall) {
+	t.Helper()
+	channel := map[string]any{"id": "C123", "name": "fixture", "is_channel": true}
+	if includeLatest {
+		channel["latest"] = map[string]any{"channel": "C123"}
+	}
+	var mu sync.Mutex
+	var calls []apiKeyCall
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("decode form: %v", err)
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		payload := map[string]any{"ok": true}
+		switch r.URL.Path {
+		case "/auth.test":
+			payload["team_id"], payload["team"] = "T123", "Fixture"
+		case "/conversations.list":
+			if strings.Contains(r.Form.Get("types"), "im") {
+				t.Error("unexpected DM discovery")
+			}
+			payload["channels"] = []any{channel}
+		case "/users.list":
+			payload["members"] = []any{}
+		case "/conversations.history", "/conversations.replies":
+			role := "fixture-bot"
+			if r.URL.Path == "/conversations.replies" {
+				role = "fixture-user"
+			}
+			if r.Form.Get("channel") != "C123" || r.Form.Get("token") != role {
+				t.Error("unexpected channel or source")
+			}
+			call := apiKeyCall{r.URL.Path, r.Form.Get("cursor"), r.Form.Get("oldest"), r.Form.Get("latest"), r.Form.Get("ts")}
+			mu.Lock()
+			calls = append(calls, call)
+			mu.Unlock()
+			page(call, payload)
+		default:
+			t.Errorf("unexpected endpoint %q", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(payload); err != nil {
+			t.Errorf("write fixture: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, func() []apiKeyCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+}
+
 type apiKeyCoverage struct {
 	Complete bool    `json:"complete"`
 	Latest   string  `json:"latest"`
@@ -291,15 +293,6 @@ func apiKeyRows(t *testing.T, st *store.Store, query string) []map[string]any {
 	rows, err := st.QueryReadOnly(context.Background(), query)
 	require.NoError(t, err, query)
 	return rows
-}
-
-func apiKeyReadCoverage(t *testing.T, st *store.Store) apiKeyCoverage {
-	t.Helper()
-	raw, err := st.GetSyncState(context.Background(), "api-bot", "history_coverage_v1", `["T123","C123",""]`)
-	require.NoError(t, err)
-	var coverage apiKeyCoverage
-	require.NoError(t, json.Unmarshal([]byte(raw), &coverage))
-	return coverage
 }
 
 func apiKeyParent(t *testing.T, st *store.Store) map[string][]map[string]any {

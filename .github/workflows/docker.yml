@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           output="$(docker run --rm slacrawl:ci --help 2>&1)"
           printf '%s\n' "$output"
-          printf '%s' "$output" | grep -q "Usage of slacrawl:"
+          grep -q "Usage of slacrawl:" <<<"$output"
           docker run --rm --entrypoint git slacrawl:ci --version
           docker run --rm --entrypoint node slacrawl:ci --version
           docker run --rm --entrypoint npm slacrawl:ci --version

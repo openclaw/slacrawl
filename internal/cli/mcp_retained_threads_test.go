@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -30,9 +28,6 @@ const (
 	mcpWorkToolError    = "MCP replies work is pending but the connector does not provide a read-thread tool; configure a connector with thread support and retry"
 )
 
-// Keep the entire fixture parent-compatible. In restart cases both invocations
-// finish and are observed before the boundary, so a correct first error cannot
-// conceal the parent's later false success after losing the only reply hint.
 func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 	for _, source := range []string{"mcp", "connector"} {
 		for _, mode := range []string{"retained", "native-cursor", "native-limited", "since", "full-since", "no-tool-pending", "no-tool-fresh", "text-restart", "text-renewal"} {
@@ -42,7 +37,6 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 			t.Run(source+"/"+mode, func(t *testing.T) {
 				ctx := context.Background()
 				cfg, path := userPrimaryConfig(t)
-				cfg.Slack.Bot.Enabled, cfg.Slack.User.Enabled, cfg.Slack.App.Enabled = false, false, false
 				cfg.Sync.IncludeDMs = new(false)
 				textAdapter := strings.HasPrefix(mode, "text-")
 				if textAdapter {
@@ -51,23 +45,16 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 						cfg.Sync.IncludeDMs = new(true)
 					}
 				}
-				fixture := &mcpWorkFixture{mode: mode, text: textAdapter, dbPath: cfg.DBPath, calls: []mcpCoverageCall{}, errors: []string{}}
-				server := httptest.NewServer(http.HandlerFunc(fixture.serveHTTP))
-				defer server.Close()
-				cfg.Slack.MCP.Enabled, cfg.Slack.MCP.Transport, cfg.Slack.MCP.BaseURL = true, "http", server.URL
-				cfg.Slack.MCP.TokenEnv, cfg.Slack.MCP.AccountIDEnv = "SLACRAWL_THREAD_WORK_TOKEN", "SLACRAWL_THREAD_WORK_ACCOUNT"
-				cfg.Slack.MCP.ConnectorID = ""
+				fixture := &mcpWorkFixture{mode: mode, dbPath: cfg.DBPath, mcpGateway: mcpGateway{text: textAdapter, noTool: strings.HasPrefix(mode, "no-tool-")}}
+				fixture.start(t, &cfg, fixture.respond)
 				cfg.Slack.MCP.PageSize, cfg.Slack.MCP.SearchLimit = 100, 20
-				t.Setenv(cfg.Slack.MCP.TokenEnv, "synthetic-thread-token")
-				t.Setenv(cfg.Slack.MCP.AccountIDEnv, "")
 				require.NoError(t, cfg.Save(path))
 				configBefore, err := os.ReadFile(path)
 				require.NoError(t, err)
 				st, err := store.Open(cfg.DBPath)
 				require.NoError(t, err)
 				now := time.Unix(1700000000, 0).UTC()
-				require.NoError(t, st.UpsertWorkspace(ctx, store.Workspace{ID: "TLOCAL", Name: "fixture", RawJSON: "{}", UpdatedAt: now}))
-				require.NoError(t, st.UpsertChannel(ctx, store.Channel{ID: "C123", WorkspaceID: "TLOCAL", Name: "fixture", Kind: "public_channel", RawJSON: "{}", UpdatedAt: now}))
+				mcpReconcileCatalog(t, st, now)
 				// Rank 4 and no archived child are essential: a richer source or
 				// retained child would prevent the parent from losing this hint.
 				if mode != "no-tool-fresh" {
@@ -102,36 +89,11 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 				}
 				observations := make([]mcpWorkObservation, 0, attempts)
 				for attempt := 0; attempt < attempts; attempt++ {
-					fixture.mu.Lock()
-					fixture.attempt, fixture.calls = attempt, []mcpCoverageCall{}
-					fixture.mu.Unlock()
-					var stdout, stderr bytes.Buffer
-					app := &App{Stdout: &stdout, Stderr: &stderr}
-					runErr := app.Run(ctx, args)
-					st, err = store.OpenReadOnly(cfg.DBPath)
-					require.NoError(t, err)
-					observation := mcpWorkObservation{
-						Error: userPrimaryError(runErr), Completion: stdout.Len() != 0,
-						Rows:    apiKeyRows(t, st, "select ts,coalesce(thread_ts,'') as thread_ts,text,reply_count,source_name,source_rank from messages order by ts"),
-						Pending: mcpWorkPending(t, st), Workspace: mcpWorkWorkspace(t, st),
-						Counts: apiCompletenessCounts(t, st),
-						FTS:    apiKeyRows(t, st, "select message_key from message_fts order by message_key"),
-					}
-					observation.WorkspacePreserved = reflect.DeepEqual(beforeWorkspace, observation.Workspace)
-					observation.PendingPreserved = reflect.DeepEqual(beforePending, observation.Pending)
-					fixture.mu.Lock()
-					observation.Calls = append([]mcpCoverageCall{}, fixture.calls...)
-					observation.ServerErrors = append([]string{}, fixture.errors...)
-					fixture.mu.Unlock()
-					require.NoError(t, st.Close())
-					observations = append(observations, observation)
+					fixture.begin(attempt)
+					observations = append(observations, fixture.runSync(t, args, cfg.DBPath))
 				}
 				configAfter, err := os.ReadFile(path)
 				require.NoError(t, err)
-				body, err := json.Marshal(map[string]any{"attempts": observations, "config_preserved": bytes.Equal(configBefore, configAfter)})
-				require.NoError(t, err)
-				t.Logf("MCP retained thread observation: %s", body)
-
 				last := observations[len(observations)-1]
 				wantError, wantPending, wantChildren := "", 0, 1
 				switch mode {
@@ -150,22 +112,15 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 						children++
 					}
 				}
-				boundary := last.Error == wantError && len(last.Pending) == wantPending && children == wantChildren
-				if sliced {
-					boundary = boundary && len(mcpWorkReplyCalls(last.Calls)) == 1 && mcpWorkReplyCalls(last.Calls)[0].Args["thread_ts"] == mcpWorkNewRoot
-				}
+				require.Equal(t, wantError, last.Error)
+				require.Len(t, last.Pending, wantPending)
+				require.Equal(t, wantChildren, children)
 				if attempts == 2 {
-					boundary = boundary && len(observations[0].Pending) == 1
-				}
-				if mode == "text-renewal" {
-					boundary = boundary && len(mcpWorkReplyCalls(last.Calls)) == 1
-				}
-				if !boundary {
-					t.Fatalf("MCP retained thread boundary: error=%q attempts=%d replies=%d pending=%d children=%d", last.Error, attempts, len(mcpWorkReplyCalls(last.Calls)), len(last.Pending), children)
+					require.Len(t, observations[0].Pending, 1)
 				}
 				require.Equal(t, configBefore, configAfter)
 				for attempt, observed := range observations {
-					require.Empty(t, observed.ServerErrors)
+
 					want := ""
 					if attempt == 0 {
 						switch mode {
@@ -181,7 +136,7 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 					}
 					require.Equal(t, want, observed.Error)
 					require.Equal(t, want == "", observed.Completion)
-					require.Equal(t, want != "", observed.WorkspacePreserved)
+					require.Equal(t, want != "", reflect.DeepEqual(beforeWorkspace, observed.Workspace))
 					require.Equal(t, mcpWorkExpectedCalls(mode, textAdapter, attempt), observed.Calls)
 					require.Len(t, observed.FTS, len(observed.Rows))
 					require.Equal(t, len(observed.Rows), observed.Counts["message_event_heads"])
@@ -225,17 +180,26 @@ func TestMCPRetainedThreadsFromCLI(t *testing.T) {
 }
 
 type mcpWorkObservation struct {
-	Error              string            `json:"error"`
-	Completion         bool              `json:"completion"`
-	Calls              []mcpCoverageCall `json:"calls"`
-	Rows               []map[string]any  `json:"rows"`
-	Pending            []map[string]any  `json:"pending"`
-	Workspace          []map[string]any  `json:"workspace"`
-	Counts             map[string]int    `json:"counts"`
-	FTS                []map[string]any  `json:"fts"`
-	WorkspacePreserved bool              `json:"workspace_preserved"`
-	PendingPreserved   bool              `json:"pending_preserved"`
-	ServerErrors       []string          `json:"server_errors"`
+	Error                         string
+	Completion                    bool
+	Calls                         []mcpCoverageCall
+	Rows, Pending, Workspace, FTS []map[string]any
+	Counts                        map[string]int
+}
+
+func (g *mcpGateway) runSync(t *testing.T, args []string, dbPath string) mcpWorkObservation {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	runErr := (&App{Stdout: &stdout, Stderr: &stderr}).Run(t.Context(), args)
+	st, err := store.OpenReadOnly(dbPath)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	return mcpWorkObservation{
+		Error: userPrimaryError(runErr), Completion: stdout.Len() != 0, Calls: g.observed(),
+		Rows:    apiKeyRows(t, st, "select ts,coalesce(thread_ts,'') as thread_ts,text,reply_count,source_name,source_rank from messages order by ts"),
+		Pending: mcpWorkPending(t, st), Workspace: mcpWorkWorkspace(t, st),
+		Counts: apiCompletenessCounts(t, st), FTS: apiKeyRows(t, st, "select message_key from message_fts order by message_key"),
+	}
 }
 
 func mcpWorkPending(t *testing.T, st *store.Store) []map[string]any {
@@ -246,16 +210,6 @@ func mcpWorkPending(t *testing.T, st *store.Store) []map[string]any {
 func mcpWorkWorkspace(t *testing.T, st *store.Store) []map[string]any {
 	t.Helper()
 	return apiKeyRows(t, st, "select * from sync_state where source_name='mcp' and entity_type='workspace' order by entity_id")
-}
-
-func mcpWorkReplyCalls(calls []mcpCoverageCall) []mcpCoverageCall {
-	out := []mcpCoverageCall{}
-	for _, call := range calls {
-		if call.Name == "slack_get_thread_replies" || call.Name == "slack_read_thread" {
-			out = append(out, call)
-		}
-	}
-	return out
 }
 
 func mcpWorkExpectedCalls(mode string, text bool, attempt int) []mcpCoverageCall {
@@ -282,149 +236,87 @@ func mcpWorkExpectedCalls(mode string, text bool, attempt int) []mcpCoverageCall
 }
 
 type mcpWorkFixture struct {
-	mu           sync.Mutex
+	mcpGateway
 	mode, dbPath string
-	text         bool
-	attempt      int
-	calls        []mcpCoverageCall
-	errors       []string
 }
 
-func (f *mcpWorkFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		} `json:"params"`
-	}
-	fail := func(reason string) {
-		f.mu.Lock()
-		f.errors = append(f.errors, reason)
-		f.mu.Unlock()
-		http.Error(w, "synthetic fixture rejected request", http.StatusBadRequest)
-	}
-	if r.Header.Get("Authorization") != "Bearer synthetic-thread-token" {
-		fail("unexpected credential")
-		return
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		fail("invalid request JSON")
-		return
-	}
-	var result any
-	switch req.Method {
-	case "initialize":
-		result = map[string]any{"protocolVersion": "2025-03-26"}
-	case "notifications/initialized":
-		w.WriteHeader(http.StatusAccepted)
-		return
-	case "tools/list":
-		names := []string{"slack_list_channels", "slack_get_users", "slack_get_channel_history"}
-		if !strings.HasPrefix(f.mode, "no-tool-") {
-			names = append(names, "slack_get_thread_replies")
+func (f *mcpWorkFixture) respond(w http.ResponseWriter, r *http.Request, call mcpCoverageCall) map[string]any {
+	f.mu.Lock()
+	attempt := f.attempt
+	f.mu.Unlock()
+	payload := map[string]any{"ok": true}
+	switch call.Name {
+	case "slack_list_channels":
+		payload["channels"] = []map[string]any{{"id": "C123", "name": "fixture", "is_channel": true}}
+	case "slack_get_channel_history", "slack_read_channel":
+		messages := []map[string]any{mcpWorkMessage(mcpWorkRoot, "", false)}
+		if f.mode == "since" || f.mode == "full-since" {
+			messages = []map[string]any{mcpWorkMessage(mcpWorkNewRoot, "", true)}
+		} else if f.mode == "no-tool-fresh" || f.mode == "text-renewal" {
+			messages = []map[string]any{mcpWorkMessage(mcpWorkRoot, "", true)}
+		} else if attempt == 0 && (f.mode == "native-cursor" || f.mode == "native-limited" || f.mode == "text-restart") {
+			messages = append([]map[string]any{mcpWorkMessage(mcpWorkRoot, "", true)}, messages...)
 		}
+		payload["messages"] = messages
 		if f.text {
-			names = []string{"slack_search_channels", "slack_search_users", "slack_read_channel", "slack_read_thread"}
+			payload = map[string]any{"messages": mcpWorkTextHistory(messages)}
 		}
-		tools := []map[string]any{}
-		for _, name := range names {
-			tools = append(tools, map[string]any{"name": name})
+	case "slack_get_thread_replies", "slack_read_thread":
+		root, _ := call.Args["thread_ts"].(string)
+		if f.text {
+			root, _ = call.Args["message_ts"].(string)
 		}
-		result = map[string]any{"tools": tools}
-	case "tools/call":
-		f.mu.Lock()
-		f.calls = append(f.calls, mcpCoverageCall{req.Params.Name, req.Params.Arguments})
-		attempt := f.attempt
-		f.mu.Unlock()
-		payload := map[string]any{"ok": true}
-		switch req.Params.Name {
-		case "slack_list_channels":
-			payload["channels"] = []map[string]any{{"id": "C123", "name": "fixture", "is_channel": true}}
-		case "slack_get_channel_history", "slack_read_channel":
-			messages := []map[string]any{mcpWorkMessage(mcpWorkRoot, "", false)}
-			if f.mode == "since" || f.mode == "full-since" {
-				messages = []map[string]any{mcpWorkMessage(mcpWorkNewRoot, "", true)}
-			} else if f.mode == "no-tool-fresh" || f.mode == "text-renewal" {
-				messages = []map[string]any{mcpWorkMessage(mcpWorkRoot, "", true)}
-			} else if attempt == 0 && (f.mode == "native-cursor" || f.mode == "native-limited" || f.mode == "text-restart") {
-				messages = append([]map[string]any{mcpWorkMessage(mcpWorkRoot, "", true)}, messages...)
+		if root != mcpWorkRoot && root != mcpWorkNewRoot {
+			f.reject(w, "unexpected thread root")
+			return nil
+		}
+		cursor, _ := call.Args["cursor"].(string)
+		if f.mode == "text-restart" && attempt == 0 && cursor == "thread-next" {
+			http.Error(w, "synthetic page failure", http.StatusServiceUnavailable)
+			return nil
+		}
+		child := mcpWorkChild
+		if root == mcpWorkNewRoot {
+			child = mcpWorkNewChild
+		}
+		messages := []map[string]any{mcpWorkMessage(root, "", false), mcpWorkMessage(child, root, false)}
+		if root == mcpWorkRoot && (f.mode == "since" || f.mode == "full-since") {
+			messages[1]["text"] = "mcpoldreplycanary <@UOLD>"
+		}
+		if attempt == 0 && f.mode == "native-cursor" {
+			messages = []map[string]any{}
+			payload["response_metadata"] = map[string]any{"next_cursor": "native-next"}
+		}
+		if attempt == 0 && f.mode == "native-limited" {
+			messages = messages[:1]
+			payload["is_limited"] = true
+		}
+		payload["messages"] = messages
+		if f.text {
+			payload = map[string]any{"messages": mcpWorkTextThread(root, child)}
+			if cursor == "" && attempt == 0 {
+				payload["pagination_info"] = "next cursor `thread-next`"
 			}
-			payload["messages"] = messages
-			if f.text {
-				payload = map[string]any{"messages": mcpWorkTextHistory(messages)}
-			}
-		case "slack_get_thread_replies", "slack_read_thread":
-			root, _ := req.Params.Arguments["thread_ts"].(string)
-			if f.text {
-				root, _ = req.Params.Arguments["message_ts"].(string)
-			}
-			if root != mcpWorkRoot && root != mcpWorkNewRoot {
-				fail("unexpected thread root")
-				return
-			}
-			cursor, _ := req.Params.Arguments["cursor"].(string)
-			if f.mode == "text-restart" && attempt == 0 && cursor == "thread-next" {
-				http.Error(w, "synthetic page failure", http.StatusServiceUnavailable)
-				return
-			}
-			child := mcpWorkChild
-			if root == mcpWorkNewRoot {
-				child = mcpWorkNewChild
-			}
-			messages := []map[string]any{mcpWorkMessage(root, "", false), mcpWorkMessage(child, root, false)}
-			if root == mcpWorkRoot && (f.mode == "since" || f.mode == "full-since") {
-				messages[1]["text"] = "mcpoldreplycanary <@UOLD>"
-			}
-			if attempt == 0 && f.mode == "native-cursor" {
-				messages = []map[string]any{}
-				payload["response_metadata"] = map[string]any{"next_cursor": "native-next"}
-			}
-			if attempt == 0 && f.mode == "native-limited" {
-				messages = messages[:1]
-				payload["is_limited"] = true
-			}
-			payload["messages"] = messages
-			if f.text {
-				payload = map[string]any{"messages": mcpWorkTextThread(root, child)}
-				if cursor == "" && attempt == 0 {
-					payload["pagination_info"] = "next cursor `thread-next`"
-				}
-			}
-			if f.mode == "text-renewal" && cursor == "" {
-				st, err := store.Open(f.dbPath)
+		}
+		if f.mode == "text-renewal" && cursor == "" {
+			st, err := store.Open(f.dbPath)
+			if err == nil {
+				_, err = st.DB().ExecContext(r.Context(), "update sync_state set value=?,updated_at=? where source_name='mcp' and entity_type='thread_pending_v1' and entity_id=?", "renewed-generation", "2021-01-01T00:00:00Z", retainedCLIKey("TLOCAL", "C123", root))
+				closeErr := st.Close()
 				if err == nil {
-					_, err = st.DB().ExecContext(r.Context(), "update sync_state set value=?,updated_at=? where source_name='mcp' and entity_type='thread_pending_v1' and entity_id=?", "renewed-generation", "2021-01-01T00:00:00Z", retainedCLIKey("TLOCAL", "C123", root))
-					closeErr := st.Close()
-					if err == nil {
-						err = closeErr
-					}
-				}
-				if err != nil {
-					fail("renew pending work failed")
-					return
+					err = closeErr
 				}
 			}
-		default:
-			fail("unexpected tool")
-			return
+			if err != nil {
+				f.reject(w, "renew pending work failed")
+				return nil
+			}
 		}
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			fail("marshal response failed")
-			return
-		}
-		result = map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}
 	default:
-		fail("unexpected method")
-		return
+		f.reject(w, "unexpected tool")
+		return nil
 	}
-	if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
-		f.mu.Lock()
-		f.errors = append(f.errors, "write response failed")
-		f.mu.Unlock()
-	}
+	return payload
 }
 
 func mcpWorkMessage(ts, thread string, hint bool) map[string]any {

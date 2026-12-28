@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"sort"
@@ -36,47 +35,36 @@ type purgeResponse struct {
 	Vacuumed               bool      `json:"vacuumed"`
 }
 
-func (a *App) runPurge(ctx context.Context, configPath string, args []string, format OutputFormat) error {
-	if hasHelpArg(args) {
-		printPurgeUsage(a.Stdout)
-		return nil
-	}
-	fs := flag.NewFlagSet("purge", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
+func (a *command) runPurge(ctx context.Context) error {
+	fs := a.fs
+	fs.Usage = func() { printPurgeUsage(fs.Output()) }
 	before := fs.String("before", "", "delete messages before RFC3339 timestamp or YYYY-MM-DD")
 	olderThan := fs.String("older-than", "", "delete messages older than duration, such as 90d or 2160h")
 	workspaceID := fs.String("workspace", "", "limit purge to workspace id")
 	force := fs.Bool("force", false, "execute deletion instead of previewing")
 	keepMedia := fs.Bool("keep-media", false, "retain unreferenced cached media files")
 	keepMessageEvents := fs.Int("keep-message-events", 0, "keep newest message events per source and type")
+	dedupe := fs.Bool("dedupe-message-events", false, "remove repeated events only, without a message cutoff")
 	vacuum := fs.Bool("vacuum", false, "compact the SQLite database after deletion")
-	if err := fs.Parse(args); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return fmt.Errorf("purge does not accept positional arguments")
-	}
-	if (*before == "") == (*olderThan == "") {
-		return errors.New("exactly one of --before or --older-than is required")
 	}
 	if *vacuum && !*force {
 		return errors.New("--vacuum requires --force")
 	}
-	workspaceSet := false
-	keepMessageEventsSet := false
-	fs.Visit(func(item *flag.Flag) {
-		switch item.Name {
-		case "workspace":
-			workspaceSet = true
-		case "keep-message-events":
-			keepMessageEventsSet = true
-		}
-	})
 	workspace := strings.TrimSpace(*workspaceID)
-	if workspaceSet && workspace == "" {
-		return errors.New("--workspace cannot be empty")
+	if *dedupe {
+		for _, name := range []string{"before", "older-than", "keep-media", "keep-message-events"} {
+			if flagWasSet(fs, name) {
+				return fmt.Errorf("cannot combine --dedupe-message-events with --%s", name)
+			}
+		}
+		return a.dedupeEvents(ctx, workspace, *force, *vacuum)
 	}
-	if keepMessageEventsSet && *keepMessageEvents <= 0 {
+	if (*before == "") == (*olderThan == "") {
+		return errors.New("exactly one of --before or --older-than is required")
+	}
+	if flagWasSet(fs, "keep-message-events") && *keepMessageEvents <= 0 {
 		return errors.New("--keep-message-events must be greater than zero")
 	}
 
@@ -89,7 +77,7 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 		return errors.New("purge cutoff cannot be in the future")
 	}
 
-	cfg, err := loadConfig(configPath)
+	cfg, err := a.cfg, a.configErr
 	if err != nil {
 		return err
 	}
@@ -110,37 +98,41 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 	var mediaFailures []string
 	var mediaErrors []error
 	var postCommitErr error
-	databaseCommitted := false
-	if *force && !*keepMedia {
-		if strings.TrimSpace(cfg.CacheDir) == "" {
-			preview, err := st.PurgeMessages(ctx, store.PurgeOptions{
-				Before:            cutoff,
-				WorkspaceID:       opts.WorkspaceID,
-				KeepMessageEvents: opts.KeepMessageEvents,
-			})
-			if err != nil {
-				return err
-			}
-			if len(preview.Media) > 0 {
-				return errors.New("cache dir is required to remove cached media; use --keep-media to retain it")
-			}
-			opts.RequireNoMedia = true
-			report, err = st.PurgeMessages(ctx, opts)
-			if err != nil {
-				return fmt.Errorf("purge without cache dir: %w", err)
-			}
-			databaseCommitted = true
-		} else {
-			err := media.WithCacheLock(ctx, cfg.CacheDir, func() error {
-				preview, err := st.PurgeMessages(ctx, store.PurgeOptions{
-					Before:            cutoff,
-					WorkspaceID:       opts.WorkspaceID,
-					KeepMessageEvents: opts.KeepMessageEvents,
-				})
+	hasCache := strings.TrimSpace(cfg.CacheDir) != ""
+	preview := opts
+	preview.Delete = false
+
+	switch {
+	case *keepMedia || !*force:
+		report, err = st.PurgeMessages(ctx, opts)
+		if err != nil {
+			return err
+		}
+	case !hasCache:
+		selected, err := st.PurgeMessages(ctx, preview)
+		if err != nil {
+			return err
+		}
+		if len(selected.Media) != 0 {
+			return errors.New("cache dir is required to remove cached media; use --keep-media to retain it")
+		}
+		// Recheck under the writer lock in case a reference arrived after preview.
+		opts.RequireNoMedia = true
+		report, err = st.PurgeMessages(ctx, opts)
+		if err != nil {
+			return fmt.Errorf("purge without cache dir: %w", err)
+		}
+	}
+
+	if !*keepMedia && hasCache {
+		committed := false
+		err := media.WithCacheLock(ctx, cfg.CacheDir, func() error {
+			if *force {
+				selected, err := st.PurgeMessages(ctx, preview)
 				if err != nil {
 					return err
 				}
-				for _, item := range preview.Media {
+				for _, item := range selected.Media {
 					if err := media.ValidateCachedFile(cfg.CacheDir, item.Path); err != nil {
 						return fmt.Errorf("validate cached media %q: %w", item.Path, err)
 					}
@@ -149,58 +141,31 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 				if err != nil {
 					return err
 				}
-				databaseCommitted = true
-				cachedFiles, err := media.ListCachedFiles(cfg.CacheDir)
-				if err != nil {
-					return fmt.Errorf("list cached media: %w", err)
-				}
-				cachedCandidates := make([]store.PurgeMedia, 0, len(cachedFiles))
-				for _, item := range cachedFiles {
-					cachedCandidates = append(cachedCandidates, store.PurgeMedia{Path: item.Path, Size: item.Size})
-				}
-				candidates := mergePurgeMedia(report.Media, cachedCandidates)
-				mediaRetained, err = st.WithUnreferencedPurgeMedia(ctx, candidates, func(items []store.PurgeMedia) error {
-					report.Media = append(report.Media[:0], items...)
-					mediaDeleted, mediaMissing, mediaFailures, _, mediaErrors = removePurgeMedia(cfg.CacheDir, items)
-					return nil
-				})
-				return err
-			})
-			if err != nil {
-				if !databaseCommitted {
-					return err
-				}
-				postCommitErr = err
+				committed = true
 			}
-		}
-	} else {
-		report, err = st.PurgeMessages(ctx, opts)
-		if err != nil {
-			return err
-		}
-		databaseCommitted = *force
-		if !*force && !*keepMedia && strings.TrimSpace(cfg.CacheDir) != "" {
-			selectedMedia := append([]store.PurgeMedia(nil), report.Media...)
-			err := media.WithCacheLock(ctx, cfg.CacheDir, func() error {
-				cachedFiles, err := media.ListCachedFiles(cfg.CacheDir)
-				if err != nil {
-					return fmt.Errorf("list cached media: %w", err)
-				}
-				candidates := make([]store.PurgeMedia, 0, len(cachedFiles))
-				for _, item := range cachedFiles {
-					candidates = append(candidates, store.PurgeMedia{Path: item.Path, Size: item.Size})
-				}
-				unreferenced, retained, err := st.UnreferencedPurgeMediaAfter(ctx, mergePurgeMedia(selectedMedia, candidates), selectedMedia)
-				if err != nil {
-					return err
-				}
-				mediaRetained = retained
-				report.Media = unreferenced
+
+			// Include orphaned files left by a previous interrupted cleanup.
+			cached, err := media.ListCachedFiles(cfg.CacheDir)
+			if err != nil {
+				return fmt.Errorf("list cached media: %w", err)
+			}
+			candidates := mergePurgeMedia(report.Media, cached)
+			if !*force {
+				report.Media, mediaRetained, err = st.UnreferencedPurgeMediaAfter(ctx, candidates, report.Media)
+				return err
+			}
+			mediaRetained, err = st.WithUnreferencedPurgeMedia(ctx, candidates, func(items []store.PurgeMedia) error {
+				report.Media = items
+				mediaDeleted, mediaMissing, mediaFailures, mediaErrors = removePurgeMedia(cfg.CacheDir, items)
 				return nil
 			})
-			if err != nil {
+			return err
+		})
+		if err != nil {
+			if !committed {
 				return err
 			}
+			postCommitErr = err
 		}
 	}
 	response := purgeResponseFromStore(cutoff, opts.WorkspaceID, !*force, *keepMedia, opts.KeepMessageEvents, report)
@@ -210,41 +175,72 @@ func (a *App) runPurge(ctx context.Context, configPath string, args []string, fo
 	response.CachedMediaFailures = mediaFailures
 	if *vacuum {
 		if err := st.Vacuum(ctx); err != nil {
-			if !databaseCommitted {
-				return fmt.Errorf("vacuum database: %w", err)
-			}
 			postCommitErr = errors.Join(postCommitErr, fmt.Errorf("vacuum database: %w", err))
 		} else {
 			response.Vacuumed = true
 		}
 	}
-	if err := a.writeOutput("Purge", response, format, true); err != nil {
-		if databaseCommitted {
+	if err := a.writeOutput("Purge", response, a.format, true); err != nil {
+		if *force {
 			return fmt.Errorf("database purge committed; write output: %w", err)
 		}
 		return err
 	}
-	var finalErrors []error
-	if postCommitErr != nil {
-		finalErrors = append(finalErrors, postCommitErr)
-	}
 	if len(mediaErrors) > 0 {
-		finalErrors = append(finalErrors, fmt.Errorf("failed to remove %d cached media files: %w", len(mediaErrors), errors.Join(mediaErrors...)))
+		postCommitErr = errors.Join(postCommitErr, fmt.Errorf("failed to remove %d cached media files: %w", len(mediaErrors), errors.Join(mediaErrors...)))
 	}
-	if len(finalErrors) > 0 {
-		return fmt.Errorf("database purge committed; post-purge steps failed: %w", errors.Join(finalErrors...))
+	if postCommitErr != nil {
+		return fmt.Errorf("database purge committed; post-purge steps failed: %w", postCommitErr)
 	}
 	return nil
 }
 
-func mergePurgeMedia(groups ...[]store.PurgeMedia) []store.PurgeMedia {
-	byPath := make(map[string]store.PurgeMedia)
-	for _, group := range groups {
-		for _, item := range group {
-			if existing, ok := byPath[item.Path]; !ok || item.Size > existing.Size {
-				byPath[item.Path] = item
-			}
+func (a *command) dedupeEvents(ctx context.Context, workspace string, force, vacuum bool) error {
+	if a.configErr != nil {
+		return a.configErr
+	}
+	if a.cfg.Remote.Mode == "cloud" {
+		return errors.New("local archive access is disabled in cloud mode")
+	}
+	st, err := store.OpenEventMaintenance(ctx, a.cfg.DBPath, force)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	count, err := st.DedupeMessageEvents(ctx, workspace, force)
+	if err != nil {
+		return fmt.Errorf("deduplicate message events: %w", err)
+	}
+	if vacuum {
+		if err := st.Vacuum(ctx); err != nil {
+			return fmt.Errorf("event cleanup committed; vacuum database: %w", err)
 		}
+	}
+	response := struct {
+		WorkspaceID            string `json:"workspace_id,omitempty"`
+		DryRun                 bool   `json:"dry_run"`
+		CompactedMessageEvents int64  `json:"compacted_message_events"`
+		Vacuumed               bool   `json:"vacuumed"`
+	}{workspace, !force, count, vacuum}
+	err = a.writeOutput("Duplicate message events", response, a.format, true)
+	if err != nil && force {
+		return fmt.Errorf("event cleanup committed; write output: %w", err)
+	}
+	return err
+}
+
+func mergePurgeMedia(selected []store.PurgeMedia, cached []media.CachedFile) []store.PurgeMedia {
+	byPath := make(map[string]store.PurgeMedia, len(cached))
+	add := func(item store.PurgeMedia) {
+		if existing, ok := byPath[item.Path]; !ok || item.Size > existing.Size {
+			byPath[item.Path] = item
+		}
+	}
+	for _, item := range selected {
+		add(item)
+	}
+	for _, file := range cached {
+		add(store.PurgeMedia(file))
 	}
 	items := make([]store.PurgeMedia, 0, len(byPath))
 	for _, item := range byPath {
@@ -254,7 +250,7 @@ func mergePurgeMedia(groups ...[]store.PurgeMedia) []store.PurgeMedia {
 	return items
 }
 
-func removePurgeMedia(cacheDir string, items []store.PurgeMedia) (deleted, missing int64, failures, completed []string, errs []error) {
+func removePurgeMedia(cacheDir string, items []store.PurgeMedia) (deleted, missing int64, failures []string, errs []error) {
 	for _, item := range items {
 		removed, err := media.RemoveCachedFile(cacheDir, item.Path)
 		if err != nil {
@@ -267,14 +263,12 @@ func removePurgeMedia(cacheDir string, items []store.PurgeMedia) (deleted, missi
 		} else {
 			missing++
 		}
-		completed = append(completed, item.Path)
 	}
-	return deleted, missing, failures, completed, errs
+	return deleted, missing, failures, errs
 }
 
 func resolvePurgeCutoff(now time.Time, before, olderThan string) (time.Time, error) {
-	if strings.TrimSpace(before) != "" {
-		value := strings.TrimSpace(before)
+	if value := strings.TrimSpace(before); value != "" {
 		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
 			if parsed, err := time.Parse(layout, value); err == nil {
 				return parsed.UTC(), nil
@@ -317,9 +311,10 @@ func purgeResponseFromStore(cutoff time.Time, workspaceID string, dryRun, keepMe
 func printPurgeUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage:
   slacrawl purge (--before <time> | --older-than <duration>) [flags]
+  slacrawl purge --dedupe-message-events [--workspace <id>] [--force [--vacuum]]
 
-Preview is the default. Pass --force to delete matching messages and all
-message-owned database rows in one transaction.
+Preview is the default. With a cutoff, --force deletes matching messages
+and their related rows. Event deduplication never removes messages.
 
 Flags:
   -before string       RFC3339 timestamp or YYYY-MM-DD cutoff
@@ -327,6 +322,8 @@ Flags:
   -workspace string    limit purge to one workspace
   -force               execute deletion
   -keep-media          retain unreferenced cached media files
+  -dedupe-message-events
+                       remove consecutive equivalent events only
   -keep-message-events int
                        keep newest events per message, source, and type
   -vacuum              compact the database after deletion; requires --force

@@ -12,6 +12,14 @@ import (
 	"github.com/openclaw/slacrawl/internal/store/storedb"
 )
 
+// RecordDesktopSync keeps the last successful pass visible to status even
+// when none of the desktop summaries or read markers changed.
+func (s *Store) RecordDesktopSync(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `insert into desktop_sync_time(singleton, observed_at) values(1,?)
+ on conflict(singleton) do update set observed_at=excluded.observed_at`, formatDBTime(time.Now().UTC()))
+	return err
+}
+
 func (s *Store) SetSyncState(ctx context.Context, source, entityType, entityID, value string) error {
 	return s.q.SetSyncState(ctx, storedb.SetSyncStateParams{
 		SourceName: source,
@@ -188,16 +196,7 @@ order by m.ts
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var roots []ThreadRoot
-	for rows.Next() {
-		var root ThreadRoot
-		if err := rows.Scan(&root.ChannelID, &root.TS); err != nil {
-			return nil, err
-		}
-		roots = append(roots, root)
-	}
-	return roots, rows.Err()
+	return scanThreadRoots(rows)
 }
 
 // returnedThreadRoots restricts sliced-sync discovery to identities actually
@@ -224,6 +223,10 @@ order by m.ts`, string(keys), workspaceID, channelID, string(hints))
 	if err != nil {
 		return nil, err
 	}
+	return scanThreadRoots(rows)
+}
+
+func scanThreadRoots(rows *sql.Rows) ([]ThreadRoot, error) {
 	defer func() { _ = rows.Close() }()
 	var roots []ThreadRoot
 	for rows.Next() {
@@ -261,15 +264,11 @@ func (s *Store) SetChannelArchived(ctx context.Context, workspaceID, channelID s
 }
 
 func (s *Store) GetSyncState(ctx context.Context, source, entityType, entityID string) (string, error) {
-	value, err := s.q.GetSyncState(ctx, storedb.GetSyncStateParams{
+	return s.q.GetSyncState(ctx, storedb.GetSyncStateParams{
 		SourceName: source,
 		EntityType: entityType,
 		EntityID:   entityID,
 	})
-	if err != nil {
-		return "", err
-	}
-	return value, nil
 }
 
 func (s *Store) ListSyncState(ctx context.Context, source, entityType string, limit int) ([]SyncStateRow, error) {

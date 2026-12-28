@@ -4,20 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/openclaw/slacrawl/internal/store"
 )
 
-// QuietOptions controls how a Quiet report is built.
 type QuietOptions struct {
 	Now         time.Time
 	Since       time.Duration
 	WorkspaceID string
 }
 
-// Quiet summarizes channels with no activity in a window.
 type Quiet struct {
 	GeneratedAt time.Time      `json:"generated_at"`
 	Since       time.Time      `json:"since"`
@@ -27,7 +24,6 @@ type Quiet struct {
 	Totals      QuietTotals    `json:"totals"`
 }
 
-// QuietChannel is one channel that has no recent activity.
 type QuietChannel struct {
 	ChannelID   string `json:"channel_id"`
 	ChannelName string `json:"channel_name"`
@@ -37,27 +33,13 @@ type QuietChannel struct {
 	DaysSilent  int    `json:"days_silent"`
 }
 
-// QuietTotals summarizes quiet-channel counts.
 type QuietTotals struct {
 	Channels int `json:"channels"`
 }
 
-// BuildQuiet computes channels with no messages newer than the lookback window.
 func BuildQuiet(ctx context.Context, s *store.Store, opts QuietOptions) (Quiet, error) {
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
-	sinceWindow := opts.Since
-	if sinceWindow < 0 {
-		sinceWindow = -sinceWindow
-	}
-	if sinceWindow == 0 {
-		sinceWindow = 30 * 24 * time.Hour
-	}
-	since := now.Add(-sinceWindow)
-
+	now := reportTime(opts.Now)
+	since := now.Add(-lookback(opts.Since, 30*24*time.Hour))
 	out := Quiet{
 		GeneratedAt: now,
 		Since:       since,
@@ -75,8 +57,7 @@ func BuildQuiet(ctx context.Context, s *store.Store, opts QuietOptions) (Quiet, 
 }
 
 func quietChannels(ctx context.Context, db *sql.DB, since time.Time, now time.Time, workspaceID string) ([]QuietChannel, error) {
-	query := &strings.Builder{}
-	query.WriteString(`
+	query := `
 with latest_messages as (
 	select
 		m.workspace_id,
@@ -96,22 +77,18 @@ select
 	cast(substr(lm.last_ts, 1, instr(lm.last_ts, '.') - 1) as integer)
 from channels c
 left join latest_messages lm on lm.workspace_id = c.workspace_id and lm.channel_id = c.id
-where 1 = 1
-`)
-	args := []any{slackTSBoundary(now)}
+where (lm.last_ts is null or lm.last_ts < ?)`
+	args := []any{slackTSBoundary(now), slackTSLowerBound(since)}
 	if workspaceID != "" {
-		query.WriteString("  and c.workspace_id = ?\n")
+		query += " and c.workspace_id = ?"
 		args = append(args, workspaceID)
 	}
-	query.WriteString("  and (lm.last_ts is null or lm.last_ts < ?)\n")
-	args = append(args, slackTSLowerBound(since))
-	query.WriteString(`order by
+	query += `
+order by
 	case when lm.last_ts is null then 0 else 1 end,
 	lm.last_ts asc,
-	channel_name asc
-`)
-
-	rows, err := db.QueryContext(ctx, query.String(), args...)
+	channel_name asc`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("quiet channels query: %w", err)
 	}

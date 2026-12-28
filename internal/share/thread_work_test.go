@@ -13,7 +13,6 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		t.Run(map[bool]string{true: "restore", false: "merge"}[restore], func(t *testing.T) {
 			source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
-			defer func() { require.NoError(t, source.Close()) }()
 			for _, name := range []string{"api-user", "mcp", "api-bot"} {
 				require.NoError(t, source.SetSyncState(ctx, name, "thread_pending_v1", "opaque", "foreign"))
 			}
@@ -41,7 +40,6 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 			}
 			writeHistorySnapshot(t, opts.RepoPath, &manifest, incoming, false)
 			reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
-			defer func() { require.NoError(t, reader.Close()) }()
 			require.NoError(t, reader.SetSyncState(ctx, "api-user", "thread_pending_v1", "same", "local"))
 			before, err := reader.QueryReadOnly(ctx, "select * from sync_state where entity_type='thread_pending_v1'")
 			require.NoError(t, err)
@@ -74,4 +72,32 @@ func TestThreadWorkStaysLocal(t *testing.T) {
 			require.Equal(t, "keep", value)
 		})
 	}
+}
+
+func TestCatalogTurnStaysLocalWithoutAdvancingFreshness(t *testing.T) {
+	ctx := t.Context()
+	source := seedStore(t, filepath.Join(t.TempDir(), "source.db"))
+	before, err := source.Status(ctx)
+	require.NoError(t, err)
+	require.NoError(t, source.SetSyncState(ctx, "api-bot", "catalog_turn_v1", "scope", "dms"))
+	after, err := source.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before.LastSyncAt, after.LastSyncAt)
+	opts := Options{RepoPath: filepath.Join(t.TempDir(), "share")}
+	manifest, err := Export(ctx, source, opts)
+	require.NoError(t, err)
+	for _, table := range manifest.Tables {
+		if table.Name == "sync_state" {
+			for _, row := range historySnapshotRows(t, opts.RepoPath, table) {
+				require.NotEqual(t, "catalog_turn_v1", row["entity_type"])
+			}
+		}
+	}
+	writeHistorySnapshot(t, opts.RepoPath, &manifest, []map[string]any{historySnapshotRow("api-user", "catalog_turn_v1", "scope", "dms")}, false)
+	reader := seedStore(t, filepath.Join(t.TempDir(), "reader.db"))
+	_, err = Import(ctx, reader, opts)
+	require.NoError(t, err)
+	rows, err := reader.ListSyncState(ctx, "api-user", "catalog_turn_v1", 10)
+	require.NoError(t, err)
+	require.Empty(t, rows)
 }

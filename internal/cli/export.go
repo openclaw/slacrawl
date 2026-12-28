@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 
 	"github.com/openclaw/slacrawl/internal/share"
 )
@@ -23,18 +23,13 @@ type exportPrivatePlan struct {
 	Selection        share.ExportSelectionPlan `json:"selection"`
 }
 
-func (a *App) runExport(ctx context.Context, args []string, format OutputFormat) error {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
-		_, err := io.WriteString(a.Stdout, "Usage: slacrawl export <prepare|build|verify> [flags]\n\n  prepare --db PATH --selection PATH --out PRIVATE_PLAN\n  build   --db PATH --plan PRIVATE_PLAN --out NEW_DIR\n  verify  --db PATH --plan PRIVATE_PLAN --dir DIR\n\nOffline only. Selection and plan contain private data; keep them local.\n")
-		return err
-	}
-	command := args[0]
-	if command != "prepare" && command != "build" && command != "verify" {
-		return errors.New("unknown export subcommand: use prepare, build, or verify")
-	}
-	fs := flag.NewFlagSet("export "+command, flag.ContinueOnError)
+const exportUsage = "Usage: slacrawl export <prepare|build|verify> [flags]\n\n  prepare --db PATH --selection PATH --out PRIVATE_PLAN\n  build   --db PATH --plan PRIVATE_PLAN --out NEW_DIR\n  verify  --db PATH --plan PRIVATE_PLAN --dir DIR\n\nOffline only. Selection and plan contain private data; keep them local.\n"
+
+func (a *command) runExport(ctx context.Context) error {
+	fs := a.fs
+	_, command, _ := strings.Cut(fs.Name(), " ")
 	db := fs.String("db", "", "existing archive file (required)")
-	formatFlag := fs.String("format", string(format), "output format: text|json|log")
+	formatFlag := fs.String("format", string(a.format), "output format: text|json|log")
 	jsonOut := fs.Bool("json", false, "json output")
 	var input, output string
 	if command == "prepare" {
@@ -47,11 +42,8 @@ func (a *App) runExport(ctx context.Context, args []string, format OutputFormat)
 	} else {
 		fs.StringVar(&output, "out", "", "new output path with an existing parent (required)")
 	}
-	if err := a.parseCommandFlags(fs, args[1:]); err != nil {
+	if err := a.parse(ctx); err != nil {
 		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("export commands do not accept positional arguments")
 	}
 	if *db == "" || input == "" || output == "" {
 		return errors.New("export requires explicit --db, input (--selection or --plan), and output (--out or --dir) paths")
@@ -65,7 +57,7 @@ func (a *App) runExport(ctx context.Context, args []string, format OutputFormat)
 		if err != nil {
 			return err
 		}
-		body, err := readExportInput(ctx, input)
+		body, err := readPrivateInput(ctx, input, 0)
 		if err != nil {
 			return err
 		}
@@ -73,9 +65,7 @@ func (a *App) runExport(ctx context.Context, args []string, format OutputFormat)
 		if err := json.Unmarshal(body, &selection); err != nil {
 			return errors.New("invalid export selection JSON")
 		}
-		canonical, err := json.Marshal(selection)
-		var compact bytes.Buffer
-		if err != nil || json.Compact(&compact, body) != nil || !bytes.Equal(compact.Bytes(), canonical) {
+		if !matchesCompactJSON(body, selection) {
 			return errors.New("export selection must use the documented fields, order, and JSON spelling")
 		}
 		bound, err := share.PrepareExportSelection(ctx, *db, selection)
@@ -113,22 +103,15 @@ func (a *App) runExport(ctx context.Context, args []string, format OutputFormat)
 	if err != nil {
 		return err
 	}
-	var receipt share.ProjectionReceipt
+	project := share.VerifyProjection
 	if command == "build" {
-		receipt, err = share.WriteProjection(ctx, output, projection, plan.ProducerRevision)
-	} else {
-		receipt, err = share.VerifyProjection(ctx, output, projection, plan.ProducerRevision)
+		project = share.WriteProjection
 	}
+	receipt, err := project(ctx, output, projection, plan.ProducerRevision)
 	if err != nil {
 		return err
 	}
-	return a.writeOutput("Export Receipt", struct {
-		ManifestSHA256 string `json:"manifest_sha256"`
-		MessagesSHA256 string `json:"messages_sha256"`
-		ManifestBytes  int64  `json:"manifest_bytes"`
-		MessagesBytes  int64  `json:"messages_bytes"`
-		Rows           int    `json:"rows"`
-	}{receipt.ManifestSHA256, receipt.MessagesSHA256, receipt.ManifestBytes, receipt.MessagesBytes, receipt.Rows}, format, false)
+	return a.writeOutput("Export Receipt", receipt, format, false)
 }
 
 func (a *App) exportBuildRevision() (string, error) {
@@ -136,8 +119,7 @@ func (a *App) exportBuildRevision() (string, error) {
 	if read == nil {
 		read = debug.ReadBuildInfo
 	}
-	info, ok := read()
-	return cleanExportRevision(info, ok)
+	return cleanExportRevision(read())
 }
 
 func cleanExportRevision(info *debug.BuildInfo, ok bool) (string, error) {
@@ -157,26 +139,14 @@ func cleanExportRevision(info *debug.BuildInfo, ok bool) (string, error) {
 			modified, modifiedCount = setting.Value, modifiedCount+1
 		}
 	}
-	if vcsCount != 1 || revisionCount != 1 || modifiedCount != 1 || vcs != "git" || modified != "false" || !exportRevisionValid(revision) {
+	if vcsCount != 1 || revisionCount != 1 || modifiedCount != 1 || vcs != "git" || modified != "false" || !share.ValidProducerRevision(revision) {
 		return "", invalid
 	}
 	return revision, nil
 }
 
-func exportRevisionValid(revision string) bool {
-	if len(revision) != 40 {
-		return false
-	}
-	for _, c := range revision {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func readExportPlan(ctx context.Context, path string) (exportPrivatePlan, error) {
-	body, err := readExportInput(ctx, path)
+	body, err := readPrivateInput(ctx, path, 0)
 	if err != nil {
 		return exportPrivatePlan{}, err
 	}
@@ -185,14 +155,18 @@ func readExportPlan(ctx context.Context, path string) (exportPrivatePlan, error)
 		return exportPrivatePlan{}, errors.New("invalid private export plan JSON")
 	}
 	canonical, err := json.Marshal(plan)
-	if err != nil || !bytes.Equal(body, append(canonical, '\n')) || plan.Version != 1 || !exportRevisionValid(plan.ProducerRevision) {
+	if err != nil || !bytes.Equal(body, append(canonical, '\n')) || plan.Version != 1 || !share.ValidProducerRevision(plan.ProducerRevision) {
 		return exportPrivatePlan{}, errors.New("private export plan must be an unchanged canonical version 1 document")
 	}
 	return plan, nil
 }
 
-func readExportInput(ctx context.Context, path string) ([]byte, error) {
-	return readPrivateInput(ctx, path, 0)
+// Operator input permits whitespace, but duplicate, unknown or reordered
+// fields must not disappear during decoding. Prepared plans require exact bytes.
+func matchesCompactJSON(body []byte, decoded any) bool {
+	canonical, err := json.Marshal(decoded)
+	var compact bytes.Buffer
+	return err == nil && json.Compact(&compact, body) == nil && bytes.Equal(compact.Bytes(), canonical)
 }
 
 // A zero limit preserves the existing export input contract. Delivery scope
