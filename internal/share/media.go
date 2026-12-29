@@ -3,6 +3,7 @@ package share
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -123,21 +124,30 @@ func mediaMetadataMissing(ctx context.Context, db *sql.DB, manifest *MediaManife
 	if manifest == nil || len(manifest.Items) == 0 {
 		return false, nil
 	}
-	for _, item := range manifest.Items {
-		mediaPath, ok := strings.CutPrefix(filepath.ToSlash(item.Path), "media/")
-		if !ok || strings.TrimSpace(mediaPath) == "" {
-			continue
-		}
-		var found int
-		err := db.QueryRowContext(ctx, `select 1 from message_files where media_path = ? limit 1`, mediaPath).Scan(&found)
-		if errors.Is(err, sql.ErrNoRows) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return false, nil
+	paths := manifestedMediaPaths(manifest)
+	if len(paths) == 0 {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	data, err := json.Marshal(paths)
+	if err != nil {
+		return false, err
+	}
+	var found int
+	err = db.QueryRowContext(ctx, `select count(*) from (
+  select distinct media_path from message_files
+  where media_path in (select key from json_each(?))
+  limit ?
+)`, string(data), len(paths)).Scan(&found)
+	if err != nil {
+		return false, err
+	}
+	return found < len(paths), nil
 }
 
 type fileMediaRecord struct {
