@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.14.1 - 2026-12-29
+
+- Repeat imports of shared Slack archives check attachment metadata in one pass. Slacrawl still verifies the files and restores missing metadata.
+
 ## 0.14.0 - 2026-12-24
 
 **Highlights:** Slack sync no longer adds tens of thousands of repeated events a day when Slack generates new block IDs on every fetch.
