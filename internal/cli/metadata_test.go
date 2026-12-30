@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 func TestMetadataFormatFlag(t *testing.T) {
 	t.Parallel()
 
+	configPath := filepath.Join(t.TempDir(), "missing.toml")
 	cases := []struct {
 		name     string
 		args     []string
@@ -37,7 +39,7 @@ func TestMetadataFormatFlag(t *testing.T) {
 			app := New()
 			app.Stdout = &stdout
 			app.Stderr = &stderr
-			err := app.Run(context.Background(), tc.args)
+			err := app.Run(context.Background(), append([]string{"--config", configPath}, tc.args...))
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

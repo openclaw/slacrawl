@@ -75,7 +75,7 @@ smoke:
 	printf '%s' "$$output" | grep -q metadata; \
 	printf '%s' "$$output" | grep -q tui; \
 	test "$$("$$binary" --version)" = ci; \
-	metadata="$$("$$binary" metadata --json)"; \
+	metadata="$$("$$binary" --config "$$tmpdir/slacrawl.toml" metadata --json)"; \
 	printf '%s' "$$metadata" | grep -q '"schema_version"'; \
 	"$$binary" --config "$$tmpdir/slacrawl.toml" init --db "$$tmpdir/slacrawl.db"; \
 	status_output="$$("$$binary" --config "$$tmpdir/slacrawl.toml" status --json)"; \
