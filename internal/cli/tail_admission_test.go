@@ -57,10 +57,12 @@ func TestTailDMPolicyFromCLIConfig(t *testing.T) {
 						require.Empty(t, rows)
 					} else {
 						require.Len(t, rows, 1, "omitted/true preserve delivered DMs without a user token")
+						require.Equal(t, "dm-wire-canary <@UFIXTURE>", rows[0].Text)
 					}
 					rows, err = st.Messages(context.Background(), peer.team, "C"+peer.team, "", 10)
 					require.NoError(t, err)
 					require.Len(t, rows, 1)
+					require.Equal(t, "public-wire <@UFIXTURE>", rows[0].Text)
 				}
 				channels, err := st.QueryReadOnly(context.Background(), "select name from channels")
 				require.NoError(t, err)
