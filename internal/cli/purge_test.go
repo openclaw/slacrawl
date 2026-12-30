@@ -94,19 +94,23 @@ func TestPurgeCommandPreviewsThenDeletes(t *testing.T) {
 
 func TestPurgeCommandValidatesSafetyFlags(t *testing.T) {
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	configPath := filepath.Join(t.TempDir(), "missing.toml")
 	app := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, now: func() time.Time { return now }}
+	run := func(args ...string) error {
+		return app.Run(context.Background(), append([]string{"--config", configPath, "purge"}, args...))
+	}
 
-	err := app.Run(context.Background(), []string{"purge"})
+	err := run()
 	require.ErrorContains(t, err, "exactly one")
-	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--older-than", "90d"})
+	err = run("--before", "2026-01-01", "--older-than", "90d")
 	require.ErrorContains(t, err, "exactly one")
-	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--vacuum"})
+	err = run("--before", "2026-01-01", "--vacuum")
 	require.ErrorContains(t, err, "--vacuum requires --force")
-	err = app.Run(context.Background(), []string{"purge", "--before", "2026-06-11"})
+	err = run("--before", "2026-06-11")
 	require.ErrorContains(t, err, "future")
-	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--workspace", " "})
+	err = run("--before", "2026-01-01", "--workspace", " ")
 	require.ErrorContains(t, err, "--workspace needs a value")
-	err = app.Run(context.Background(), []string{"purge", "--before", "2026-01-01", "--keep-message-events", "0"})
+	err = run("--before", "2026-01-01", "--keep-message-events", "0")
 	require.ErrorContains(t, err, "--keep-message-events must be greater than zero")
 }
 

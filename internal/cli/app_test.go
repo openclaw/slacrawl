@@ -818,13 +818,14 @@ func TestNoColorFlagDisablesANSIOnTTYWriter(t *testing.T) {
 }
 
 func TestCompletionBashOutput(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "missing.toml")
 	var stdout bytes.Buffer
 	app := &App{
 		Stdout: &stdout,
 		Stderr: &stdout,
 	}
 
-	require.NoError(t, app.Run(context.Background(), []string{"completion", "bash"}))
+	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "completion", "bash"}))
 
 	out := stdout.String()
 	require.Contains(t, out, "complete -F _slacrawl slacrawl")
@@ -854,13 +855,14 @@ func TestCompletionBashOutput(t *testing.T) {
 }
 
 func TestCompletionZshOutput(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "missing.toml")
 	var stdout bytes.Buffer
 	app := &App{
 		Stdout: &stdout,
 		Stderr: &stdout,
 	}
 
-	require.NoError(t, app.Run(context.Background(), []string{"completion", "zsh"}))
+	require.NoError(t, app.Run(context.Background(), []string{"--config", configPath, "completion", "zsh"}))
 
 	out := stdout.String()
 	require.Contains(t, out, "#compdef slacrawl")
